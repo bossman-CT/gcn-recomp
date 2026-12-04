@@ -549,30 +549,29 @@ runs, from the next retrace on.
 A frontend that makes the game do more than the console did, such as drawing models the game
 would have left out, makes the guest execute more, and on the virtual clock that is more
 time. Usually the frame still ends before its retrace and nothing shows. But in a heavy scene
-the extra work can push the frame past its retrace, or past an event, and from there the run
-goes its own way: it no longer replays a recording made without the extra work.
-`clock_uncounted_until_return(c, frame)` takes such work off the clock. From the call until
-the guest function whose stack frame is at `frame` returns (the guest's r1 rises above it):
+the extra work can push the frame past its retrace or an event, and from there the run goes
+its own way: it no longer replays a recording made without the extra work. And a replay's
+catch-up jumps are made at back-edge counts (above), so any extra counted work, however
+small, moves where they land.
 
-- no back-edge is charged;
+`clock_uncounted_begin()` and `clock_uncounted_end()` take such work off the clock. Between
+them:
+
+- the back-edges are counted, but the count goes back to where it began at the end;
 - time reads see the moment the region began;
 - no event or interrupt is polled.
 
-When it ends, the back-edge count goes back to where it began. The back-edge that finds the
-stack unwound counts as the first one after the region, and a poll due there, or asked for
-before the region, goes ahead. So the code around the region runs on the clock it would have
-had without it, edge for edge.
+A poll that was due when the region began, or asked for, is still due after it, and the next
+back-edge takes it. So the code around the region runs on the clock it would have had
+without it, edge for edge. Regions nest.
 
-A call while a region is open widens it to the outer frame. The region ends when the stack
-unwinds, not at a call, so an early return or a nested call needs nothing more.
-
-While a region is open, `g_vlimit` stays at 0. So every back-edge inside it calls `irq_poll`,
-which costs a function call and a compare per edge, and only there.
-
-The code inside must not wait on the hardware: it gets no interrupt, so a spin on a register
-never ends. It must not switch guest threads either. Deciding where a region starts is the
-game's business: for drawing, it opens one where the game's own visibility test passes only
-because of the frontend. `clock_uncounted_edges()` counts the back-edges left off, for a log.
+The region is meant for guest code the frontend runs itself, from a patch: say, calling the
+game's draw routines a second time for what only the frontend wants drawn, after the game's
+own pass ran exactly as on the console. Work interleaved with the game's own can't be taken
+off the clock exactly this way, because the game's path around it changes too. The code
+inside must not wait on the hardware: it gets no interrupt, so a spin on a register never
+ends. It must not switch guest threads either. `clock_uncounted_edges()` counts the
+back-edges left off, for a log.
 
 `GCN_CLOCK=host` restores wall-clock time (the ticker thread polls for due events every
 200 µs). `GCN_TIMESCALE=N` paces virtual time at N× real time (0: unpaced; `--fast` on

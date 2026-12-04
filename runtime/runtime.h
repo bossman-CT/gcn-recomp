@@ -88,16 +88,16 @@ void step_override(double s);
 double clock_cpu_scale();
 void clock_update_limit();   // recompute g_vlimit from the next event / decrementer deadline
 void clock_pace();           // sleep if virtual time is ahead of real time (virtual clock only)
-// Uncounted guest code (virtual clock only). From this call until the guest function whose
-// stack frame is at `frame` returns (the guest's r1 rises above it), the guest's work costs
+// Uncounted guest code (virtual clock only). Between begin and end, the guest's work costs
 // no virtual time and takes no interrupt: time reads see the moment the region began, no
-// event or interrupt is polled inside it, and when it ends the back-edge count is put back
-// to where it was, so what follows runs on exactly the clock it would have had without the
+// event or interrupt is polled inside it, and at the end the back-edge count is put back to
+// where it was, so what follows runs on exactly the clock it would have had without the
 // region's code. For work a frontend adds that the console never did (drawing more than the
-// game would, say), which must not shift the game's timing. A call while a region is open
-// widens it to the outer of the two frames. The code inside must not wait on the hardware
-// or switch guest threads. See docs/diagnostics.md.
-void clock_uncounted_until_return(CPU* c, uint32_t frame);
+// game would, say), run from the frontend's own code, which must not shift the game's
+// timing. Regions nest. The code inside must not wait on the hardware or switch guest
+// threads. See docs/diagnostics.md.
+void clock_uncounted_begin();
+void clock_uncounted_end();
 bool clock_uncounted();                // whether a region is open
 uint64_t clock_uncounted_edges();      // the back-edges left uncounted so far, for diagnostics
 // Pausing (the menu): while a pause is asked for, the guest waits at its next frame
