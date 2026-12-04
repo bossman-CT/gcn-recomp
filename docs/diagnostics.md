@@ -859,6 +859,16 @@ goes to stderr, to the crash record (first line only) and to `<save dir>/panic.t
 the one to read on a device after the fact. A host fault inside guest memory prints the
 guest address and every thread's registers.
 
+A read of the physical window above RAM, below the page table's window at `GCN_VM_LO`, is not
+a fault. Nothing is there on the hardware, and such a read gets nothing back (Dolphin gives
+zeros), so a game can make one and never know: an index taken from a register that one path
+of a function never set, which held a pointer, reads a table entry megabytes past the end.
+The first megabyte past RAM is committed as zeros (`mem_init`); a read further on maps its
+page read-only, as zeros, as it comes (`mem_recover_unmapped`, through
+`plat_set_fault_recovery`) and runs again. The first prints `[mem] read of physical
+<address>, past the end of RAM (lr <guest lr>)`, and later ones say nothing. Every run reads
+the same zeros, so replays and the state hash keep. A write there is still a fault.
+
 On the desktop the crash record is `<save dir>/crash.txt` (`saves/` unless the frontend sets
 another): `fatal()`, a host fault and a failed guest check each append their one line there
 with the local time, and nothing trims it. A run whose stderr reaches nothing that outlives
