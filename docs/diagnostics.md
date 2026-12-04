@@ -573,6 +573,10 @@ inside must not wait on the hardware: it gets no interrupt, so a spin on a regis
 ends. It must not switch guest threads either. `clock_uncounted_edges()` counts the
 back-edges left off, for a log.
 
+A region that runs 2^30 back-edges without ending stops the run with a fatal error naming the
+guest's lr: no poll can fire inside it, so a wait there, or a loop sized by the frontend's
+input with no end in sight, would otherwise hang without a sign.
+
 Commands a region sends the GPU go through the write-gather pipe, which hands them over 32
 bytes at a time, and a sync command (a draw-sync token, a frame's end) takes effect when its
 line is handed over. The region's bytes move every later line boundary, so the game's own
