@@ -110,6 +110,11 @@ struct MemRange {
 };
 void mem_journal_begin(const MemRange* keep, int n);
 void mem_journal_end();
+// The same, telling `undone` about each run of bytes it puts back, as the guest wrote them
+// (guest address, bytes, length; runs a few bytes apart are joined), so that they can be
+// redone for a while later: swapped in, used and swapped out again, say.
+typedef void (*MemUndoneFn)(uint32_t addr, const uint8_t* written, uint32_t len, void* user);
+void mem_journal_end_undone(MemUndoneFn undone, void* user);
 size_t mem_journal_pages();  // the pages the open or last journal saved
 bool clock_uncounted();                // whether a region is open
 uint64_t clock_uncounted_edges();      // the back-edges left uncounted so far, for diagnostics

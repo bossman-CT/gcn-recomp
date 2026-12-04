@@ -132,7 +132,9 @@ void mem_journal_begin(const MemRange* keep, int n) {
     }
 }
 
-void mem_journal_end() {
+void mem_journal_end() { mem_journal_end_undone(nullptr, nullptr); }
+
+void mem_journal_end_undone(MemUndoneFn undone, void* user) {
     if (!g_journal_on) return;
     g_journal_on = false;
     if (!plat_protect(g_mem, RAM_SIZE, true)) fatal("mem_journal_end: could not unprotect RAM");
@@ -145,6 +147,17 @@ void mem_journal_end() {
             const uint32_t lo = std::max(k.low & 0x01FFFFFFu, page);
             const uint32_t hi = std::min((k.low & 0x01FFFFFFu) + (k.high - k.low), end);
             if (hi > lo) memcpy(saved + (lo - page), g_mem + lo, hi - lo);
+        }
+        if (undone) {  // the runs that differ, kept bytes being equal by now
+            const uint8_t* now = g_mem + page;
+            for (uint32_t a = 0; a < kJournalPage;) {
+                if (now[a] == saved[a]) { a++; continue; }
+                uint32_t b = a + 1, same = 0;
+                for (; b < kJournalPage && same < 8; b++) same = now[b] == saved[b] ? same + 1 : 0;
+                const uint32_t len = b - same - a;
+                undone(0x80000000u | (page + a), now + a, len, user);
+                a = b;
+            }
         }
         memcpy(g_mem + page, saved, kJournalPage);
     }
