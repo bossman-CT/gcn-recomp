@@ -573,6 +573,34 @@ inside must not wait on the hardware: it gets no interrupt, so a spin on a regis
 ends. It must not switch guest threads either. `clock_uncounted_edges()` counts the
 back-edges left off, for a log.
 
+Commands a region sends the GPU go through the write-gather pipe, which hands them over 32
+bytes at a time, and a sync command (a draw-sync token, a frame's end) takes effect when its
+line is handed over. The region's bytes move every later line boundary, so the game's own
+sync commands would take effect at other instructions, and their interrupts land elsewhere.
+Before leaving the region, fill the pipe with no-ops (zero bytes, `gp_write8(0)`) to the end
+of its line and then with as many as it held when the region began (`g_gp_len`): the game's
+own bytes then fall on the same line boundaries as before.
+
+### Write journals
+
+Off the clock is not enough when the extra work also writes memory the game reads later:
+drawing a model can set flags in its records, build a cache, take memory from an allocator
+or change the GX library's record of the state it set, and the game's own code then takes
+other paths. `mem_journal_begin(keep, n)` and `mem_journal_end()` undo such writes. Between
+them RAM is read-only to the host, and the first write to each 4 KB page saves the page (a
+write fault does it: a vectored exception handler on Windows, the SIGSEGV hook elsewhere).
+The end puts every saved page back, but for the bytes of the kept ranges (guest addresses,
+`[low, high)`): what the work was for, such as the display lists it built and the links that
+reach them. Pages wholly inside a kept range are never saved. Only the guest thread may
+write RAM while a journal is open, and journals don't nest. `mem_journal_pages()` counts the
+pages saved.
+
+What was undone can still be needed for a moment later: a display list kept may use
+vertices or a list built in memory that was put back. `mem_journal_end_undone(fn, user)`
+ends the journal the same way and calls `fn` for each run of bytes it puts back, with the
+bytes as the guest wrote them, so they can be swapped in while those lists run (in an
+uncounted region, so no interrupt or other thread sees them) and swapped out again.
+
 `GCN_CLOCK=host` restores wall-clock time (the ticker thread polls for due events every
 200 µs). `GCN_TIMESCALE=N` paces virtual time at N× real time (0: unpaced; `--fast` on
 the game, and the benchmark's default). `GCN_CLOCKLOG=1` prints once per virtual second how
