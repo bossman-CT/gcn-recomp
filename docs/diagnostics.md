@@ -544,6 +544,36 @@ scale. The beam position and the display interrupts follow the shorter field; th
 latch, the audio DMA and every timer stay in real time. The rate can change while the game
 runs, from the next retrace on.
 
+### Uncounted regions
+
+A frontend that makes the game do more than the console did, such as drawing models the game
+would have left out, makes the guest execute more, and on the virtual clock that is more
+time. Usually the frame still ends before its retrace and nothing shows. But in a heavy scene
+the extra work can push the frame past its retrace, or past an event, and from there the run
+goes its own way: it no longer replays a recording made without the extra work.
+`clock_uncounted_until_return(c, frame)` takes such work off the clock. From the call until
+the guest function whose stack frame is at `frame` returns (the guest's r1 rises above it):
+
+- no back-edge is charged;
+- time reads see the moment the region began;
+- no event or interrupt is polled.
+
+When it ends, the back-edge count goes back to where it began. The back-edge that finds the
+stack unwound counts as the first one after the region, and a poll due there, or asked for
+before the region, goes ahead. So the code around the region runs on the clock it would have
+had without it, edge for edge.
+
+A call while a region is open widens it to the outer frame. The region ends when the stack
+unwinds, not at a call, so an early return or a nested call needs nothing more.
+
+While a region is open, `g_vlimit` stays at 0. So every back-edge inside it calls `irq_poll`,
+which costs a function call and a compare per edge, and only there.
+
+The code inside must not wait on the hardware: it gets no interrupt, so a spin on a register
+never ends. It must not switch guest threads either. Deciding where a region starts is the
+game's business: for drawing, it opens one where the game's own visibility test passes only
+because of the frontend. `clock_uncounted_edges()` counts the back-edges left off, for a log.
+
 `GCN_CLOCK=host` restores wall-clock time (the ticker thread polls for due events every
 200 µs). `GCN_TIMESCALE=N` paces virtual time at N× real time (0: unpaced; `--fast` on
 the game, and the benchmark's default). `GCN_CLOCKLOG=1` prints once per virtual second how

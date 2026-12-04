@@ -410,10 +410,56 @@ static int64_t g_pace_offset_ns;  // virtual time the host gave up on catching u
 // idle jumps cross any gap for free.
 static uint64_t g_vbase_ticks, g_vbase_count;
 
+// An uncounted region (runtime.h): open while g_uncounted, from the count g_uncounted_from,
+// until the guest's r1 rises above g_uncounted_frame. Meanwhile g_vlimit stays 0, so every
+// back-edge comes to irq_poll, which asks clock_uncounted_hold whether the region still
+// holds: one call per back-edge, only inside a region.
+static bool g_uncounted;
+static uint32_t g_uncounted_frame;
+static uint64_t g_uncounted_from, g_uncounted_limit, g_uncounted_edges;
+
 bool clock_is_virtual() { return g_virtual_clock; }
 void clock_set_scale(double s) { g_time_scale = s; }
 double clock_scale() { return g_time_scale; }
-static inline uint64_t virtual_ticks() { return g_vbase_ticks + (g_vcount - g_vbase_count) * g_ticks_per_edge; }
+static inline uint64_t virtual_ticks() {
+    const uint64_t n = g_uncounted ? g_uncounted_from : g_vcount;  // time stands still in a region
+    return g_vbase_ticks + (n - g_vbase_count) * g_ticks_per_edge;
+}
+
+void clock_uncounted_until_return(CPU* c, uint32_t frame) {
+    (void)c;
+    if (!g_virtual_clock) return;
+    if (g_uncounted) {
+        if (frame > g_uncounted_frame) g_uncounted_frame = frame;  // stacks grow down
+        return;
+    }
+    g_uncounted = true;
+    g_uncounted_frame = frame;
+    g_uncounted_from = g_vcount;
+    g_uncounted_limit = g_vlimit;  // a poll asked for before the region still comes due after it
+    g_vlimit = 0;
+}
+bool clock_uncounted() { return g_uncounted; }
+uint64_t clock_uncounted_edges() { return g_uncounted_edges; }
+
+// From irq_poll, before anything else: true while the region holds, so the poll is held off.
+// The back-edge that finds the stack unwound past the region's frame is the first counted
+// one again: the count goes back to where the region began, plus that edge, and the poll
+// goes ahead only if it would have been due there without the region.
+bool clock_uncounted_hold(CPU* c) {
+    if (!g_uncounted) return false;
+    if (c->r[1] <= g_uncounted_frame) {
+        g_vlimit = 0;
+        return true;
+    }
+    g_uncounted = false;
+    g_uncounted_edges += g_vcount - 1 - g_uncounted_from;
+    g_vcount = g_uncounted_from + 1;
+    const uint64_t asked = g_uncounted_limit;
+    clock_update_limit();
+    if (asked < g_vlimit) g_vlimit = asked;
+    return g_vcount < g_vlimit;
+}
 void clock_set_cpu_scale(double s) {
     if (s <= 0) return;
     g_vbase_ticks = virtual_ticks();
@@ -467,6 +513,7 @@ extern std::atomic<uint64_t> g_next_event_at;
 
 void clock_update_limit() {
     if (!g_virtual_clock) { g_vlimit = UINT64_MAX; return; }  // the ticker asks for polls
+    if (g_uncounted) { g_vlimit = 0; return; }  // every back-edge checks the region (above)
     uint64_t at = std::min(g_next_event_at.load(), g_dec_deadline.load());
     uint64_t limit = at == UINT64_MAX ? UINT64_MAX
                    : at <= g_vbase_ticks ? g_vbase_count
