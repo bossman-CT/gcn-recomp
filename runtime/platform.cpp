@@ -61,6 +61,11 @@ void plat_set_fault_recovery(bool (*recover)(void* addr, int write)) {
     }
 }
 
+bool plat_protect(void* base, size_t size, bool writable) {
+    DWORD old;
+    return VirtualProtect(base, size, writable ? PAGE_READWRITE : PAGE_READONLY, &old) != 0;
+}
+
 // ---- diagnostics ----
 static bool g_sym_ready;
 
@@ -266,6 +271,10 @@ bool plat_commit_readonly(void* base, size_t size) {
 static bool (*g_recover)(void*, int);
 void plat_set_fault_recovery(bool (*recover)(void* addr, int write)) { g_recover = recover; }
 
+bool plat_protect(void* base, size_t size, bool writable) {
+    return mprotect(base, size, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0;
+}
+
 #ifdef __ANDROID__
 namespace {
 struct BacktraceState { void** frames; int count; int max; };
@@ -319,6 +328,7 @@ static void sig_interrupt(int) { if (g_on_interrupt) g_on_interrupt(); }
 static void sig_fault(int sig, siginfo_t* si, void*) {
     if (si && g_recover && g_recover(si->si_addr, -1)) return;  // the instruction runs again
     if (g_on_fault) g_on_fault(si ? si->si_addr : nullptr, sig);
+    else { signal(sig, SIG_DFL); raise(sig); }
 }
 
 void plat_install_crash_handlers(void (*on_interrupt)(), void (*on_fault)(const void*, int)) {

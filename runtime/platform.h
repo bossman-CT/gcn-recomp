@@ -18,6 +18,8 @@ bool plat_commit_readonly(void* base, size_t size);
 // instruction runs again. `write` is 1 for a write, 0 for a read, -1 where the platform
 // cannot tell. Installed with or without plat_install_crash_handlers.
 void plat_set_fault_recovery(bool (*recover)(void* addr, int write));
+// Make committed memory read-only (writable false) or writable again.
+bool plat_protect(void* base, size_t size, bool writable);
 
 // ---- diagnostics ----
 // Print a symbolized backtrace of the calling thread to stderr.

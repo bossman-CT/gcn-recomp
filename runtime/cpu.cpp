@@ -88,7 +88,10 @@ static constexpr uint32_t kRamGuard = 0x100000;   // zeros committed past RAM (m
 // there is still a fault: it would have to be dropped, which a store cannot be here.
 static std::atomic<uint8_t> g_unmapped_read[(GCN_VM_LO - RAM_SIZE - kRamGuard) >> 12];
 
+static bool journal_fault(void* addr);  // the write journal, below
+
 static bool mem_recover_unmapped(void* addr, int write) {
+    if (write != 0 && journal_fault(addr)) return true;  // a write to RAM a journal protects
     const uintptr_t a = (uintptr_t)addr - (uintptr_t)g_mem;
     if ((uintptr_t)addr < (uintptr_t)g_mem || a < RAM_SIZE + kRamGuard || a >= GCN_VM_LO || write == 1)
         return false;
@@ -129,6 +132,59 @@ void mem_init() {
     if (!plat_commit(g_mem + LC_BASE, LC_SIZE)) fatal("lc commit failed");
     g_aram = (uint8_t*)calloc(1, ARAM_SIZE);
 }
+
+// ---------------------------------------------------------------------------
+// The write journal (runtime.h): RAM is made read-only to the host; the first write to a
+// page saves it and makes it writable, and the end puts the saved pages back.
+// ---------------------------------------------------------------------------
+static constexpr uint32_t kJournalPage = 4096;
+static bool g_journal_on;
+static std::vector<MemRange> g_journal_keep;
+static std::vector<uint32_t> g_journal_pages;   // offsets into RAM
+static std::vector<uint8_t> g_journal_data;     // their contents, a page each
+
+static bool journal_fault(void* addr) {
+    const uint8_t* a = (const uint8_t*)addr;
+    if (!g_journal_on || a < g_mem || a >= g_mem + RAM_SIZE) return false;
+    const uint32_t page = (uint32_t)(a - g_mem) & ~(kJournalPage - 1);
+    g_journal_pages.push_back(page);
+    g_journal_data.insert(g_journal_data.end(), g_mem + page, g_mem + page + kJournalPage);
+    return plat_protect(g_mem + page, kJournalPage, true);
+}
+
+void mem_journal_begin(const MemRange* keep, int n) {
+    if (g_journal_on) fatal("mem_journal_begin: a journal is already open");
+    g_journal_keep.assign(keep, keep + n);
+    g_journal_pages.clear();
+    g_journal_data.clear();
+    g_journal_on = true;
+    if (!plat_protect(g_mem, RAM_SIZE, false)) fatal("mem_journal_begin: could not protect RAM");
+    // Pages wholly inside a kept range are never journaled.
+    for (const MemRange& k : g_journal_keep) {
+        const uint32_t lo = ((k.low & 0x01FFFFFFu) + kJournalPage - 1) & ~(kJournalPage - 1);
+        const uint32_t hi = std::min<uint32_t>(k.high - (k.low & ~0x01FFFFFFu), RAM_SIZE) & ~(kJournalPage - 1);
+        if (hi > lo) plat_protect(g_mem + lo, hi - lo, true);
+    }
+}
+
+void mem_journal_end() {
+    if (!g_journal_on) return;
+    g_journal_on = false;
+    if (!plat_protect(g_mem, RAM_SIZE, true)) fatal("mem_journal_end: could not unprotect RAM");
+    // Each saved page goes back, but for the bytes of kept ranges in it, which keep what was
+    // written: they are copied into the saved page first.
+    for (size_t i = 0; i < g_journal_pages.size(); i++) {
+        const uint32_t page = g_journal_pages[i], end = page + kJournalPage;
+        uint8_t* saved = &g_journal_data[i * kJournalPage];
+        for (const MemRange& k : g_journal_keep) {
+            const uint32_t lo = std::max(k.low & 0x01FFFFFFu, page);
+            const uint32_t hi = std::min((k.low & 0x01FFFFFFu) + (k.high - k.low), end);
+            if (hi > lo) memcpy(saved + (lo - page), g_mem + lo, hi - lo);
+        }
+        memcpy(g_mem + page, saved, kJournalPage);
+    }
+}
+size_t mem_journal_pages() { return g_journal_pages.size(); }
 
 // ---------------------------------------------------------------------------
 // Indirect calls
