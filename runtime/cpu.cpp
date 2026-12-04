@@ -519,6 +519,9 @@ static uint64_t g_vbase_ticks, g_vbase_count;
 // held off there.
 static int g_uncounted;
 static uint64_t g_uncounted_from, g_uncounted_limit, g_uncounted_edges;
+// A region still running after this many back-edges waits on something that cannot come
+// inside it (an interrupt, the hardware): it would spin for ever, so it stops the run.
+static constexpr uint64_t kUncountedMax = 1ull << 30;
 
 bool clock_is_virtual() { return g_virtual_clock; }
 void clock_set_scale(double s) { g_time_scale = s; }
@@ -533,7 +536,7 @@ void clock_uncounted_begin() {
     if (g_uncounted++) return;
     g_uncounted_from = g_vcount;
     g_uncounted_limit = g_vlimit;  // a poll due or asked for before the region stays so after it
-    g_vlimit = UINT64_MAX;
+    g_vlimit = g_vcount + kUncountedMax;
 }
 // The count goes back to where the region began. A poll that was due then, or asked for, is
 // due again, and the next back-edge takes it, as it would have without the region.
@@ -551,9 +554,12 @@ uint64_t clock_uncounted_edges() { return g_uncounted_edges; }
 
 // From irq_poll, before anything else: inside a region the poll is held off.
 bool clock_uncounted_hold(CPU* c) {
-    (void)c;
     if (!g_uncounted) return false;
-    g_vlimit = UINT64_MAX;
+    if (g_vcount - g_uncounted_from >= kUncountedMax)
+        fatal("an uncounted region has run %llu back-edges without ending (guest lr %08X): code in it "
+              "waits for an interrupt or the hardware, which never comes inside a region",
+              (unsigned long long)(g_vcount - g_uncounted_from), c ? c->lr : 0u);
+    g_vlimit = g_uncounted_from + kUncountedMax;
     return true;
 }
 void clock_set_cpu_scale(double s) {
@@ -609,7 +615,7 @@ extern std::atomic<uint64_t> g_next_event_at;
 
 void clock_update_limit() {
     if (!g_virtual_clock) { g_vlimit = UINT64_MAX; return; }  // the ticker asks for polls
-    if (g_uncounted) { g_vlimit = UINT64_MAX; return; }  // no poll inside a region (above)
+    if (g_uncounted) { g_vlimit = g_uncounted_from + kUncountedMax; return; }  // no poll inside a region (above)
     uint64_t at = std::min(g_next_event_at.load(), g_dec_deadline.load());
     uint64_t limit = at == UINT64_MAX ? UINT64_MAX
                    : at <= g_vbase_ticks ? g_vbase_count
