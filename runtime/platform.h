@@ -22,7 +22,12 @@ void plat_install_crash_handlers(void (*on_interrupt)(), void (*on_fault)(const 
 void plat_watchdog(int seconds, int exit_code);
 // Record a fatal message where the platform keeps crash reports, which on Android is the
 // one place the app's own logging cannot overwrite it. See the definition.
+// On the desktop, also appended with the time to crash.txt in plat_log_init's folder.
 void plat_record_fatal(const char* msg);
+// Where the run's diagnostics are kept: the folder for crash.txt (plat_record_fatal) and, on
+// Windows when stderr reaches nothing that outlives the process (a launcher, a double-click),
+// for last-run.log, which stderr is then sent to. Call first thing in main.
+void plat_log_init(const char* dir);
 // Exit immediately without running destructors or flushing other threads' buffers.
 [[noreturn]] void plat_exit_now(int code);
 // Replace this process with a fresh run of the same program and arguments (argv as main

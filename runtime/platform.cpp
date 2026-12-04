@@ -533,10 +533,120 @@ std::string plat_find_file(const char* dir, const char* suffix) {
 //
 // The abort message goes somewhere else: the tombstone, and the `crash` log buffer,
 // neither of which the app's own logging can flush. It survives.
+//
+// On the desktop, stderr is not enough either, for a different reason: a game started from a
+// launcher or by double-clicking has nobody reading it (see plat_log_init), and a log that
+// is kept can be capped. So the line also goes to <log dir>/crash.txt, appended with the
+// local time, which nothing trims and the next run does not replace.
+static std::string g_log_dir;  // set by plat_log_init; empty: no crash.txt
+
 void plat_record_fatal(const char* msg) {
 #ifdef __ANDROID__
     android_set_abort_message(msg);
 #else
-    (void)msg;  // desktop stderr is a terminal or a file, not a ring that laps
+    if (g_log_dir.empty()) return;
+    if (FILE* f = fopen((g_log_dir + "/crash.txt").c_str(), "ab")) {
+        const time_t t = time(nullptr);
+        struct tm lt{};
+#ifdef _WIN32
+        localtime_s(&lt, &t);
+#else
+        localtime_r(&t, &lt);
+#endif
+        char stamp[32];
+        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &lt);
+        fprintf(f, "%s  %s\n", stamp, msg);
+        fclose(f);
+    }
+#endif
+}
+
+// ---- the run's log, when nobody is reading stderr ----
+//
+// Started from a launcher (Steam, a desktop shortcut) or a double-click, the process either
+// has no stderr at all or gets a console window of its own that closes when it exits. Both
+// lose the message a crash leaves -- which is the one message that matters. Such a run sends
+// stderr to <dir>/last-run.log instead, replaced each run, the one before kept as
+// last-run.prev.log so that relaunching after a crash does not destroy its report.
+//
+// A stderr that is a file, a pipe or a console someone else is also attached to (the shell
+// that started us) is somebody's choice and is left alone.
+#ifdef _WIN32
+static bool stderr_unattended() {
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) return true;
+    switch (GetFileType(h)) {
+    case FILE_TYPE_DISK:
+    case FILE_TYPE_PIPE: return false;
+    case FILE_TYPE_CHAR: {
+        DWORD mode;
+        if (!GetConsoleMode(h, &mode)) return false;  // NUL or a device: chosen, not lost
+        // Only this process on the console: Windows made it for us, and it goes with us.
+        DWORD pids[2];
+        return GetConsoleProcessList(pids, 2) <= 1;
+    }
+    default: return true;  // FILE_TYPE_UNKNOWN: nothing there
+    }
+}
+
+// The log is kept small, since nobody reads the middle of a long run: when it passes three
+// head-sizes the first head-size stays, the latest head-size is moved up behind it, and
+// output carries on from there. A crash's report is the end of the file, so it is always in
+// what is kept, whole. The stream is unbuffered, so the file is complete whenever the
+// process ends, by _exit too, and the trim holds the stream's lock so nothing is written
+// while it moves things.
+static constexpr int64_t kLogHead = 1 << 20;
+
+static void log_trim_loop(HANDLE h) {
+    std::vector<char> tail((size_t)kLogHead);
+    for (;;) {
+        Sleep(2000);
+        _lock_file(stderr);
+        LARGE_INTEGER size{};
+        if (GetFileSizeEx(h, &size) && size.QuadPart > 3 * kLogHead) {
+            LARGE_INTEGER at{};
+            at.QuadPart = size.QuadPart - kLogHead;
+            DWORD got = 0;
+            if (SetFilePointerEx(h, at, nullptr, FILE_BEGIN) &&
+                ReadFile(h, tail.data(), (DWORD)tail.size(), &got, nullptr)) {
+                static const char kMark[] = "\n... [log trimmed: the start of the run is above, the latest output below] ...\n";
+                at.QuadPart = kLogHead;
+                DWORD put = 0;
+                SetFilePointerEx(h, at, nullptr, FILE_BEGIN);
+                WriteFile(h, kMark, (DWORD)(sizeof(kMark) - 1), &put, nullptr);
+                WriteFile(h, tail.data(), got, &put, nullptr);
+                SetEndOfFile(h);
+            } else {
+                at.QuadPart = 0;
+                SetFilePointerEx(h, at, nullptr, FILE_END);  // carry on at the end regardless
+            }
+        }
+        _unlock_file(stderr);
+    }
+}
+
+static void redirect_unattended_stderr(const std::string& dir) {
+    if (!stderr_unattended()) return;
+    const std::string log = dir + "/last-run.log", prev = dir + "/last-run.prev.log";
+    MoveFileExA(log.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
+    // Said on the way out, for anyone looking at the console window this run was given.
+    fprintf(stderr, "output goes to %s\n", log.c_str());
+    fflush(stderr);
+    // Read access too: the trim reads the file's size and its tail back.
+    if (!freopen(log.c_str(), "w+b", stderr)) return;
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(stderr));
+    if (h == INVALID_HANDLE_VALUE) return;
+    SetStdHandle(STD_ERROR_HANDLE, h);  // for anything that writes to the handle directly
+    std::thread(log_trim_loop, h).detach();
+}
+#endif
+
+void plat_log_init(const char* dir) {
+    if (!dir || !*dir) return;
+    plat_make_dirs(dir);
+    g_log_dir = dir;
+#ifdef _WIN32
+    redirect_unattended_stderr(g_log_dir);
 #endif
 }

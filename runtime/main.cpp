@@ -125,6 +125,7 @@ static void on_interrupt() {
     input_log_end();
     input_map_shutdown();  // a wheel left pushing is a wheel pushing at nobody
     debug_dump_threads();
+    fflush(stderr);
     plat_exit_now(1);
 }
 
@@ -133,15 +134,19 @@ static void on_fault(const void* fault_addr, int code) {
         if (FILE* f = fopen(path, "wb")) { fwrite(g_mem, 1, RAM_SIZE, f); fclose(f); fprintf(stderr, "RAM written to %s\n", path); }
     }
     uintptr_t a = (uintptr_t)fault_addr;
+    char msg[128];
     if (a >= (uintptr_t)g_mem && a < (uintptr_t)g_mem + 0x40000000)
-        fprintf(stderr, "\nFAULT: guest memory access at (addr & 0x3FFFFFFF) = %08lX\n", (unsigned long)(a - (uintptr_t)g_mem));
+        snprintf(msg, sizeof(msg), "FAULT: guest memory access at (addr & 0x3FFFFFFF) = %08lX", (unsigned long)(a - (uintptr_t)g_mem));
     else
-        fprintf(stderr, "\nFAULT: host address %p (code %d)\n", fault_addr, code);
+        snprintf(msg, sizeof(msg), "FAULT: host address %p (code %d)", fault_addr, code);
     plat_watchdog(2, 2);
+    plat_record_fatal(msg);  // the one line, where a trimmed log cannot lose it
+    fprintf(stderr, "\n%s\n", msg);
     input_log_end();
     input_map_shutdown();
     plat_backtrace_print();
     debug_dump_threads();
+    fflush(stderr);
     plat_exit_now(1);
 }
 
@@ -212,6 +217,8 @@ int main(int argc, char** argv) {
     // The game resetting the console starts it again in a fresh process, as a power cycle
     // would -- except in a replay, which would only replay itself from the start again.
     static char** s_argv = argv;
+    // First, so that everything after reaches a file when nothing else would keep it.
+    plat_log_init(g_save_dir ? g_save_dir : "saves");
     set_reset_handler([](uint32_t, uint32_t) {
         if (input_replay_active()) return;
         plat_relaunch(s_argv);

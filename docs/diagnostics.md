@@ -859,6 +859,16 @@ goes to stderr, to the crash record (first line only) and to `<save dir>/panic.t
 the one to read on a device after the fact. A host fault inside guest memory prints the
 guest address and every thread's registers.
 
+On the desktop the crash record is `<save dir>/crash.txt` (`saves/` unless the frontend sets
+another): `fatal()`, a host fault and a failed guest check each append their one line there
+with the local time, and nothing trims it. A run whose stderr reaches nothing that outlives
+it -- on Windows, no handle at all, or a console window made for this process alone, as from
+a launcher or a double-click -- sends stderr to `<save dir>/last-run.log` instead, replaced
+each run with the one before kept as `last-run.prev.log`. That log keeps its first MiB and
+at least the latest MiB (a marker line shows where it was cut), and is unbuffered, so the
+report of a crash is always at its end and whole. A stderr that is a file, a pipe or a shared
+console is left as it is.
+
 `OSResetSystem` belongs in `hle.txt` too. Games return to their title by resetting the
 console, after a death or a quit, and the runtime emulates no reboot. Left to the SDK, a
 restart clears the exception and interrupt tables at 0x80003000 on its way to loading the

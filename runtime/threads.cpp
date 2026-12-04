@@ -406,10 +406,15 @@ void debug_guest_check(const char* where) {
     if (!g_guest_check) return;
     const char* what = g_guest_check();
     if (!what) return;
+    char msg[512];
+    snprintf(msg, sizeof(msg), "GUEST CHECK FAILED at %s, frame %u, guest time %.4f s: %s", where,
+             (unsigned)gx_frames_submitted(), (double)now_ticks() / TB_FREQ, what);
+    plat_record_fatal(msg);
     fprintf(stderr, "\nGUEST CHECK FAILED at %s, frame %u, guest time %.4f s:\n  %s\n", where,
             (unsigned)gx_frames_submitted(), (double)now_ticks() / TB_FREQ, what);
     input_log_end();
     debug_dump_threads();
+    fflush(stderr);
     if (getenv("GCN_GUEST_CHECK_CONTINUE")) { g_guest_check = nullptr; return; }
     plat_exit_now(3);
 #endif
