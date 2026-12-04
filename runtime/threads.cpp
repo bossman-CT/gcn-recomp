@@ -316,7 +316,10 @@ static void irq_deliver(CPU* c, uint32_t exc) {
     fatal("exception handler %08X for exception %u returned", handler, exc);
 }
 
+bool clock_uncounted_hold(CPU* c);  // cpu.cpp
+
 extern "C" void irq_poll(CPU* c) {
+    if (clock_uncounted_hold(c)) return;  // inside an uncounted region (runtime.h)
     if (g_quit) plat_thread_exit();
     debug_guest_check("interrupt poll");
     clock_pace();
