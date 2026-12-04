@@ -77,6 +77,38 @@ void fatal(const char* fmt, ...) {
 // ---------------------------------------------------------------------------
 // Memory: reserve 1GB, commit RAM at 0 and locked cache at 0x20000000.
 // ---------------------------------------------------------------------------
+static constexpr uint32_t kRamGuard = 0x100000;   // zeros committed past RAM (mem_init)
+
+// A read of the physical window above RAM: past RAM's guard, short of where a page table's
+// window begins (GCN_VM_LO). Nothing is there on the hardware, and the read gets nothing
+// back (Dolphin gives zeros), so a game can do it unnoticed: an index taken from a
+// register one path of a function never set, say, which held a pointer. Here the page is
+// mapped read-only, as zeros, the first time it is read, and the read runs again; that is
+// logged once. The same value in every run, so replays and state hashes keep. A write
+// there is still a fault: it would have to be dropped, which a store cannot be here.
+static std::atomic<uint8_t> g_unmapped_read[(GCN_VM_LO - RAM_SIZE - kRamGuard) >> 12];
+
+static bool mem_recover_unmapped(void* addr, int write) {
+    const uintptr_t a = (uintptr_t)addr - (uintptr_t)g_mem;
+    if ((uintptr_t)addr < (uintptr_t)g_mem || a < RAM_SIZE + kRamGuard || a >= GCN_VM_LO || write == 1)
+        return false;
+    const uintptr_t page = (a - RAM_SIZE - kRamGuard) >> 12;
+    // Mapped already: a read racing the first on another thread, or (where the platform
+    // cannot tell the kind of access) a write to the read-only page, which is a fault.
+    if (g_unmapped_read[page].exchange(1) && write != 0) return false;
+    if (!plat_commit_readonly(g_mem + (a & ~(uintptr_t)0xFFF), 0x1000)) return false;
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        CPU* c = cpu_current();
+        fprintf(stderr,
+                "[mem] read of physical %08X, past the end of RAM (lr %08X): nothing is there on the "
+                "hardware, so it reads as zeros; later ones are not logged\n",
+                (uint32_t)a, c ? c->lr : 0u);
+        fflush(stderr);
+    }
+    return true;
+}
+
 void mem_init() {
     const size_t reserve = 0x40000000;
 #ifdef GCN_MEM_BASE
@@ -90,8 +122,10 @@ void mem_init() {
     g_mem = (uint8_t*)p;
     // Plus a guard of zeros past the end: a read that runs a little beyond RAM (a
     // paired-single load at the top of the arena) gets nothing on the hardware and zeros
-    // in Dolphin, not a fault. A megabyte, short of where a page table's window begins.
-    if (!plat_commit(g_mem, RAM_SIZE + 0x100000)) fatal("mem commit failed");
+    // in Dolphin, not a fault. A megabyte, short of where a page table's window begins;
+    // a read beyond it, below that window, maps zeros as it comes (mem_recover_unmapped).
+    if (!plat_commit(g_mem, RAM_SIZE + kRamGuard)) fatal("mem commit failed");
+    plat_set_fault_recovery(mem_recover_unmapped);
     if (!plat_commit(g_mem + LC_BASE, LC_SIZE)) fatal("lc commit failed");
     g_aram = (uint8_t*)calloc(1, ARAM_SIZE);
 }

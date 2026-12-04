@@ -11,6 +11,13 @@
 void* plat_reserve(size_t size, void* at = nullptr);
 // Make [base, base+size) readable and writable within an existing reservation.
 bool plat_commit(void* base, size_t size);
+// Make [base, base+size) readable only, within an existing reservation: zeros, never written.
+bool plat_commit_readonly(void* base, size_t size);
+// Asked first about every memory fault, on the faulting thread, before the crash handler:
+// it returns true if it made the access good (mapped the page, say), and the faulting
+// instruction runs again. `write` is 1 for a write, 0 for a read, -1 where the platform
+// cannot tell. Installed with or without plat_install_crash_handlers.
+void plat_set_fault_recovery(bool (*recover)(void* addr, int write));
 
 // ---- diagnostics ----
 // Print a symbolized backtrace of the calling thread to stderr.

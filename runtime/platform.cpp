@@ -33,6 +33,34 @@ bool plat_commit(void* base, size_t size) {
     return VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 }
 
+bool plat_commit_readonly(void* base, size_t size) {
+    return VirtualAlloc(base, size, MEM_COMMIT, PAGE_READONLY) != nullptr;
+}
+
+// A vectored handler runs first, before any frame's handler or the unhandled filter, so a
+// recovered fault never reaches the crash handler, nor a debugger's first look.
+static bool (*g_recover)(void*, int);
+
+static LONG WINAPI recover_handler(EXCEPTION_POINTERS* ep) {
+    const EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2 || !g_recover)
+        return EXCEPTION_CONTINUE_SEARCH;
+    // ExceptionInformation[0]: 0 a read, 1 a write, 8 an execute (DEP).
+    const ULONG_PTR kind = er->ExceptionInformation[0];
+    if (kind != 0 && kind != 1) return EXCEPTION_CONTINUE_SEARCH;
+    return g_recover((void*)er->ExceptionInformation[1], (int)kind) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                   : EXCEPTION_CONTINUE_SEARCH;
+}
+
+void plat_set_fault_recovery(bool (*recover)(void* addr, int write)) {
+    static bool installed;
+    g_recover = recover;
+    if (!installed) {
+        installed = true;
+        AddVectoredExceptionHandler(1, recover_handler);
+    }
+}
+
 // ---- diagnostics ----
 static bool g_sym_ready;
 
@@ -229,6 +257,15 @@ bool plat_commit(void* base, size_t size) {
     return mprotect(base, size, PROT_READ | PROT_WRITE) == 0;
 }
 
+bool plat_commit_readonly(void* base, size_t size) {
+    return mprotect(base, size, PROT_READ) == 0;
+}
+
+// Asked in sig_fault before the crash handler. A signal does not say whether the access
+// was a read or a write, so the callback is told -1.
+static bool (*g_recover)(void*, int);
+void plat_set_fault_recovery(bool (*recover)(void* addr, int write)) { g_recover = recover; }
+
 #ifdef __ANDROID__
 namespace {
 struct BacktraceState { void** frames; int count; int max; };
@@ -280,6 +317,7 @@ static void (*g_on_fault)(const void*, int);
 
 static void sig_interrupt(int) { if (g_on_interrupt) g_on_interrupt(); }
 static void sig_fault(int sig, siginfo_t* si, void*) {
+    if (si && g_recover && g_recover(si->si_addr, -1)) return;  // the instruction runs again
     if (g_on_fault) g_on_fault(si ? si->si_addr : nullptr, sig);
 }
 
