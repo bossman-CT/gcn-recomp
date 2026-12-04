@@ -33,6 +33,26 @@ bool plat_commit(void* base, size_t size) {
     return VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 }
 
+bool plat_protect(void* base, size_t size, bool writable) {
+    DWORD old;
+    return VirtualProtect(base, size, writable ? PAGE_READWRITE : PAGE_READONLY, &old) != 0;
+}
+
+static bool (*g_write_fault_hook)(void*);
+static LONG WINAPI write_fault_handler(EXCEPTION_POINTERS* ep) {
+    const EXCEPTION_RECORD* r = ep->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 || r->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    bool (*hook)(void*) = g_write_fault_hook;
+    if (hook && hook((void*)r->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+void plat_set_write_fault_hook(bool (*hook)(void* addr)) {
+    static PVOID handler = AddVectoredExceptionHandler(1, write_fault_handler);
+    (void)handler;
+    g_write_fault_hook = hook;
+}
+
 // ---- diagnostics ----
 static bool g_sym_ready;
 
@@ -229,6 +249,30 @@ bool plat_commit(void* base, size_t size) {
     return mprotect(base, size, PROT_READ | PROT_WRITE) == 0;
 }
 
+bool plat_protect(void* base, size_t size, bool writable) {
+    return mprotect(base, size, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0;
+}
+
+// Asked first by sig_fault (below), which the crash handlers install; a run without them
+// installs it here.
+static bool (*volatile g_write_fault_hook)(void*);
+static void sig_fault(int sig, siginfo_t* si, void*);
+void plat_set_write_fault_hook(bool (*hook)(void* addr)) {
+    g_write_fault_hook = hook;
+    static bool installed = [] {
+        struct sigaction old = {};
+        sigaction(SIGSEGV, nullptr, &old);
+        if (!(old.sa_flags & SA_SIGINFO) || old.sa_sigaction != sig_fault) {
+            struct sigaction sa = {};
+            sa.sa_sigaction = sig_fault;
+            sa.sa_flags = SA_SIGINFO;
+            sigaction(SIGSEGV, &sa, nullptr);
+        }
+        return true;
+    }();
+    (void)installed;
+}
+
 #ifdef __ANDROID__
 namespace {
 struct BacktraceState { void** frames; int count; int max; };
@@ -280,7 +324,9 @@ static void (*g_on_fault)(const void*, int);
 
 static void sig_interrupt(int) { if (g_on_interrupt) g_on_interrupt(); }
 static void sig_fault(int sig, siginfo_t* si, void*) {
+    if (sig == SIGSEGV && si && g_write_fault_hook && g_write_fault_hook(si->si_addr)) return;  // retried
     if (g_on_fault) g_on_fault(si ? si->si_addr : nullptr, sig);
+    else { signal(sig, SIG_DFL); raise(sig); }
 }
 
 void plat_install_crash_handlers(void (*on_interrupt)(), void (*on_fault)(const void*, int)) {

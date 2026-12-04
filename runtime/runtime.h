@@ -98,6 +98,19 @@ void clock_pace();           // sleep if virtual time is ahead of real time (vir
 // threads. See docs/diagnostics.md.
 void clock_uncounted_begin();
 void clock_uncounted_end();
+// A journal of the guest's writes to main RAM, for work whose effects on memory are to be
+// undone but for some ranges: an uncounted pass of drawing, say, which must leave its display
+// lists but nothing else the game could read. Between begin and end, the first write to each
+// RAM page saves the page (RAM is read-only to the host meanwhile, and a write fault does
+// it); end puts every saved page back as it was, but for the bytes of the kept ranges (guest
+// addresses, [low, high)). Pages wholly inside a kept range are never journaled. Only the
+// guest thread may write RAM while a journal is open. Journals don't nest.
+struct MemRange {
+    uint32_t low, high;
+};
+void mem_journal_begin(const MemRange* keep, int n);
+void mem_journal_end();
+size_t mem_journal_pages();  // the pages the open or last journal saved
 bool clock_uncounted();                // whether a region is open
 uint64_t clock_uncounted_edges();      // the back-edges left uncounted so far, for diagnostics
 // Pausing (the menu): while a pause is asked for, the guest waits at its next frame

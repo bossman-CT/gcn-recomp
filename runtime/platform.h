@@ -11,6 +11,12 @@
 void* plat_reserve(size_t size, void* at = nullptr);
 // Make [base, base+size) readable and writable within an existing reservation.
 bool plat_commit(void* base, size_t size);
+// Make committed memory read-only (writable false) or writable again.
+bool plat_protect(void* base, size_t size, bool writable);
+// A hook asked first about every host write fault, on whichever thread it happens: returns
+// true if it made the address writable, and the write is then retried. For a write journal
+// (mem_journal_begin). nullptr removes it.
+void plat_set_write_fault_hook(bool (*hook)(void* addr));
 
 // ---- diagnostics ----
 // Print a symbolized backtrace of the calling thread to stderr.
