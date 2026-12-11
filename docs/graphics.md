@@ -1072,6 +1072,42 @@ at every step. Turning match on takes the size at once. The VR paths never use i
 The approach follows xSNAIRZx's fractional scale and "Match window" in their fork of this
 runtime (MIT). Theirs rounds the matched scale to half steps; this one to 1/16.
 
+## Upscaling
+
+`render_set_upscaler` picks how the present brings a picture up to the rect it is shown in,
+when the picture is drawn smaller than that rect. 0, the default, is the bilinear blit the
+renderer always used. 1 is AMD FidelityFX Super Resolution 1 (FSR 1), in two passes:
+
+1. EASU scales the picture's rect of the EFB (or the XFB image) to the output rect's size, into
+   an RGBA8 texture of that size. Each output pixel takes the 12 nearest input texels. Their
+   luma gives a local edge direction and strength, and a Lanczos-2 kernel, turned to that
+   direction and stretched along the edge, weighs them. The result is clamped to the four
+   nearest texels' range, so edges do not ring.
+2. RCAS sharpens that texture into the output rect: each pixel is pushed away from its four
+   neighbours, as far as keeps every channel inside 0..1, less where it looks like noise.
+   `render_set_sharpness` sets it in stops: 0 is the most, each stop halves it, and 0.2 (the
+   default) is AMD's recommendation.
+
+The shaders are `runtime/gx/fsr1_glsl.h`, our own GLSL for 3.30 and ES 3.00 (texel fetches,
+full precision). The method is AMD's, under the MIT license (`THIRD_PARTY.md`).
+
+FSR runs only when the picture is smaller than the output rect in at least one axis and not
+larger in either. At or above the output's size the blit shows it as before, with no RCAS
+pass: sharpening a picture that is not upscaled changes how the game looks, and that is a
+different setting. Its programs and texture are made at its first use, so with it off the
+present is exactly as it was. Both passes run in the present itself, in the frame they
+show, so FSR adds no frame of latency.
+
+To draw below the output's size, lower the internal scale, or use match output with a
+fraction (`render_set_match_fraction`): match output then picks the step that covers that
+fraction of the output rect. AMD's FSR 1 quality modes are the output divided by 1.3, 1.5,
+1.7 and 2 in each axis.
+
+`GCN_UPSCALE_TIMING=1` prints the GPU time of the present's blit, or of the two FSR passes,
+averaged over 300 presents (desktop GL only). `GCN_DUMP_OUTPUT=1` makes frame dumps of the
+output rect after the present, at the output's size, so the upscalers can be compared
+(diagnostics.md, "Frame dumps").
+
 ## Widescreen
 
 `--aspect=16:9` (or `GCN_ASPECT`, or `render_set_aspect`) shows frames wider than 4:3 without

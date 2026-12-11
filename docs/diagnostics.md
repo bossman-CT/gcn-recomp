@@ -225,6 +225,10 @@ is at most the frames in flight after the frame's own, so the pick is within a f
 dumped stretched to its aspect. `GCN_WIDE_LOG=N` reports, every Nth frame, how far past the
 4:3 frame's sides the game still draws (graphics.md, "Widescreen"); `GCN_WIDE_ANCHOR` and
 `GCN_WIDE_FULL` override a game's widescreen HUD settings, for trying others.
+`GCN_DUMP_OUTPUT=1` dumps the picture as the output shows it instead: the rect it is
+presented in, at the window's size, after any upscaling (graphics.md, "Upscaling"). With
+`--hidden`, `--window=WxH` sets that size. `GCN_UPSCALE_TIMING=1` prints the GPU time the
+present takes, averaged over 300 presents.
 
 ## Recording a movie
 

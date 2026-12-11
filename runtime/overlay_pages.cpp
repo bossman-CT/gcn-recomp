@@ -27,7 +27,7 @@ static const bool s_entries = [] {
     menu::button("Game", "Reset", reset, "Starts the console again, as its reset button would.",
                  "Reset the console? Anything not saved in the game is lost.");
     menu::button("Game", "Quit", quit, "Closes the game.", "Quit the game? Anything not saved in the game is lost.");
-    menu::layout("Graphics", {"Display", "Rendering"});
+    menu::layout("Graphics", {"Display", "Rendering", "Upscaling"});
     menu::layout("Help", {"About", "Report a problem", "Keys", "Files"});
     return true;
 }();
@@ -64,6 +64,52 @@ static void apply_scale() {
     gx::render_set_match_output(s_match_window.get());
     if (!s_match_window.get()) gx::render_set_internal_scale(s_internal_scale.get());
 }
+// Upscaling (render_set_upscaler): how a picture drawn smaller than the window is brought up
+// to it. Off is the bilinear blit the renderer always used. Host-only, like the aspect: the
+// guest never sees it.
+static void apply_upscaling();
+static auto& s_upscaling =
+    settings::choice("graphics.upscaling", "Graphics/Upscaling", "Upscaling", {"Off", "FSR 1"}, 0)
+        .help("How the picture is brought up to the window when it is drawn smaller than the window. Off: "
+              "smooth (bilinear) scaling, as before. FSR 1: AMD FidelityFX Super Resolution 1, which keeps "
+              "edges sharp. It does nothing when the picture is drawn at or above the window's size: lower "
+              "the internal resolution, or pick a render resolution below.")
+        .on_change([](int) { apply_upscaling(); });
+static bool fsr_on() { return s_upscaling.get() == 1; }
+static bool fsr_render_free() { return fsr_on() && s_match_window.get(); }
+static auto& s_fsr_sharpness =
+    settings::slider("graphics.fsr_sharpness", "Graphics/Upscaling", "FSR sharpness", 0.2f, 0.0f, 2.0f)
+        .step(0.05)
+        .format("%.2f stops")
+        .help("How much FSR 1 sharpens (RCAS). 0 is the most; each stop halves it, so 2 is a quarter. AMD "
+              "recommends 0.2.")
+        .enabled_if(fsr_on, "Upscaling is off.")
+        .on_change([](float v) { gx::render_set_sharpness(v); });
+// AMD's FSR 1 quality modes: the window's size divided by 1.3, 1.5, 1.7 and 2 in each axis.
+static const float kRenderFractions[] = {1.0f, 1.0f / 1.3f, 1.0f / 1.5f, 1.0f / 1.7f, 0.5f};
+static auto& s_fsr_render =
+    settings::choice("graphics.fsr_render", "Graphics/Upscaling", "Render resolution",
+                     {"Window", "Ultra quality", "Quality", "Balanced", "Performance"}, 0)
+        .help("With Match window, draws the game below the window's resolution, and FSR 1 brings it up to the "
+              "window: Ultra quality 77%, Quality 67%, Balanced 59%, Performance 50% of the window in each "
+              "direction. Lower is faster and softer. Window draws at the window's own size, where FSR 1 has "
+              "nothing to do. Without Match window, the internal resolution sets the size instead.")
+        .enabled_if(fsr_render_free, "Needs Upscaling at FSR 1 and Match window on.")
+        .on_change([](int) { apply_upscaling(); });
+static void apply_upscaling() {
+    gx::render_set_upscaler(s_upscaling.get());
+    gx::render_set_sharpness(s_fsr_sharpness.get());
+    gx::render_set_match_fraction(fsr_on() ? kRenderFractions[s_fsr_render.get()] : 1.0f);
+}
+static void draw_upscaling_note() {
+    if (!fsr_on()) return;
+    int iw, ih, ow, oh;
+    if (gx::render_upscaled(&iw, &ih, &ow, &oh))
+        ImGui::TextDisabled("FSR 1 brings %dx%d up to %dx%d.", iw, ih, ow, oh);
+    else
+        ImGui::TextDisabled("FSR 1 is idle: the picture is drawn at or above the window's size.");
+}
+
 static void draw_scale_note() {
     int w = 0, h = 0;
     gx::render_picture_size(&w, &h);
@@ -150,6 +196,7 @@ static void draw_report() {
 static const bool s_help = [] {
     add_draw("Graphics/Display", draw_aspect_note);
     add_draw("Graphics/Rendering", draw_scale_note);
+    add_draw("Graphics/Upscaling", draw_upscaling_note);
     add_draw("Help/About", draw_about);
     add_draw("Help/Report a problem", draw_report);
     add_draw("Help/Keys", draw_keys);
@@ -184,6 +231,7 @@ void pages_startup(float& scale, bool& match_window, bool& fullscreen, bool aspe
         gx::render_set_aspect(kAspects[s_aspect.get()]);
     }
     audio_set_volume(s_volume.get() / 100.0f);
+    apply_upscaling();
 }
 
 void pages_frame() {

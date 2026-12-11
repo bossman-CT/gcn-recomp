@@ -7,6 +7,7 @@
 #include "render_gl.h"
 #include "shadergen.h"
 #include "texcoord.h"
+#include "fsr1_glsl.h"
 #include "gl.h"
 #include <cstdlib>
 #include <algorithm>
@@ -2835,7 +2836,122 @@ static uint32_t g_shown_w = 640, g_shown_h = 480;
 static void blit_to_output(const EfbCopyCmd& c, GLuint src_tex) {
     blit_rect_to_output(src_tex, EFB_W, EFB_H, c.src_x, c.src_y, c.src_w, c.src_h);
 }
+// ---- Upscaling (render_set_upscaler) ----
+// FSR 1 runs in the present, in place of the bilinear blit, when the picture is drawn
+// smaller than the rect it is shown in: EASU into g_fsr_tex at the rect's size, then RCAS
+// from there to the output. Its programs are built at its first use, so with it off nothing
+// of it exists and the present is exactly what it always was.
+static int g_upscaler = 0;
+static float g_fsr_stops = 0.2f;
+static GLuint g_easu_prog, g_rcas_prog;
+static GLint g_easu_u_src, g_easu_u_map, g_easu_u_origin, g_easu_u_bounds;
+static GLint g_rcas_u_src, g_rcas_u_origin, g_rcas_u_sharp;
+static GLuint g_fsr_tex, g_fsr_fbo;
+static int g_fsr_w, g_fsr_h;
+static bool g_fsr_last;                  // the last present went through FSR
+static int g_fsr_in_w, g_fsr_in_h, g_fsr_out_w, g_fsr_out_h;
+
+// GCN_UPSCALE_TIMING=1: the GPU time of each present's blit, or its FSR passes, averaged and
+// printed every 300 presents (desktop GL only: GL ES has no timer queries without an extension).
+static void upscale_timing(bool begin) {
+#ifndef GCN_GL_ES
+    static const bool on = [] { const char* v = getenv("GCN_UPSCALE_TIMING"); return v && atoi(v); }();
+    if (!on) return;
+    static GLuint q[4];
+    static int frame, pending;
+    static double total_ms;
+    static int counted;
+    if (!q[0]) glGenQueries(4, q);
+    if (begin) {
+        glBeginQuery(GL_TIME_ELAPSED, q[frame & 3]);
+        return;
+    }
+    glEndQuery(GL_TIME_ELAPSED);
+    frame++;
+    if (++pending < 4) return;
+    // Three presents behind, so the answer is there without a wait.
+    GLuint64 ns = 0;
+    glGetQueryObjectui64v(q[frame & 3], GL_QUERY_RESULT, &ns);
+    pending--;
+    total_ms += ns / 1e6;
+    if (++counted == 300) {
+        fprintf(stderr, "[upscale] %s %dx%d -> %dx%d: %.3f ms a present (GPU, mean of 300)\n",
+                g_fsr_last ? "fsr1" : "blit", g_fsr_in_w, g_fsr_in_h, g_fsr_out_w, g_fsr_out_h, total_ms / counted);
+        total_ms = 0;
+        counted = 0;
+    }
+#else
+    (void)begin;
+#endif
+}
+
+static void fsr_programs() {
+    if (g_easu_prog) return;
+    const GLuint vs = compile(GL_VERTEX_SHADER, glsl_header_with_clip() + kCopyVS);
+    g_easu_prog = link(vs, compile(GL_FRAGMENT_SHADER, std::string(GCN_GLSL_VERSION) + kFsrEasuFS));
+    g_easu_u_src = glGetUniformLocation(g_easu_prog, "u_src");
+    g_easu_u_map = glGetUniformLocation(g_easu_prog, "u_map");
+    g_easu_u_origin = glGetUniformLocation(g_easu_prog, "u_origin");
+    g_easu_u_bounds = glGetUniformLocation(g_easu_prog, "u_bounds");
+    g_rcas_prog = link(vs, compile(GL_FRAGMENT_SHADER, std::string(GCN_GLSL_VERSION) + kFsrRcasFS));
+    g_rcas_u_src = glGetUniformLocation(g_rcas_prog, "u_src");
+    g_rcas_u_origin = glGetUniformLocation(g_rcas_prog, "u_origin");
+    g_rcas_u_sharp = glGetUniformLocation(g_rcas_prog, "u_sharp");
+    glGenTextures(1, &g_fsr_tex);
+    glGenFramebuffers(1, &g_fsr_fbo);
+}
+
+// EASU: the input rect (texels x0..x1, y0..y1 of src_tex, GL rows) scaled to w x h in
+// g_fsr_tex. Leaves g_fsr_fbo bound.
+static void fsr_easu(GLuint src_tex, float x0, float y0, float x1, float y1, int w, int h) {
+    fsr_programs();
+    if (w != g_fsr_w || h != g_fsr_h) {
+        glBindTexture(GL_TEXTURE_2D, g_fsr_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_fsr_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fsr_tex, 0);
+        g_fsr_w = w;
+        g_fsr_h = h;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, g_fsr_fbo);
+    glViewport(0, 0, w, h);
+    glUseProgram(g_easu_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, src_tex);
+    glBindSampler(0, 0);
+    glUniform1i(g_easu_u_src, 0);
+    glUniform4f(g_easu_u_map, x0, y0, (x1 - x0) / w, (y1 - y0) / h);
+    glUniform2f(g_easu_u_origin, 0.0f, 0.0f);
+    glUniform4i(g_easu_u_bounds, (int)floorf(x0), (int)floorf(y0), (int)ceilf(x1) - 1, (int)ceilf(y1) - 1);
+    glBindVertexArray(g_copy_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
 static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh) {
+    upscale_timing(true);
+    const EfbRect vp = output_viewport(g_present_wide);
+    // The rect in texels of src_tex, which is the guest's tex_w x tex_h at the internal
+    // scale, rows counted up from the bottom.
+    const float in_x0 = rx * g_scale, in_x1 = (rx + rw) * g_scale;
+    const float in_y0 = (tex_h - ry - rh) * g_scale, in_y1 = (tex_h - ry) * g_scale;
+    const float in_w = in_x1 - in_x0, in_h = in_y1 - in_y0;
+    // Only to upscale: at or above the output's size a picture is shown as before.
+    const bool fsr = g_upscaler == 1 && vp.w > 0 && vp.h > 0 && in_w <= vp.w && in_h <= vp.h &&
+                     (in_w < vp.w || in_h < vp.h);
+    g_fsr_last = fsr;
+    g_fsr_in_w = (int)in_w, g_fsr_in_h = (int)in_h, g_fsr_out_w = vp.w, g_fsr_out_h = vp.h;
+    if (fsr) {
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        set_logic_op_off();
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        g_gl_cull = 0;
+        glColorMask(1, 1, 1, 1);
+        fsr_easu(src_tex, in_x0, in_y0, in_x1, in_y1, vp.w, vp.h);
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, g_output_fbo);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
@@ -2847,10 +2963,21 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
     glViewport(0, 0, g_win_w, g_win_h);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    const EfbRect vp = output_viewport(g_present_wide);
     glViewport(vp.x, vp.y, vp.w, vp.h);
     g_shown_w = rw;
     g_shown_h = rh;
+    if (fsr) {
+        glUseProgram(g_rcas_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, g_fsr_tex);
+        glUniform1i(g_rcas_u_src, 0);
+        glUniform2f(g_rcas_u_origin, (float)vp.x, (float)vp.y);
+        glUniform1f(g_rcas_u_sharp, exp2f(-g_fsr_stops));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArray(g_vao);
+        upscale_timing(false);
+        return;
+    }
     glUseProgram(g_blit_prog);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, src_tex);
@@ -2861,6 +2988,7 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
     glBindVertexArray(g_copy_vao);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(g_vao);
+    upscale_timing(false);
 }
 
 // The external framebuffers. A game whose EFB cannot hold a whole frame (anti-aliased,
@@ -2949,6 +3077,24 @@ static Xfb* xfb_write(const EfbCopyCmd& c) {
     return &x;
 }
 
+// The rect the last frame was presented in, read back from the output (GCN_DUMP_OUTPUT).
+static void dump_output_rect() {
+    const EfbRect vp = output_viewport(g_present_wide);
+    if (vp.w <= 0 || vp.h <= 0) return;
+    std::vector<uint8_t> px((size_t)vp.w * vp.h * 4), flipped(px.size());
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_output_fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(vp.x, vp.y, vp.w, vp.h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    const size_t stride = (size_t)vp.w * 4;
+    for (int y = 0; y < vp.h; y++) {
+        memcpy(&flipped[(size_t)y * stride], &px[(size_t)(vp.h - 1 - y) * stride], stride);
+        for (int x = 0; x < vp.w; x++) flipped[((size_t)y * vp.w + x) * 4 + 3] = 255;
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/frame_%05u%s.png", g_dump_dir, g_present_count, g_dump_suffix);
+    write_png(path, flipped.data(), vp.w, vp.h);
+}
+
 static void present(const EfbCopyCmd& c) {
     g_present_wide = g_frame_wide;
     // A copy that is part of a frame: into the XFB, and nothing to show unless it was the
@@ -3021,13 +3167,17 @@ static void present(const EfbCopyCmd& c) {
     const bool dump = g_dump_dir && (!times.empty() ? timed : picked.empty()
         ? g_dump_every && in_range && g_present_count % g_dump_every == 0
         : std::binary_search(picked.begin(), picked.end(), g_present_count));
+    // GCN_DUMP_OUTPUT=1: the dumps are of the picture as shown in the output, at the output's
+    // size and after any upscaling, instead of the EFB at the internal scale.
+    static const bool dump_output = [] { const char* v = getenv("GCN_DUMP_OUTPUT"); return v && atoi(v); }();
     if (xfb) {
-        if (dump) dump_xfb(*xfb, c.dst_w);
+        if (dump && !dump_output) dump_xfb(*xfb, c.dst_w);
         blit_rect_to_output(xfb->tex, c.dst_w, xfb->h, 0, 0, c.dst_w, xfb->h);
-        return;
+    } else {
+        if (dump && !dump_output) dump_efb(c);
+        blit_to_output(c, g_efb_color);
     }
-    if (dump) dump_efb(c);
-    blit_to_output(c, g_efb_color);
+    if (dump && dump_output) dump_output_rect();
 }
 
 void render_set_output_fbo(unsigned fbo) { g_output_fbo = (GLuint)fbo; }
@@ -3888,6 +4038,13 @@ void render_set_aspect(float aspect) {
     g_wide_s = aspect > 4.0f / 3.0f + 1e-3f ? (4.0f / 3.0f) / aspect : 1.0f;
 }
 float render_aspect() { return (4.0f / 3.0f) / g_wide_s; }
+
+void render_set_upscaler(int mode) { g_upscaler = mode; }
+void render_set_sharpness(float stops) { g_fsr_stops = std::min(std::max(stops, 0.0f), 4.0f); }
+bool render_upscaled(int* in_w, int* in_h, int* out_w, int* out_h) {
+    *in_w = g_fsr_in_w, *in_h = g_fsr_in_h, *out_w = g_fsr_out_w, *out_h = g_fsr_out_h;
+    return g_fsr_last;
+}
 bool render_presented_wide() { return g_present_wide; }
 void render_set_wide_anchor(float split) { g_wide_split = split; }
 void render_set_wide_full(float full) { g_wide_full = full; }
@@ -5133,10 +5290,12 @@ static float g_match_pending = 0.0f;  // an answer waiting to hold
 static int g_match_held = 0;          // frames it has
 static constexpr int kMatchHold = 8;
 
+static float g_match_fraction = 1.0f;  // render_set_match_fraction
+
 static float match_output_scale() {
     if (g_win_w <= 0 || g_win_h <= 0 || !g_shown_w || !g_shown_h) return g_scale;
     const EfbRect vp = output_viewport(g_wide_s != 1.0f);
-    const float need = std::max((float)vp.w / (float)g_shown_w, (float)vp.h / (float)g_shown_h);
+    const float need = g_match_fraction * std::max((float)vp.w / (float)g_shown_w, (float)vp.h / (float)g_shown_h);
     return quantize_scale(ceilf(need * 16.0f - 1e-3f) / 16.0f);
 }
 
@@ -5166,6 +5325,12 @@ void render_set_match_output(bool on) {
     g_match_output = on;
 }
 bool render_match_output() { return g_match_output; }
+void render_set_match_fraction(float f) {
+    f = std::min(std::max(f, 0.25f), 1.0f);
+    if (f == g_match_fraction) return;
+    g_match_fraction = f;
+    if (g_match_output) g_match_now = true;
+}
 void render_picture_size(int* w, int* h) {
     *w = sc((int)g_shown_w);
     *h = sc((int)g_shown_h);

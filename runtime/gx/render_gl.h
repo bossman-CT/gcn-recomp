@@ -66,6 +66,20 @@ void render_set_window_size(int w, int h);
 // paths never use it. --scale=window on the command line.
 void render_set_match_output(bool on);
 bool render_match_output();
+// Match output at a fraction of the output's size (0.25 to 1; 1, the default, is the output's
+// own), for an upscaler to bring up to the output's size. Takes effect at the next frame.
+void render_set_match_fraction(float f);
+
+// ---- Upscaling ----
+// How the picture is brought up to the rect it is shown in, when it is drawn smaller:
+// 0 (the default) a bilinear blit, exactly as it always was; 1 AMD FidelityFX Super
+// Resolution 1 (EASU, then RCAS). A picture drawn at or above the rect's size is always shown
+// by the blit. See graphics.md, "Upscaling".
+void render_set_upscaler(int mode);
+// RCAS sharpening in stops: 0 is the most, each stop halves it. Default 0.2.
+void render_set_sharpness(float stops);
+// Whether the last present went through the upscaler, and the sizes it went from and to.
+bool render_upscaled(int* in_w, int* in_h, int* out_w, int* out_h);
 
 // ---- Widescreen ----
 // Show frames with a 3D scene at `aspect` (width over height, 16/9 say) instead of 4:3; 4/3
