@@ -229,6 +229,10 @@ bool plat_read_at(PlatFile* f, uint64_t offset, void* dst, uint32_t len) {
 #include <csignal>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/utsname.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/resource.h>
@@ -687,6 +691,111 @@ static void redirect_unattended_stderr(const std::string& dir) {
     if (h == INVALID_HANDLE_VALUE) return;
     SetStdHandle(STD_ERROR_HANDLE, h);  // for anything that writes to the handle directly
     std::thread(log_trim_loop, h).detach();
+}
+#endif
+
+// A crash.txt entry starts "YYYY-MM-DD HH:MM:SS  ".
+static bool is_entry(const std::string& s, size_t at) {
+    static const char kShape[] = "dddd-dd-dd dd:dd:dd  ";
+    for (size_t i = 0; kShape[i]; i++) {
+        if (at + i >= s.size()) return false;
+        const char c = s[at + i];
+        if (kShape[i] == 'd' ? !isdigit((unsigned char)c) : c != kShape[i]) return false;
+    }
+    return true;
+}
+
+std::string plat_last_fatal() {
+    if (g_log_dir.empty()) return {};
+    FILE* f = fopen((g_log_dir + "/crash.txt").c_str(), "rb");
+    if (!f) return {};
+    // The end of the file is enough: one message is far shorter than this.
+    std::string tail(16384, '\0');
+    if (fseek(f, 0, SEEK_END) == 0) {
+        const long size = ftell(f);
+        fseek(f, size > (long)tail.size() ? size - (long)tail.size() : 0, SEEK_SET);
+    }
+    tail.resize(fread(&tail[0], 1, tail.size(), f));
+    fclose(f);
+    for (size_t at = tail.size(); at-- > 0;)
+        if ((at == 0 || tail[at - 1] == '\n') && is_entry(tail, at)) return tail.substr(at);
+    return {};
+}
+
+static std::string trimmed(const std::string& s) {
+    const size_t a = s.find_first_not_of(" \t\r\n\"");
+    const size_t b = s.find_last_not_of(" \t\r\n\"");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+#ifdef _WIN32
+static std::string registry_text(const char* key, const char* name) {
+    char text[256] = "";
+    DWORD size = sizeof(text);
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ, nullptr, text, &size) != ERROR_SUCCESS) return {};
+    return trimmed(text);
+}
+
+std::string plat_os_name() {
+    // RtlGetVersion: GetVersionEx tells a program without a manifest an old version.
+    const HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    auto version = (LONG(WINAPI*)(OSVERSIONINFOW*))(void*)GetProcAddress(nt, "RtlGetVersion");
+    OSVERSIONINFOW v{};
+    v.dwOSVersionInfoSize = sizeof(v);
+    std::string s = "Windows";
+    if (version && version(&v) == 0) {
+        if (v.dwMajorVersion == 10) s += v.dwBuildNumber >= 22000 ? " 11" : " 10";
+        else s += " " + std::to_string(v.dwMajorVersion) + "." + std::to_string(v.dwMinorVersion);
+        const std::string release =
+            registry_text("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "DisplayVersion");
+        s += " (" + (release.empty() ? "" : release + ", ") + "build " + std::to_string(v.dwBuildNumber) + ")";
+    }
+    if (auto wine = (const char* (*)())(void*)GetProcAddress(nt, "wine_get_version"))
+        s += std::string(" under Wine ") + wine();
+    return s;
+}
+
+std::string plat_cpu_name() {
+    const std::string name =
+        registry_text("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString");
+    return name.empty() ? "unknown CPU" : name;
+}
+#else
+// The text after `key`'s separator on the first line of `path` that starts with it.
+[[maybe_unused]] static std::string file_value(const char* path, const char* key, char separator) {
+    std::string value;
+    if (FILE* f = fopen(path, "rb")) {
+        char line[512];
+        while (value.empty() && fgets(line, sizeof(line), f)) {
+            if (strncmp(line, key, strlen(key)) != 0) continue;
+            if (const char* p = strchr(line, separator)) value = trimmed(p + 1);
+        }
+        fclose(f);
+    }
+    return value;
+}
+
+std::string plat_os_name() {
+    struct utsname u{};
+    const std::string kernel = uname(&u) == 0 ? std::string(u.sysname) + " " + u.release : "unknown OS";
+#ifdef __ANDROID__
+    return "Android (" + kernel + ")";
+#else
+    const std::string distro = file_value("/etc/os-release", "PRETTY_NAME=", '=');
+    return distro.empty() ? kernel : distro + " (" + kernel + ")";
+#endif
+}
+
+std::string plat_cpu_name() {
+#ifdef __APPLE__
+    char text[256] = "";
+    size_t size = sizeof(text);
+    if (sysctlbyname("machdep.cpu.brand_string", text, &size, nullptr, 0) == 0) return text;
+#else
+    const std::string name = file_value("/proc/cpuinfo", "model name", ':');
+    if (!name.empty()) return name;
+#endif
+    return "unknown CPU";
 }
 #endif
 

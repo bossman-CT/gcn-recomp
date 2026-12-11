@@ -2,12 +2,15 @@
 // renderer, the sound). A game's own entries come from its SOURCES. See overlay.h.
 #include "overlay.h"
 #include "menu.h"
+#include "report.h"
 #include "settings.h"
 #include "gx/gl.h"
 #include "gx/render_gl.h"
 #include <SDL.h>
 #include "imgui.h"
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 void audio_set_volume(float v);
@@ -25,7 +28,7 @@ static const bool s_entries = [] {
                  "Reset the console? Anything not saved in the game is lost.");
     menu::button("Game", "Quit", quit, "Closes the game.", "Quit the game? Anything not saved in the game is lost.");
     menu::layout("Graphics", {"Display", "Rendering"});
-    menu::layout("Help", {"About", "Keys", "Files"});
+    menu::layout("Help", {"About", "Report a problem", "Keys", "Files"});
     return true;
 }();
 
@@ -108,10 +111,47 @@ static void draw_files() {
                        settings::file_path().c_str());
     ImGui::TextWrapped("Controller bindings: controls.txt. The memory card and logs: saves/.");
 }
+// A bug report the player reads here, then takes to GitHub or the clipboard (report.h).
+// GCN_REPORT=1 prints it and its link once, for a test without a browser.
+static void draw_report() {
+    static report::Report r;
+    static uint32_t built, copied;
+    static bool failed;
+    const uint32_t now = SDL_GetTicks() | 1;
+    if (!built || now - built > 1000) {
+        const bool first = !built;
+        built = now;
+        r = report::build((const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
+        if (first && getenv("GCN_REPORT")) {
+            fprintf(stderr, "[report] text:\n%s\n[report] link (%zu characters): %s\n", r.text.c_str(), r.url.size(),
+                    r.url.c_str());
+            fflush(stderr);
+        }
+    }
+    if (!r.url.empty()) {
+        ImGui::TextWrapped("Open on GitHub opens the bug report form in your browser, filled in with the text below. "
+                           "Nothing is sent until you press Submit there.");
+        if (ImGui::Button("Open on GitHub")) failed = SDL_OpenURL(r.url.c_str()) != 0;
+        ImGui::SameLine();
+    }
+    if (ImGui::Button("Copy system info")) copied = SDL_SetClipboardText(r.text.c_str()) == 0 ? now : 0;
+    if (copied && now - copied < 3000) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("Copied.");
+    }
+    if (failed) ImGui::TextWrapped("The browser did not open. Use Copy system info, and paste it into the form.");
+    if (r.shortened) ImGui::TextWrapped("The form gets a shorter list of settings. Copy system info has all of it.");
+    ImGui::BeginChild("##report", ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 10), ImGuiChildFlags_Borders);
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(r.text.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::EndChild();
+}
 static const bool s_help = [] {
     add_draw("Graphics/Display", draw_aspect_note);
     add_draw("Graphics/Rendering", draw_scale_note);
     add_draw("Help/About", draw_about);
+    add_draw("Help/Report a problem", draw_report);
     add_draw("Help/Keys", draw_keys);
     add_draw("Help/Files", draw_files);
     return true;

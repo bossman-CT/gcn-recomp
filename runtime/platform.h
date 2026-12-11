@@ -37,6 +37,13 @@ void plat_record_fatal(const char* msg);
 // Windows when stderr reaches nothing that outlives the process (a launcher, a double-click),
 // for last-run.log, which stderr is then sent to. Call first thing in main.
 void plat_log_init(const char* dir);
+// The last message plat_record_fatal wrote to crash.txt, its time first, or empty. The
+// message may run over several lines, and may name files: report::scrub() it before it
+// leaves the machine.
+std::string plat_last_fatal();
+// The host, as a bug report names it: the operating system with its version, and the CPU.
+std::string plat_os_name();
+std::string plat_cpu_name();
 // Exit immediately without running destructors or flushing other threads' buffers.
 [[noreturn]] void plat_exit_now(int code);
 // Replace this process with a fresh run of the same program and arguments (argv as main
