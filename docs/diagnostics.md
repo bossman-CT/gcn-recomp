@@ -989,8 +989,31 @@ keeps the instruction it replaces -- the first instruction of `OSAllocFromHeap` 
 ## System fonts
 
 The SDK's `OSInitFont` reads the console's two system fonts (ANSI and Shift-JIS) from the
-IPL ROM over EXI. The runtime serves replacements at the ROM offsets the loader reads:
-Dolphin's Yay0 fonts, generated from Droid Sans (Apache-2.0, `fonts/font-licenses.txt`),
-not Nintendo's. They load from `fonts/` in this repository, or from `GCN_FONT_DIR`. A
-missing or invalid file is logged under `--log=exi`, and the game's system text is then
-blank.
+IPL ROM over EXI. The runtime serves them at the ROM offsets the loader reads, from one of
+two places:
+
+- **The player's own IPL dump**, which holds the console's real fonts. Nobody may ship these,
+  so the player dumps the IPL from their own console. The runtime reads `<save dir>/IPL.bin`
+  (or `ipl.bin`), or the file `GCN_IPL` names. It uses the dump only if the file is 2 MiB
+  and the CRC-32 of the ROM is a known good dump (the list Redump keeps: NTSC 1.0, 1.1 and
+  1.2, MPAL 1.1, PAL 1.0 and 1.2, Triforce 1.0). It takes the Shift-JIS font from offset
+  `0x1AFF00` (`0x4A24D` bytes) and the ANSI font from `0x1FCF00` (`0x2575` bytes). These
+  bytes are outside the scrambled part of the ROM, so they are read as they are.
+- **The substitutes**, Dolphin's Yay0 fonts generated from Droid Sans (Apache-2.0,
+  `fonts/font-licenses.txt`), not Nintendo's. They load from `fonts/` in this repository, or
+  from `GCN_FONT_DIR`. A missing or invalid file is logged, and the game's system text is
+  then blank.
+
+The setting `graphics.system_font` (Graphics > Text > System font) chooses: `console` (the
+default) uses a good dump when there is one, and `substitute` always uses the substitutes.
+It applies after a restart. At boot the log has one line, `[ipl] System font: ...`, that
+says which font is in use and, for the substitute, why: no dump, the wrong size, an unknown
+CRC-32, no fonts at the offsets, or the setting. The menu shows the same text under the
+setting.
+
+`GCN_IPL_ANY_HASH=1` takes a dump with an unknown CRC-32. It is for tests only: a made-up
+2 MiB file with the substitutes at the two offsets checks the path without a real dump.
+
+The font is guest data, so a replay must use the font its recording used. A run with the
+console's font and a run with the substitute part at the first frame that lays out system
+text.

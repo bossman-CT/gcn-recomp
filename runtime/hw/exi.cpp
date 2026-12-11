@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 #include "memcard.h"
+#include "../menu.h"
+#include "../settings.h"
 
 static std::unique_ptr<MemCard> g_card_a;
 
@@ -23,14 +25,33 @@ static bool g_ipl_have_cmd;
 static uint32_t g_ipl_pos;
 static std::string g_uart_line;
 
-// The system fonts the SDK's OSInitFont reads from the IPL ROM, as Yay0-compressed images:
-// replacements (fonts/, from Dolphin) rather than Nintendo's, served at the ROM offsets the
-// font loader reads. GCN_FONT_DIR overrides where they are loaded from.
+// The system fonts the SDK's OSInitFont reads from the IPL ROM, as Yay0-compressed images,
+// served at the ROM offsets the font loader reads. They come from the player's own IPL dump
+// when there is a known one (the console's own fonts, which cannot be shipped), else from
+// the substitutes in fonts/ (Dolphin's, made from Droid Sans). GCN_FONT_DIR overrides where
+// the substitutes are loaded from.
 #ifndef GCN_DEFAULT_FONT_DIR
 #define GCN_DEFAULT_FONT_DIR "fonts"
 #endif
 static constexpr uint32_t kRomFontSjis = 0x001AFF00, kRomFontAnsi = 0x001FCF00;
+// The fonts' sizes in a dump, and the size of a dump: the ROM is 2 MiB.
+static constexpr uint32_t kRomFontSjisSize = 0x0004A24D, kRomFontAnsiSize = 0x00002575;
+static constexpr uint32_t kIplSize = 0x00200000;
 static std::vector<uint8_t> g_font_sjis, g_font_ansi;
+
+static auto& s_system_font =
+    settings::choice("graphics.system_font", "Graphics/Text", "System font", {"Console", "Substitute"}, 0)
+        .flags(settings::Restart)
+        .help("The font the console keeps in its IPL ROM, for a game's system text. Console reads it from "
+              "your own IPL dump, IPL.bin in the save folder (or the file GCN_IPL names), when that is a known "
+              "dump. "
+              "Without one, or with Substitute, the game uses a free substitute font.");
+// Which font is in use and why, for the menu and the log; written once, at exi_init.
+static char g_font_note[320] = "System font: not loaded yet.";
+static const bool s_font_note = [] {
+    menu::note("Graphics/Text", g_font_note);
+    return true;
+}();
 
 static std::vector<uint8_t> load_rom_font(const char* name) {
     const char* dir = getenv("GCN_FONT_DIR");
@@ -38,10 +59,100 @@ static std::vector<uint8_t> load_rom_font(const char* name) {
     std::ifstream f(path, std::ios::binary);
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (data.size() < 4 || memcmp(data.data(), "Yay0", 4) != 0) {
-        LOG(LOG_EXI, "IPL font %s missing or not Yay0: system text will be blank", path.c_str());
+        fprintf(stderr, "[ipl] font %s missing or not Yay0: system text will be blank\n", path.c_str());
         return {};
     }
     return data;
+}
+
+// CRC-32 (the zlib one), the hash the known IPL dumps are listed by.
+static uint32_t crc32_of(const uint8_t* p, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+    }
+    return ~c;
+}
+
+// The IPL ROM revisions known as good dumps, by the CRC-32 of the 2 MiB ROM (Redump's list).
+struct KnownIpl {
+    uint32_t crc;
+    const char* name;
+};
+static constexpr KnownIpl kKnownIpls[] = {
+    {0x6DAC1F2Au, "NTSC 1.0"},           {0xD5E6FEEAu, "NTSC 1.1"},
+    {0xD235E3F9u, "NTSC 1.2 (DOL-001)"}, {0x86573808u, "NTSC 1.2 (DOL-101)"},
+    {0x667D0B64u, "MPAL 1.1"},           {0x4F319F43u, "PAL 1.0"},
+    {0xAD1B7F16u, "PAL 1.2"},            {0xD1883221u, "Triforce 1.0"},
+};
+
+// Where the player's IPL dump is: GCN_IPL, else IPL.bin (or ipl.bin) in the save directory.
+static std::string ipl_dump_path() {
+    if (const char* p = getenv("GCN_IPL"); p && *p) return p;
+    const std::string dir = g_save_dir ? g_save_dir : "saves";
+    const std::string upper = dir + "/IPL.bin", lower = dir + "/ipl.bin";
+    if (!plat_readable(upper.c_str()) && plat_readable(lower.c_str())) return lower;
+    return upper;
+}
+
+// The fonts from the player's IPL dump. True with both fonts read; false, with `why` said,
+// when there is no dump or it is not one to use. GCN_IPL_ANY_HASH=1 takes a dump whose hash
+// is not known, for a test with a made-up ROM.
+static bool load_ipl_fonts(std::string& why) {
+    const std::string path = ipl_dump_path();
+    char buf[200];
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        why = "no IPL dump at " + path;
+        return false;
+    }
+    std::vector<uint8_t> rom(kIplSize);
+    f.read((char*)rom.data(), kIplSize);
+    if ((size_t)f.gcount() != kIplSize) {
+        snprintf(buf, sizeof(buf), "%s is %u bytes, not an IPL dump (2 MiB)", path.c_str(), (unsigned)f.gcount());
+        why = buf;
+        return false;
+    }
+    const uint32_t crc = crc32_of(rom.data(), kIplSize);
+    const char* name = nullptr;
+    for (const KnownIpl& k : kKnownIpls)
+        if (k.crc == crc) name = k.name;
+    const char* any = getenv("GCN_IPL_ANY_HASH");
+    const bool any_hash = any && *any && strcmp(any, "0") != 0;
+    if (!name && !any_hash) {
+        snprintf(buf, sizeof(buf), "%s is not a known IPL dump (CRC32 %08X)", path.c_str(), crc);
+        why = buf;
+        return false;
+    }
+    const uint8_t* sjis = rom.data() + kRomFontSjis;
+    const uint8_t* ansi = rom.data() + kRomFontAnsi;
+    if (memcmp(sjis, "Yay0", 4) != 0 || memcmp(ansi, "Yay0", 4) != 0) {
+        snprintf(buf, sizeof(buf), "%s has no fonts at the font offsets", path.c_str());
+        why = buf;
+        return false;
+    }
+    g_font_sjis.assign(sjis, sjis + kRomFontSjisSize);
+    g_font_ansi.assign(ansi, ansi + kRomFontAnsiSize);
+    if (name) snprintf(buf, sizeof(buf), "%s, IPL %s", path.c_str(), name);
+    else snprintf(buf, sizeof(buf), "%s, CRC32 %08X not known, hash check skipped (GCN_IPL_ANY_HASH)", path.c_str(), crc);
+    why = buf;
+    return true;
+}
+
+// Chooses the fonts: the console's from the dump when the setting allows and the dump is
+// good, else the substitutes. Says which, once, in the log and in the menu.
+static void load_system_fonts() {
+    std::string why;
+    if (s_system_font.get() == 0 && load_ipl_fonts(why)) {
+        snprintf(g_font_note, sizeof(g_font_note), "In use: the console's font, from %s.", why.c_str());
+    } else {
+        if (s_system_font.get() != 0) why = "Substitute is chosen";
+        g_font_ansi = load_rom_font("font_western.bin");
+        g_font_sjis = load_rom_font("font_japanese.bin");
+        snprintf(g_font_note, sizeof(g_font_note), "In use: the substitute font (%s).", why.c_str());
+    }
+    fprintf(stderr, "[ipl] System font: %s\n", g_font_note + 8);
 }
 
 static void sram_init() {
@@ -170,8 +281,7 @@ const char* g_memcard_path;
 
 void exi_init() {
     sram_init();
-    g_font_ansi = load_rom_font("font_western.bin");
-    g_font_sjis = load_rom_font("font_japanese.bin");
+    load_system_fonts();
     const std::string path = g_memcard_path ? std::string(g_memcard_path)
                            : g_save_dir ? std::string(g_save_dir) + "/memcard_a.raw"
                                         : std::string("saves/memcard_a.raw");

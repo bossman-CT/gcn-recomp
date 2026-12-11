@@ -3,3 +3,10 @@ __pycache__/
 build*/
 tools/dtk
 tools/dtk.exe
+# A console IPL (BIOS) dump, which the runtime reads for the system fonts: never commit one.
+IPL.bin
+ipl.bin
+*.ipl
+gc-ntsc-*.bin
+gc-pal-*.bin
+gc-mpal-*.bin
