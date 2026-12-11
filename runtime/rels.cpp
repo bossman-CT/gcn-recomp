@@ -38,11 +38,36 @@ constexpr int MAX_LIVE = 512;
 Live g_live[MAX_LIVE];
 std::atomic<int> g_live_count{0};
 
-int module_index(uint32_t id) {
+// Which of the recompiled modules is the one at `info`. Modules may share an id, so the
+// id selects the candidates and the section sizes choose among them. OSLink rewrites the
+// section table's offsets (and the table's own pointer) but not its sizes, so this gives
+// the same answer before a link, after it and before an unlink.
+bool sizes_match(const RecompRel& m, uint32_t info) {
+    const uint32_t nsec = LD32(info + 0x0C);
+    uint32_t table = LD32(info + 0x10);
+    if (table < 0x80000000u) table += info;
+    if (nsec > REL_MAX_SECTIONS) return false;
+    uint32_t sizes[REL_MAX_SECTIONS] = {};
+    for (uint32_t i = 0; i < m.count; i++) {
+        if (m.sections[i].index >= nsec) return false;
+        sizes[m.sections[i].index] = m.sections[i].size;
+    }
+    for (uint32_t i = 0; i < nsec; i++)
+        if (LD32(table + i * 8 + 4) != sizes[i]) return false;
+    return true;
+}
+
+int module_index(uint32_t info) {
+    const uint32_t id = LD32(info);
     for (uint32_t k = 0; k < g_recomp_rel_count; k++)
-        if (g_recomp_rels[k].id == id) return (int)k;
+        if (g_recomp_rels[k].id == id && sizes_match(g_recomp_rels[k], info)) return (int)k;
     return -1;
 }
+
+// Whether each module is linked now, and when it was last linked.
+bool g_linked[REL_MAX_MODULES];
+uint32_t g_link_stamp[REL_MAX_MODULES];
+uint32_t g_link_counter;
 
 void forget(uint32_t info) {
     int n = g_live_count.load(std::memory_order_acquire);
@@ -105,7 +130,7 @@ std::string module_name(uint32_t info) {
 // for the build to recompile (gcn_add_game's REL_RUNTIME); GCN_REL_DUMP_WANT=a,b ends the
 // run once those are written.
 void rels_linking(uint32_t info) {
-    if (module_index(LD32(info)) >= 0) return;
+    if (module_index(info) >= 0) return;
     const char* dir = getenv("GCN_REL_DUMP");
     if (!dir) return;
     const std::string name = module_name(info);
@@ -134,13 +159,21 @@ void rels_linking(uint32_t info) {
 
 void rels_linked(uint32_t info) {
     const uint32_t id = LD32(info);
-    const int k = module_index(id);
+    const int k = module_index(info);
     if (k < 0) {
-        LOG(LOG_OS, "OSLink: module %u at %08X was not recompiled\n", id, info);
+        LOG(LOG_OS, "OSLink: module %u at %08X was not recompiled (no module with this id and these section sizes)\n", id, info);
         return;
     }
     if (k >= REL_MAX_MODULES) fatal("rels: too many modules");
     forget(info);
+    g_linked[k] = true;
+    g_link_stamp[k] = ++g_link_counter;
+    if (g_log_enabled[LOG_OS]) {
+        for (uint32_t j = 0; j < g_recomp_rel_count && j < REL_MAX_MODULES; j++)
+            if ((int)j != k && g_linked[j] && g_recomp_rels[j].id == id)
+                LOG(LOG_OS, "OSLink: %s and %s, both module id %u, are linked at once\n",
+                    g_recomp_rels[k].name, g_recomp_rels[j].name, id);
+    }
     // After a link the header's section table pointer and each section's offset are
     // absolute; the low bit of an offset marks an executable section.
     uint32_t table = LD32(info + 0x10);
@@ -179,14 +212,20 @@ void rels_linked(uint32_t info) {
 // code stays mapped, and its section bases stay, until a link overlaps the range
 // (forget_overlapping) or the module itself is linked again.
 void rels_unlinked(uint32_t info) {
-    const int k = module_index(LD32(info));
-    if (k >= 0) LOG(LOG_OS, "OSUnlink: %s at %08X\n", g_recomp_rels[k].name, info);
+    const int k = module_index(info);
+    if (k < 0) return;
+    if (k < REL_MAX_MODULES) g_linked[k] = false;
+    LOG(LOG_OS, "OSUnlink: %s at %08X\n", g_recomp_rels[k].name, info);
 }
 
 uint32_t rels_section_address(uint32_t module_id, uint32_t section) {
-    const int k = module_index(module_id);
-    if (k < 0 || section >= REL_MAX_SECTIONS) return 0;
-    return g_rel_base[k * REL_MAX_SECTIONS + section];
+    // Of several modules with the id, the one linked last.
+    int best = -1;
+    for (uint32_t k = 0; k < g_recomp_rel_count && k < REL_MAX_MODULES; k++)
+        if (g_recomp_rels[k].id == module_id && g_link_stamp[k] && (best < 0 || g_link_stamp[k] > g_link_stamp[best]))
+            best = (int)k;
+    if (best < 0 || section >= REL_MAX_SECTIONS) return 0;
+    return g_rel_base[best * REL_MAX_SECTIONS + section];
 }
 
 uint32_t rels_canon(uint32_t a) {

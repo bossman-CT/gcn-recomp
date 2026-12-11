@@ -129,6 +129,45 @@ def read_dol_sections(path):
 SYM_RE = re.compile(r'^(\S+) = (\.?\w+):0x([0-9A-Fa-f]+); // (.*)$')
 
 
+BRANCH_TYPES = (R_PPC_ADDR24, R_PPC_ADDR14, R_PPC_REL24, R_PPC_REL14)
+
+
+def resolve_import(r, mod, entries, by_id):
+    """The module file that import list `mod` of module `r` refers to: None for the
+    absolute list (id 0), `r` itself for its own id, the only module with the id, or, when
+    several share it, the only one that every relocation of the list fits (the target
+    section exists, the addend lies inside it, and a branch lands in code)."""
+    if mod == 0:
+        return None
+    if mod == r.id:
+        return r
+    group = by_id[mod]
+    if len(group) == 1:
+        return group[0]
+
+    def fits(m):
+        for typ, sec, off, tsec, addend in entries:
+            if tsec >= len(m.sections):
+                return False
+            _, size, exe = m.sections[tsec]
+            if not size or not 0 <= addend <= size:
+                return False
+            if typ in BRANCH_TYPES and not (exe and addend < size):
+                return False
+        return True
+
+    ok = [m for m in group if fits(m)]
+    names = ', '.join(m.name for m in group)
+    if not ok:
+        sys.exit(f'error: {r.name}: no module with id {mod} ({names}) fits its relocations')
+    if len(ok) > 1:
+        sys.exit(f'error: {r.name}: imports from module id {mod}, and more than one module '
+                 f'({", ".join(m.name for m in ok)}) fits its relocations')
+    print(f'note: {r.name} links against {ok[0].name} (module id {mod} is shared by {names})',
+          file=sys.stderr)
+    return ok[0]
+
+
 def link(in_dol, out_dol, symdir, paths):
     rels = [Rel(os.path.basename(p), open(p, 'rb').read()) for p in paths]
     # A module that imports from one not given cannot be linked; leave it out, and any
@@ -144,11 +183,19 @@ def link(in_dol, out_dol, symdir, paths):
                 missing = sorted(m for m, _ in r.imports if m and m not in have)
                 print(f'note: {r.name} left out: it imports from module(s) {missing}', file=sys.stderr)
         rels = keep
-    ids = {}
+    by_id = {}
     for r in rels:
-        if r.id in ids:
-            sys.exit(f'error: {r.name} and {ids[r.id].name} share module id {r.id}')
-        ids[r.id] = r
+        by_id.setdefault(r.id, []).append(r)
+    # Modules may share an id (a build's leftovers, say). The runtime tells such modules
+    # apart by their section sizes (runtime/rels.cpp), so two with the same sizes cannot be.
+    for group in by_id.values():
+        for k, a in enumerate(group):
+            for b in group[k + 1:]:
+                if [s[1] for s in a.sections] == [s[1] for s in b.sections]:
+                    sys.exit(f'error: {a.name} and {b.name} share module id {a.id} and '
+                             f'section sizes; the runtime could not tell them apart')
+    for r in rels:
+        r.targets = [resolve_import(r, mod, entries, by_id) for mod, entries in r.imports]
 
     # Canonical addresses for every section of every module.
     text_at, data_at, bss_at = TEXT_BASE, DATA_BASE, BSS_BASE
@@ -174,9 +221,9 @@ def link(in_dol, out_dol, symdir, paths):
                    for off, size, _ in r.sections]
 
     relocs = []  # (canonical addr, kind, module index, section, addend)
-    index = {r.id: k for k, r in enumerate(rels)}
+    index = {id(r): k for k, r in enumerate(rels)}
     for r in rels:
-        for mod, entries in r.imports:
+        for (mod, entries), provider in zip(r.imports, r.targets):
             for typ, sec, off, tsec, addend in entries:
                 buf = r.image[sec]
                 if buf is None:
@@ -185,7 +232,7 @@ def link(in_dol, out_dol, symdir, paths):
                 if mod == 0:
                     target = addend
                 else:
-                    target = ids[mod].canon[tsec] + addend
+                    target = provider.canon[tsec] + addend
                 if typ == R_PPC_ADDR32:
                     struct.pack_into('>I', buf, off, target & 0xFFFFFFFF)
                 elif typ == R_PPC_REL32:
@@ -198,7 +245,7 @@ def link(in_dol, out_dol, symdir, paths):
                     if mod != 0 and r.sections[sec][2]:
                         kind = {R_PPC_ADDR16_LO: 'LO', R_PPC_ADDR16: 'LO',
                                 R_PPC_ADDR16_HI: 'HI', R_PPC_ADDR16_HA: 'HA'}[typ]
-                        relocs.append((where & ~3, kind, index[mod], tsec, addend))
+                        relocs.append((where & ~3, kind, index[id(provider)], tsec, addend))
                 elif typ == R_PPC_REL24:
                     if not -0x2000000 <= target - where < 0x2000000:
                         sys.exit(f'error: {r.name}: branch at {where:08X} cannot reach {target:08X}')

@@ -26,6 +26,15 @@ section's run-time base plus the addend: the value the linker would have written
 branch needs nothing, since the canonical link resolved it and it is a C call. A module
 function's jump tables are keyed on `rels_canon(c->ctr)`.
 
+Several modules may share one module id, as when a build's module list holds leftovers.
+`rel.py` then resolves each import list to one module file. A module's own id is itself.
+For another shared id, the list goes to the only module that all its relocations fit: the
+target section exists, the addend is inside it, and a branch lands in code. `.relocs`
+records that file's index. `rel.py` stops on a list that fits none or more than one, and
+on two modules with one id and the same section sizes. At run time `rels.cpp` finds a
+module by its id and its section sizes, which `OSLink` leaves unchanged, and logs under
+`--log=os` when two modules with one id are linked at once.
+
 For dtk, list the modules under `modules:` in the game's `config.yml`, each with a `name`
 (dtk otherwise names a module by its file name up to the first dot, and two
 `game.a.rel` and `game.b.rel` files collide).
