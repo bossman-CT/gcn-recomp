@@ -556,15 +556,15 @@ function(gcn_add_game)
     endif()
   endif()
 
-  # Compile-only target: available even without a disc image, so the runtime and any
-  # port work can be checked on its own. With an image present the game target already
-  # compiles these sources, so keep it out of the default build; `ninja runtime_check`
-  # still works.
+  # Compile-only target: available even without a disc image, so the runtime, the game
+  # project's own SOURCES and any port work can be checked on their own (a CI runner has
+  # no disc). With an image present the game target already compiles these sources, so
+  # keep it out of the default build; `ninja runtime_check` still works.
   if(NOT GCN_BENCH_ONLY AND NOT GCN_VISIONOS)
     if(HAVE_GAME_ISO)
-      add_library(runtime_check OBJECT EXCLUDE_FROM_ALL ${RUNTIME_SOURCES})
+      add_library(runtime_check OBJECT EXCLUDE_FROM_ALL ${RUNTIME_SOURCES} ${G_SOURCES})
     else()
-      add_library(runtime_check OBJECT ${RUNTIME_SOURCES})
+      add_library(runtime_check OBJECT ${RUNTIME_SOURCES} ${G_SOURCES})
     endif()
     _gcn_set_standards(runtime_check)
     target_include_directories(runtime_check PRIVATE ${RT} ${RECOMP_GEN_DIR} ${GLAD_INCLUDE_DIR})
