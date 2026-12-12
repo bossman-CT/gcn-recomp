@@ -70,6 +70,23 @@ void set_filter(void (*fn)(int port, PadState& p));
 // added; they run in the order added. The input log records the pad they leave, so a
 // replay needs nothing more.
 void add_filter(void (*fn)(int port, PadState& p));
+// A game's own mapping of the controller's buttons and triggers, in place of the face-button
+// layout's and the default one (a control scheme for one part of the game, say). `fn` is asked
+// for each port at every update, before the port's pad is built; it returns the mapping in
+// force, or null for the usual one. While a mapping is in force, it alone says what the
+// controller's buttons and triggers press: controls.txt's and the menu's lines that bind a
+// button or a trigger from the gamepad are left out. The sticks, the keyboard, other devices'
+// lines and the gyro stay as they are. The input log records the pad that results, so replays
+// need nothing more. Defined in input_filters.cpp, like add_filter.
+enum { kMapButtons = 21, kMapLT = kMapButtons, kMapRT = kMapButtons + 1, kMapSize = kMapButtons + 2 };
+struct GamepadMap {
+    // The PAD_* bits each control presses: index n for SDL_GameControllerButton n, then the
+    // left and right triggers. PAD_L and PAD_R also push the analog trigger: as far as the
+    // controller's trigger is pressed, all the way for a button.
+    uint16_t to[kMapSize] = {};
+};
+void set_gamepad_map(const GamepadMap* (*fn)(int port));
+const GamepadMap* gamepad_map(int port);
 // The game's filters on one port's pad, in order: for a frontend's update. Defined in
 // input_filters.cpp, which every target links, so that a game's SOURCES can add a filter
 // in the benchmark too.
@@ -84,6 +101,10 @@ struct Raw {
                                            // reports it: behind a launcher's input layer (Steam Input) the
                                            // real controller's type, where the launcher says what it is
     float lx = 0, ly = 0, rx = 0, ry = 0;  // its sticks, -1 to 1, right and up positive, no dead zone
+    unsigned buttons = 0;                  // its buttons held, bit n for SDL_GameControllerButton n
+    float lt = 0, rt = 0;                  // its triggers, 0 to 1
+    bool modern_layout = false;            // the port's face-button layout is modern (bottom A, right B,
+                                           // left X, top Y), else positional
     bool gyro = false;                     // its gyro, while wanted (below) and it has one
     float gx = 0, gy = 0;                  // degrees a second, right and up positive, after the port's
                                            // gyro dead zone, smoothing, hold control and inversion

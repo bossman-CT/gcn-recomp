@@ -16,6 +16,9 @@
 // filter that reads it (input_ports::raw); MBL, MBM and MBR hold its left, middle and right
 // buttons. K<key> holds a keyboard key, by its SDL scancode name ("900:KW+KA:60", "KSpace"):
 // the keyboard's default keys and controls.txt's key bindings see it, as the real keyboard.
+// G<control> holds a game controller's button or trigger on the port, by controls.txt's
+// gamepad names ("900:Gy:10", "Gtriangle", "Grt"): it goes through the port's face-button
+// layout, controls.txt's gamepad lines and a game's own mapping, as the real controller's.
 // GCN_INPUT_LOG=1 logs each press as it fires.
 //
 // `spec` null or empty falls back to the GCN_INPUT environment variable, which an
@@ -33,3 +36,6 @@ bool input_script_now(int port, int* mx, int* my, unsigned* mbuttons = nullptr);
 // The keys (SDL scancode names) the active presses on `port` hold, up to `max` into `out`;
 // returns how many.
 int input_script_keys(int port, const char** out, int max);
+// The game controller's controls (G<control>, as written) the active presses on `port` hold, up
+// to `max` into `out`; returns how many.
+int input_script_gamepad(int port, const char** out, int max);

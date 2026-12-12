@@ -114,8 +114,10 @@ void input_map_event(const SDL_Event& e);
 bool input_map_binds_index(int device_index);
 // The file's bindings for port `port` (0 to 3), merged into `p`. `pad` is the port's game
 // controller (or null) for gamepad sources, and `type` its SDL_GameControllerType (-1 for
-// none) for the type sections. Port 0 also runs the wheel's force feedback.
-void input_map_apply(int port, PadState& p, SDL_GameController* pad, int type);
+// none) for the type sections. Port 0 also runs the wheel's force feedback. With
+// `gamepad_buttons` false, the lines that bind a button or a trigger from the gamepad are left
+// out (a game's own button mapping is in force: input_ports::set_gamepad_map).
+void input_map_apply(int port, PadState& p, SDL_GameController* pad, int type, bool gamepad_buttons = true);
 // The pad controls the file takes from the default gamepad mapping on this port: PAD_*
 // bits and INPUT_MAP_STICK_*.
 uint32_t input_map_gamepad_override(int port, int type);

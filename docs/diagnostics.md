@@ -166,7 +166,11 @@ number after them says (`SR19`, 19 of 127), and `CL CR CU CD` do the same with t
 left, middle and right buttons. While a press is active it also stands in for the controller
 and the mouse in `input_ports::raw`, which a game's aiming filter reads. `K<key>` holds a
 keyboard key by its SDL scancode name (`KW`, `KSpace`, `KLeft`): the keyboard's default keys
-and `controls.txt`'s key bindings see it as they see the real keyboard.
+and `controls.txt`'s key bindings see it as they see the real keyboard. `G<control>` holds a
+game controller's button or trigger on the port by `controls.txt`'s gamepad names (`Gy`,
+`Gtriangle`, `Grt`, `Glb`): it goes through the port's face-button layout, `controls.txt`'s
+gamepad lines and a game's own mapping (`input_ports::set_gamepad_map`) as the real
+controller's would, so a test can check a control scheme with no controller connected.
 Presses are counted in
 submitted frames, not wall-clock: display copies the guest has issued. For most games that
 is one per presented frame, but a game that renders its frame in parts (graphics.md, "Frames

@@ -270,11 +270,65 @@ const Face kOthers[] = {
     {SDL_CONTROLLER_BUTTON_DPAD_LEFT, PAD_LEFT}, {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, PAD_RIGHT},
 };
 
+static_assert((int)SDL_CONTROLLER_BUTTON_MAX <= (int)kMapButtons, "GamepadMap has a place for every button");
+
+// The controller's buttons and triggers as held now: the port's controller's, with what a
+// scripted press holds (input_script.h, G<control>).
+struct Held {
+    bool any = false;  // a controller or a scripted control drives the port
+    uint32_t buttons = 0;
+    int lt = 0, rt = 0;  // 0 to 32767
+};
+Held held_now(const Port& P, int port) {
+    Held h;
+    if (P.ctl) {
+        h.any = true;
+        for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX; b++)
+            if (SDL_GameControllerGetButton(P.ctl, (SDL_GameControllerButton)b)) h.buttons |= 1u << b;
+        h.lt = std::max(0, (int)SDL_GameControllerGetAxis(P.ctl, SDL_CONTROLLER_AXIS_TRIGGERLEFT));
+        h.rt = std::max(0, (int)SDL_GameControllerGetAxis(P.ctl, SDL_CONTROLLER_AXIS_TRIGGERRIGHT));
+    }
+    const char* names[16];
+    const int n = input_script_gamepad(port, names, 16);
+    for (int i = 0; i < n; i++) {
+        int b = -1, a = -1;
+        if (!input_map_gamepad_control(names[i], b, a)) continue;
+        h.any = true;
+        if (b >= 0 && b < SDL_CONTROLLER_BUTTON_MAX) h.buttons |= 1u << b;
+        else if (a == SDL_CONTROLLER_AXIS_TRIGGERLEFT) h.lt = 32767;
+        else if (a == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) h.rt = 32767;
+    }
+    return h;
+}
+
+// A game's own mapping (set_gamepad_map) of the buttons and triggers held.
+void mapped(const GamepadMap& m, const Held& h, PadState& p) {
+    for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX; b++) {
+        if (!(h.buttons >> b & 1)) continue;
+        p.buttons |= m.to[b];
+        if (m.to[b] & PAD_L) p.trig_l = 255;
+        if (m.to[b] & PAD_R) p.trig_r = 255;
+    }
+    // A trigger presses L or R's click past most of its travel, as by default, and another
+    // button past half of it.
+    auto trigger = [&](int v, uint16_t to) {
+        if (!to || v <= 1000) return;
+        const uint8_t a = (uint8_t)(v * 255 / 32767);
+        if (to & PAD_L) p.trig_l = std::max(p.trig_l, a);
+        if (to & PAD_R) p.trig_r = std::max(p.trig_r, a);
+        if (v > 30000) p.buttons |= to;
+        else if (v > 16000) p.buttons |= to & ~(PAD_L | PAD_R);
+    };
+    trigger(h.lt, m.to[kMapLT]);
+    trigger(h.rt, m.to[kMapRT]);
+}
+
 // The default gamepad mapping, less what controls.txt takes over on this port: the pad
 // controls it binds from the gamepad, and the gamepad controls it binds. A stick or
 // trigger is taken over only while it is pushed, so that it can share the pad with the
-// keyboard and a headset's controllers.
-void gamepad(const Port& P, int port, PadState& p) {
+// keyboard and a headset's controllers. With a game's own mapping (`map`), that decides the
+// buttons and triggers instead.
+void gamepad(const Port& P, int port, PadState& p, const Held& h, const GamepadMap* map) {
     SDL_GameController* c = P.ctl;
     uint32_t skip = input_map_gamepad_override(port, P.type);
     const uint64_t used = input_map_gamepad_sources(port, P.type);
@@ -286,10 +340,17 @@ void gamepad(const Port& P, int port, PadState& p) {
     if (axis_used(SDL_CONTROLLER_AXIS_TRIGGERLEFT)) skip |= PAD_L;
     if (axis_used(SDL_CONTROLLER_AXIS_TRIGGERRIGHT)) skip |= PAD_R;
     auto press = [&](const Face& f) {
-        if (!(skip & f.bit) && !(used >> f.src & 1) && SDL_GameControllerGetButton(c, f.src)) p.buttons |= f.bit;
+        if (!(skip & f.bit) && !(used >> f.src & 1) && (h.buttons >> f.src & 1)) p.buttons |= f.bit;
     };
-    for (const Face& f : P.cfg.modern ? kModern : kPositional) press(f);
-    for (const Face& f : kOthers) press(f);
+    if (map) {
+        mapped(*map, h, p);
+    } else {
+        for (const Face& f : P.cfg.modern ? kModern : kPositional) press(f);
+        for (const Face& f : kOthers) press(f);
+        if (!(skip & PAD_L) && h.lt > 1000) { p.trig_l = std::max(p.trig_l, (uint8_t)(h.lt * 255 / 32767)); if (h.lt > 30000) p.buttons |= PAD_L; }
+        if (!(skip & PAD_R) && h.rt > 1000) { p.trig_r = std::max(p.trig_r, (uint8_t)(h.rt * 255 / 32767)); if (h.rt > 30000) p.buttons |= PAD_R; }
+    }
+    if (!c) return;  // scripted controls only: their sticks come in as the pad's (S, C)
     const int lx = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_LEFTX);
     const int ly = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_LEFTY);
     if (abs(lx) > 4000 || abs(ly) > 4000) {
@@ -302,10 +363,6 @@ void gamepad(const Port& P, int port, PadState& p) {
         if (!(skip & INPUT_MAP_CSTICK_X)) p.cstick_x = axis_to_u8(rx, false);
         if (!(skip & INPUT_MAP_CSTICK_Y)) p.cstick_y = axis_to_u8(ry, true);
     }
-    const int lt = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
-    const int rt = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
-    if (!(skip & PAD_L) && lt > 1000) { p.trig_l = std::max(p.trig_l, (uint8_t)(lt * 255 / 32767)); if (lt > 30000) p.buttons |= PAD_L; }
-    if (!(skip & PAD_R) && rt > 1000) { p.trig_r = std::max(p.trig_r, (uint8_t)(rt * 255 / 32767)); if (rt > 30000) p.buttons |= PAD_R; }
 }
 
 bool held(SDL_GameController* c, const Config& cfg) {
@@ -417,6 +474,14 @@ void read_raw(int port, Raw& r) {
             r.gy = P.gy;
         }
     }
+    r.modern_layout = P.cfg.modern;
+    const Held h = held_now(P, port);
+    if (h.any) {
+        r.pad = true;
+        r.buttons = h.buttons;
+        r.lt = h.lt / 32767.0f;
+        r.rt = h.rt / 32767.0f;
+    }
     if (port == 0) mouse(r);
 }
 
@@ -498,8 +563,10 @@ void event(const SDL_Event& e) {
 void merge(int port, PadState& p) {
     Port& P = g_ports[port];
     if (port == 0) keyboard(p, P.type);
-    if (P.ctl) gamepad(P, port, p);
-    input_map_apply(port, p, P.ctl, P.type);
+    const GamepadMap* map = gamepad_map(port);
+    const Held h = held_now(P, port);
+    if (h.any) gamepad(P, port, p, h, map);
+    input_map_apply(port, p, P.ctl, P.type, map == nullptr);
     if (P.ctl) gyro(P, p);
     // The pad's rumble motor on the controller, renewed while it runs.
     const bool motor = pad_motor(port) && !guest_paused() && s_rumble.get() > 0;  // a paused game leaves its motor on

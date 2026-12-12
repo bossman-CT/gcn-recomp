@@ -603,7 +603,7 @@ void input_map_event(const SDL_Event& e) {
     }
 }
 
-void input_map_apply(int port, PadState& p, SDL_GameController* pad, int type) {
+void input_map_apply(int port, PadState& p, SDL_GameController* pad, int type, bool gamepad_buttons) {
     if (port == 0) ffb_update(pad_motor(0));
     if (g_bindings.empty()) return;
     const uint8_t* keys = input_ports::keyboard_state();  // with scripted keys
@@ -611,6 +611,7 @@ void input_map_apply(int port, PadState& p, SDL_GameController* pad, int type) {
     bool pressed[(int)Target::Count] = {};
     for (const auto& b : g_bindings) {
         if (b.kind == Kind::None || !applies(b.ports, b.types, port, type)) continue;
+        if (!gamepad_buttons && b.kind == Kind::Gamepad && (control_bits(b.target) & 0xFFFF)) continue;
         const float x = value(b, keys, pad);
         float& acc = v[(int)b.target];
         if (bipolar(b.target)) acc += x;
