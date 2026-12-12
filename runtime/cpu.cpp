@@ -646,6 +646,10 @@ void clock_set_cpu_scale(double s) {
 }
 double clock_cpu_scale() { return (double)kTicksPerEdge / (double)g_ticks_per_edge; }
 
+// GCN_FAST_UNTIL=<seconds>: unpaced until that much virtual time has passed, then real time,
+// so a paced test of a stretch late in a replay need not sit through the minutes before it.
+static uint64_t g_fast_until_ticks;
+
 void timing_init() {
     g_t0 = std::chrono::steady_clock::now();
     if (const char* e = getenv("GCN_CLOCK")) g_virtual_clock = strcmp(e, "host") != 0;
@@ -654,6 +658,10 @@ void timing_init() {
         if (s >= 0) g_time_scale = s;
     }
     if (const char* e = getenv("GCN_CPU_SCALE")) clock_set_cpu_scale(atof(e));
+    if (const char* e = getenv("GCN_FAST_UNTIL")) {
+        g_fast_until_ticks = (uint64_t)(atof(e) * TB_FREQ);
+        if (g_fast_until_ticks) g_time_scale = 0;
+    }
     build_fn_table();
 }
 
@@ -768,6 +776,11 @@ void clock_pace() {
     clock_log();
     if (!g_virtual_clock) return;
     if (const uint64_t edges = input_replay_take_jump(g_vcount)) clock_jump(edges);
+    if (g_fast_until_ticks && now_ticks() >= g_fast_until_ticks) {
+        g_fast_until_ticks = 0;
+        clock_set_scale(1.0);
+        fprintf(stderr, "[clock] GCN_FAST_UNTIL reached: running at real time\n");
+    }
     if (g_fast_until_replay_end && !input_replay_active()) {
         g_fast_until_replay_end = false;
         g_time_scale = 1.0;

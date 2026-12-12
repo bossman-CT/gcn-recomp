@@ -29,6 +29,9 @@ the game still sees 60 Hz.
 with the live controller, so a recorded route can be played on from where it ends; the
 pacer is re-anchored at that moment (`clock_pace`), or it would sleep until the host caught
 up with the virtual time the fast-forward ran ahead.
+`GCN_FAST_UNTIL=<seconds>` runs unpaced until that much virtual time has passed, then at
+real time, with the replay still going, so a paced test of a stretch late in a recording need
+not sit through the minutes before it. The pacer is re-anchored at that moment too.
 
 Logs recorded before the virtual clock (version 1, keyed by presented frame) still load and
 replay approximately, as they always did.
@@ -488,7 +491,11 @@ must be byte-identical, and the replay must not report that it parted.
 A replay in the app runs at its recording's pace, not its own: the recorded catch-up jumps
 are made and the pacer sleeps whenever the build is faster than the one that recorded, so
 its frame rate is the recording's. It still gives each thread's work per frame. For the
-app's own capacity, replay unpaced (`GCN_TIMESCALE=0` in `gcn_env.txt`).
+app's own capacity, replay unpaced (`GCN_TIMESCALE=0` in `gcn_env.txt`). For its paced frame
+rate, replay by time (`GCN_REPLAY_BY_TIME=1`, above): that makes none of the recorded jumps,
+and a replay makes none of its own, so a late frame slows the game down instead and the
+presented frames per wall-clock second show what the PC can do (with `GCN_FAST_UNTIL` to reach
+the stretch).
 
 `<game>_bench` runs the game with no graphics, audio or input, unpaced, and reports how fast
 the guest advances; `--warmup=N` (default 8) excludes boot from the steady-state figure. Its
@@ -530,6 +537,10 @@ by replay:
 
 Only a paced run presents every frame, so run it at the normal pace: a `--fast-forward`
 replay of a route cut where the measurement should start, then live.
+
+`latency::last_presented()` gives the latest swapped frame and when its swap returned, log or
+no log, for a game that fits optional work to the frame rate the player sees: a game's draw
+distance that shrinks while the presented frames come slower than its rate, say.
 
 **The display's.** What the compositor and the panel add after the swap isn't visible from
 the process. Even with the swap interval at 0, a composited window (and, by what was seen,

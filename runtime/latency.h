@@ -14,5 +14,9 @@ void frame_end(uint32_t frame);
 // Host: frame `frame` (gx::present_count) was rendered and swapped; the swap call took
 // swap_ms and returned at swapped_ns (steady_clock).
 void presented(uint32_t frame, double swap_ms, int64_t swapped_ns);
+// The latest presented(): its frame and when its swap returned (steady_clock ns); both 0
+// before the first. Kept whether or not the log is on, for a game that fits optional work
+// to the frame rate the player sees. Any thread; the pair can be one frame apart.
+void last_presented(uint32_t* frame, int64_t* swapped_ns);
 
 }  // namespace latency

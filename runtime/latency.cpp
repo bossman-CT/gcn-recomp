@@ -52,6 +52,8 @@ struct Stat {
 };
 
 std::atomic<int64_t> g_sampled{0};
+std::atomic<uint32_t> g_last_frame{0};
+std::atomic<int64_t> g_last_swapped{0};
 std::atomic<int64_t> g_frame_end[256];
 std::mutex g_mutex;  // the stats: the age is the guest's, the rest the host's
 Stat g_age, g_loop, g_frame, g_swap, g_vblank;
@@ -86,7 +88,14 @@ void frame_end(uint32_t frame) {
     g_frame_end[frame & 255].store(now_ns(), std::memory_order_relaxed);
 }
 
+void last_presented(uint32_t* frame, int64_t* swapped_ns) {
+    *swapped_ns = g_last_swapped.load(std::memory_order_acquire);
+    *frame = g_last_frame.load(std::memory_order_acquire);
+}
+
 void presented(uint32_t frame, double swap_ms, int64_t swapped_ns) {
+    g_last_swapped.store(swapped_ns, std::memory_order_release);
+    g_last_frame.store(frame, std::memory_order_release);
     if (!on()) return;
     const int64_t t = now_ns(), end = g_frame_end[frame & 255].load(std::memory_order_relaxed);
     int64_t vb = 0, period = 0;
