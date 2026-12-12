@@ -142,6 +142,11 @@ static void (*g_on_fault)(const void*, int);
 
 static BOOL WINAPI console_ctrl_handler(DWORD type) {
     if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+        // Why the game quits, for the log; a window that only disappears says nothing else.
+        fprintf(stderr, "[quit] %s\n", type == CTRL_C_EVENT       ? "Ctrl+C in the console"
+                                       : type == CTRL_BREAK_EVENT ? "Ctrl+Break in the console"
+                                                                  : "the console window was closed");
+        fflush(stderr);
         if (g_on_interrupt) g_on_interrupt();
         return TRUE;
     }
@@ -381,7 +386,12 @@ int plat_process_id() { return (int)getpid(); }
 static void (*g_on_interrupt)();
 static void (*g_on_fault)(const void*, int);
 
-static void sig_interrupt(int) { if (g_on_interrupt) g_on_interrupt(); }
+static void sig_interrupt(int sig) {
+    // Why the game quits, for the log. write(), as a signal handler may not use stdio.
+    const char* msg = sig == SIGTERM ? "[quit] SIGTERM\n" : "[quit] SIGINT\n";
+    if (write(2, msg, strlen(msg)) < 0) {}
+    if (g_on_interrupt) g_on_interrupt();
+}
 static void sig_fault(int sig, siginfo_t* si, void*) {
     if (si && g_recover && g_recover(si->si_addr, -1)) return;  // the instruction runs again
     if (g_on_fault) g_on_fault(si ? si->si_addr : nullptr, sig);

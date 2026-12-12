@@ -195,6 +195,38 @@ static bool mark_event(const SDL_Event& e) {
     return key;
 }
 
+// Why the game quits, for the log (saves/last-run.log): a window that only disappears says
+// nothing else. quit_note() prints the first cause seen, with the time and the frame, and
+// flushes, since plat_exit_now() leaves without flushing stderr.
+uint32_t gx_frames_submitted();  // gx/xf.cpp
+static bool g_quit_noted = false;
+static void quit_note(const char* why) {
+    if (g_quit_noted) return;
+    g_quit_noted = true;
+    const time_t t = time(nullptr);
+    char when[32] = "?";
+    if (const struct tm* lt = localtime(&t)) strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", lt);
+    fprintf(stderr, "[quit] %s  %s, frame %u\n", when, why, (unsigned)gx_frames_submitted());
+    fflush(stderr);
+}
+
+#ifdef _WIN32
+// The window messages behind SDL_QUIT. SC_CLOSE comes from the window's own controls (the X,
+// Alt+F4, the taskbar's Close); a WM_CLOSE without it was sent by another program; the end of
+// a session is Windows signing out, shutting down or restarting. The numbers are winuser.h's.
+static const char* g_close_source = nullptr;
+static void SDLCALL window_message_hook(void*, void*, unsigned int msg, Uint64 wparam, Sint64 lparam) {
+    constexpr unsigned kClose = 0x0010, kQueryEndSession = 0x0011, kEndSession = 0x0016, kSysCommand = 0x0112;
+    constexpr Uint64 kScClose = 0xF060;
+    if (msg == kSysCommand && (wparam & 0xFFF0) == kScClose)
+        g_close_source = "the window's close control (the X, Alt+F4 or the taskbar's Close)";
+    else if (msg == kClose && !g_close_source)
+        g_close_source = "a close request from another program (WM_CLOSE without the window's close control)";
+    else if (msg == kQueryEndSession || (msg == kEndSession && wparam))
+        g_close_source = (lparam & 0x80000000LL) ? "Windows signing out (end of session)" : "Windows shutting down or restarting (end of session)";
+}
+#endif
+
 // The window's events. False once the user has asked to quit.
 static bool pump_events() {
     SDL_Event e;
@@ -208,9 +240,22 @@ static bool pump_events() {
              (e.key.keysym.scancode == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT))))
             toggle_fullscreen();
         input_ports::event(e);
-        if (e.type == SDL_QUIT) running = false;
-        else if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) running = false;
+        if (e.type == SDL_QUIT) {
+            running = false;
+#ifdef _WIN32
+            char why[192];
+            snprintf(why, sizeof(why), "the window was closed: %s",
+                     g_close_source ? g_close_source : "no close message seen (SDL_QUIT)");
+            quit_note(why);
+#else
+            quit_note("the window was closed (SDL_QUIT)");
+#endif
+        } else if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) {
+            running = false;
+            quit_note("Esc (with Esc quits the game on, or before the menu is ready)");
+        }
     }
+    if (overlay::quit_requested()) quit_note("the menu's Quit (Quit, Exit to Desktop or Update now)");
     return running && !overlay::quit_requested();
 }
 
@@ -424,6 +469,9 @@ int main(int argc, char** argv) {
                                        (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
     if (!win) fatal("SDL_CreateWindow: %s", SDL_GetError());
     g_win = win;
+#ifdef _WIN32
+    SDL_SetWindowsMessageHook(window_message_hook, nullptr);
+#endif
     // Ask for the newest core profile first: the renderer needs only GCN_GL_MAJOR.MINOR, but an
     // OpenXR runtime may want more of the context it shares (Meta's wants 4.0), and drivers
     // hand back exactly the version asked for.
@@ -574,11 +622,13 @@ int main(int argc, char** argv) {
             }
         }
     }
+    quit_note("the main loop ended");
     overlay::shutdown();
     record::finish();
     netplay::shutdown();
     input_log_end();
     input_map_shutdown();
     threads_request_quit();
+    fflush(stderr);
     plat_exit_now(0);
 }
