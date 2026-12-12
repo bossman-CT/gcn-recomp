@@ -110,6 +110,33 @@ void plat_watchdog(int seconds, int exit_code) {
 void plat_exit_now(int code) { _exit(code); }
 void plat_relaunch(char** argv) { fflush(nullptr); _execv(argv[0], argv); }
 
+bool plat_spawn(const std::string& command, const std::string& dir, bool window) {
+    auto widen = [](const std::string& s) {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        std::wstring w(n > 0 ? n : 1, L'\0');
+        if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+        return w;
+    };
+    std::wstring cmd = widen(command), wdir = widen(dir);
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    const DWORD base = CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | (window ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW);
+    // Out of this process's job where the job allows it (a launcher's job may end its
+    // processes when this one exits); otherwise in it.
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, base | CREATE_BREAKAWAY_FROM_JOB, nullptr,
+                             dir.empty() ? nullptr : wdir.c_str(), &si, &pi);
+    if (!ok)
+        ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, base, nullptr,
+                            dir.empty() ? nullptr : wdir.c_str(), &si, &pi);
+    if (!ok) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+int plat_process_id() { return (int)GetCurrentProcessId(); }
+
 static void (*g_on_interrupt)();
 static void (*g_on_fault)(const void*, int);
 
@@ -236,6 +263,7 @@ bool plat_read_at(PlatFile* f, uint64_t offset, void* dst, uint32_t len) {
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #ifndef __APPLE__
 #include <sys/syscall.h>
 #endif
@@ -324,6 +352,31 @@ void plat_watchdog(int seconds, int exit_code) {
 
 void plat_exit_now(int code) { _exit(code); }
 void plat_relaunch(char** argv) { fflush(nullptr); execv("/proc/self/exe", argv); execvp(argv[0], argv); }
+
+bool plat_spawn(const std::string& command, const std::string& dir, bool) {
+#ifdef __ANDROID__
+    (void)command;
+    (void)dir;
+    return false;
+#else
+    fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        // A grandchild in a session of its own, so it outlives this process and leaves no zombie.
+        setsid();
+        if (fork() != 0) _exit(0);
+        if (!dir.empty() && chdir(dir.c_str()) != 0) _exit(127);
+        execl("/bin/sh", "sh", "-c", command.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+#endif
+}
+
+int plat_process_id() { return (int)getpid(); }
 
 static void (*g_on_interrupt)();
 static void (*g_on_fault)(const void*, int);

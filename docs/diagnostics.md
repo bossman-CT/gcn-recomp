@@ -141,6 +141,11 @@ switches check it without a person:
 the first time the page is drawn. With the two switches above, on the Help menu, it checks the
 page without a person at the keys and without a browser.
 
+`GCN_UPDATE_LOG=1` prints what the update check (`runtime/update.h`) found and when its note
+shows. `GCN_UPDATE_PRESS=confirm` makes Help > Update press Update now when it offers it,
+which opens its question; `GCN_UPDATE_PRESS=yes` also answers Yes, which starts the game's
+updater and quits. With the two switches above, the picture shows the page or the question.
+
 A run with `GCN_MENU_OPEN` leaves the default `settings.txt` alone; with `--settings=<path>`
 it saves to that file as a player's run would, which tests the round trip.
 

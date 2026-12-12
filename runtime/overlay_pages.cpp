@@ -4,12 +4,15 @@
 #include "menu.h"
 #include "report.h"
 #include "settings.h"
+#include "update.h"
 #include "gx/gl.h"
 #include "gx/render_gl.h"
 #include <SDL.h>
 #include "imgui.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <string>
 
@@ -28,7 +31,7 @@ static const bool s_entries = [] {
                  "Reset the console? Anything not saved in the game is lost.");
     menu::button("Game", "Quit", quit, "Closes the game.", "Quit the game? Anything not saved in the game is lost.");
     menu::layout("Graphics", {"Display", "Rendering", "Upscaling"});
-    menu::layout("Help", {"About", "Report a problem", "Keys", "Files"});
+    menu::layout("Help", {"Update", "About", "Report a problem", "Keys", "Files"});
     return true;
 }();
 
@@ -193,10 +196,94 @@ static void draw_report() {
     ImGui::PopTextWrapPos();
     ImGui::EndChild();
 }
+// Help > Update (update.h): what the check found, and Update now, which asks first.
+// GCN_UPDATE_PRESS=confirm presses Update now when it is offered; =yes also answers yes.
+static bool update_page_shown() {
+    return update::status().state != update::State::Off || !update::config().off_reason.empty();
+}
+static void draw_update() {
+    const update::Status st = update::status();
+    const update::Config& c = update::config();
+    static std::string error;
+    switch (st.state) {
+    case update::State::Off:
+        ImGui::TextWrapped("%s", c.off_reason.c_str());
+        return;
+    case update::State::Idle:
+        ImGui::TextWrapped("You have %s. The check at startup is off (Game > Menu).", st.local.c_str());
+        break;
+    case update::State::Checking: ImGui::TextWrapped("Looking for a newer release..."); return;
+    case update::State::Failed:
+        ImGui::TextWrapped("You have %s. The check did not get an answer (no connection?).", st.local.c_str());
+        break;
+    case update::State::Current: ImGui::TextWrapped("You have the newest release, %s.", st.local.c_str()); break;
+    case update::State::Newer: break;
+    }
+    if (st.state != update::State::Newer) {
+        if (ImGui::Button("Check now")) update::check_now();
+        return;
+    }
+    update::take_notice();  // seen here: no note over the game after this
+    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Update available: %s", st.remote.c_str());
+    ImGui::TextDisabled("You have %s.", st.local.c_str());
+    if (!st.notes.empty()) {
+        // As high as its lines (a long one wraps to more), up to six.
+        const int lines = 1 + (int)std::count(st.notes.begin(), st.notes.end(), '\n');
+        const float rows = std::min(6.0f, (float)lines) + 0.6f;
+        ImGui::BeginChild("##notes", ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * rows), ImGuiChildFlags_Borders);
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(st.notes.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::EndChild();
+    }
+    if (!c.install) {
+        if (!c.no_install_reason.empty()) ImGui::TextWrapped("%s", c.no_install_reason.c_str());
+        if (!c.release_page.empty() && ImGui::Button("Open the release page")) SDL_OpenURL(c.release_page.c_str());
+        return;
+    }
+    static int pressed = -1;  // GCN_UPDATE_PRESS: frames since the question opened
+    const char* press = getenv("GCN_UPDATE_PRESS");
+    bool open_question = ImGui::Button("Update now");
+    if (press && pressed < 0) {
+        open_question = true;
+        pressed = 0;
+    }
+    if (open_question) {
+        error.clear();
+        ImGui::OpenPopup("##update_confirm");
+    }
+    if (ImGui::BeginPopupModal("##update_confirm", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+        ImGui::TextUnformatted(c.confirm.c_str());
+        ImGui::Spacing();
+        bool yes = ImGui::Button("Yes");
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere(-1);
+        if (press && !strcmp(press, "yes") && pressed >= 0 && ++pressed == 30) yes = true;
+        ImGui::SameLine();
+        const bool no = ImGui::Button("No") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight);
+        if (yes) {
+            ImGui::CloseCurrentPopup();
+            SDL_Window* w = window();
+            const bool show = !w || !(SDL_GetWindowFlags(w) & SDL_WINDOW_HIDDEN);
+            if (getenv("GCN_UPDATE_LOG")) {
+                fprintf(stderr, "[update] Update now: yes\n");
+                fflush(stderr);
+            }
+            if (c.install(show, error)) menu::quit();
+            else if (error.empty()) error = "The update did not start.";
+        } else if (no) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    if (!error.empty()) ImGui::TextWrapped("%s", error.c_str());
+}
+
 static const bool s_help = [] {
     add_draw("Graphics/Display", draw_aspect_note);
     add_draw("Graphics/Rendering", draw_scale_note);
     add_draw("Graphics/Upscaling", draw_upscaling_note);
+    add_draw("Help/Update", draw_update, update_page_shown);
     add_draw("Help/About", draw_about);
     add_draw("Help/Report a problem", draw_report);
     add_draw("Help/Keys", draw_keys);

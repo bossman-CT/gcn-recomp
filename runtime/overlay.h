@@ -16,6 +16,8 @@
 //   GCN_MENU_OPEN=<frame>[:<menu>]  opens it at that presented frame, on that menu
 //   GCN_MENU_SHOT=<dir>             with GCN_MENU_OPEN, once the game is paused writes a
 //                                   picture of each menu to <dir>/menu_<n>_<name>.png, then quits
+//   GCN_UPDATE_PRESS=confirm|yes    Help > Update presses Update now when it offers it, and
+//                                   with yes also answers its question (update.h)
 #pragma once
 #include "hw/pad.h"
 
@@ -55,8 +57,9 @@ void close();
 void request_quit();
 void reset_console();
 // Content a page draws itself with ImGui, at `path` ("Menu/Page[/Section]"), among its
-// entries in the order made.
-void add_draw(const char* path, void (*draw)());
+// entries in the order made. With `visible`, only while it returns true: a page with nothing
+// else in it is then not shown at all.
+void add_draw(const char* path, void (*draw)(), bool (*visible)() = nullptr);
 // For a page that waits for a key or a button (Controls > Remap): while set, every event
 // goes to `fn` before the menu acts on it, and true takes it from the menu and the game.
 // Null ends it.

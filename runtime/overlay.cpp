@@ -7,6 +7,7 @@
 #include "platform.h"
 #include "input_log.h"
 #include "input_ports.h"
+#include "update.h"
 #include "gx/gl.h"
 #include "gx/render_gl.h"
 #include <SDL.h>
@@ -71,9 +72,11 @@ static bool g_no_save;  // a test run (GCN_MENU_OPEN) leaves settings.txt alone
 static bool g_asking;              // open for a game's question (menu::ask) rather than the menu
 static menu::Question g_question;
 
-struct Draw { const char* path; void (*fn)(); uint32_t order; };
+struct Draw { const char* path; void (*fn)(); uint32_t order; bool (*visible)(); };
 static std::vector<Draw>& draws() { static auto* v = new std::vector<Draw>; return *v; }
-void add_draw(const char* path, void (*fn)()) { draws().push_back(Draw{path, fn, settings::next_order()}); }
+void add_draw(const char* path, void (*fn)(), bool (*visible)()) {
+    draws().push_back(Draw{path, fn, settings::next_order(), visible});
+}
 
 SDL_Window* window() { return g_win; }
 bool quit_requested() { return g_quit; }
@@ -126,6 +129,7 @@ void startup(char** argv, float& scale, bool& match_window, bool& fullscreen, bo
     g_argv = argv;
     settings::load();
     pages_startup(scale, match_window, fullscreen, aspect_given);
+    update::start();  // a request on a thread of its own, when the game has set it up
     if (const char* e = getenv("GCN_MENU_OPEN"); e && *e) {
         g_open_at = atoi(e);
         if (const char* c = strchr(e, ':')) g_open_menu = c + 1;
@@ -326,6 +330,7 @@ static std::map<std::string, Menu> build_tree() {
         put(n.path, e);
     }
     for (const Draw& d : draws()) {
+        if (d.visible && !d.visible()) continue;
         Entry e;
         e.order = d.order;
         e.draw = &d;
@@ -576,6 +581,31 @@ static void draw_hint() {
 
 static bool hint_showing() { return s_show_hint && !g_open && g_start_ms && SDL_GetTicks() - g_start_ms < 6000; }
 
+// "Update available" (update.h): once per run, where the hint was, once the hint is gone.
+static std::string g_notice;
+static uint32_t g_notice_until;
+static void take_notice() {
+    if (g_open || hint_showing() || !g_start_ms || !update::take_notice()) return;
+    g_notice = "Update available: " + update::status().remote + ". Menu (F1) > Help > Update";
+    g_notice_until = SDL_GetTicks() + 12000;
+    if (getenv("GCN_UPDATE_LOG")) {
+        fprintf(stderr, "[update] note shown: %s\n", g_notice.c_str());
+        fflush(stderr);
+    }
+}
+static bool notice_showing() { return !g_open && !g_notice.empty() && (int32_t)(g_notice_until - SDL_GetTicks()) > 0; }
+static void draw_notice() {
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    const float pad = ImGui::GetStyle().WindowPadding.x;
+    ImGui::SetNextWindowPos(ImVec2(pad, ds.y - pad), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.75f);
+    ImGui::Begin("##update_notice", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextUnformatted(g_notice.c_str());
+    ImGui::End();
+}
+
 static std::string g_toast;
 static uint32_t g_toast_until;
 void toast(const char* text, uint32_t ms) {
@@ -687,7 +717,7 @@ static void render(int w, int h) {
     if (!g_open)
         for (auto text : menu::hints())
             if ((game_hint = text())) break;
-    if (!g_open && !hint_showing() && !game_hint && !toast_showing()) return;
+    if (!g_open && !hint_showing() && !game_hint && !toast_showing() && !notice_showing()) return;
     // The backend makes its GL objects in its first NewFrame; the font atlas is rebuilt
     // after that, so there is one texture for it.
     ImGui_ImplOpenGL3_NewFrame();
@@ -701,6 +731,7 @@ static void render(int w, int h) {
     if (g_open) draw_menu(scale);
     else {
         if (hint_showing()) draw_hint();
+        else if (notice_showing()) draw_notice();
         if (game_hint) draw_game_hint(game_hint);
     }
     if (toast_showing()) draw_toast();
@@ -726,6 +757,7 @@ static void frame_common() {
         open(g_open_menu.empty() ? nullptr : g_open_menu.c_str());
     }
     pages_frame();
+    take_notice();
     menu::Question q;
     if (menu::take_question(q) && !g_open) {
         g_question = q;

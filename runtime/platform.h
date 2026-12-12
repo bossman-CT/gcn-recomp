@@ -49,6 +49,12 @@ std::string plat_cpu_name();
 // Replace this process with a fresh run of the same program and arguments (argv as main
 // had it). Returns only if that failed.
 void plat_relaunch(char** argv);
+// Start `command` as a separate program in `dir` (empty: this one's), and don't wait for it.
+// On Windows `command` is a CreateProcess command line; elsewhere /bin/sh -c runs it. With
+// `window`, a Windows console program gets a console window of its own, else none. False if
+// it did not start. Not on Android.
+bool plat_spawn(const std::string& command, const std::string& dir, bool window);
+int plat_process_id();
 
 // ---- threads ----
 // Start a thread with a `stack_size`-byte stack (reserved, not committed).
