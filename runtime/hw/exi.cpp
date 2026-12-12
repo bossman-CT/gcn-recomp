@@ -155,6 +155,17 @@ static void load_system_fonts() {
     fprintf(stderr, "[ipl] System font: %s\n", g_font_note + 8);
 }
 
+// A digest of the system fonts in use, for netplay to compare (netplay.cpp): the guest reads
+// them into its memory, so both players need the same.
+uint64_t exi_font_digest() {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (const auto* v : {&g_font_ansi, &g_font_sjis}) {
+        for (uint8_t b : *v) h = (h ^ b) * 0x100000001B3ull;
+        h = (h ^ v->size()) * 0x100000001B3ull;
+    }
+    return h;
+}
+
 static void sram_init() {
     memset(g_sram, 0, sizeof(g_sram));
     // counter_bias = 0, display_offset_h = 0, ntd = 0, lang = 0 (English), flags = stereo|...

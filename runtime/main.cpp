@@ -14,6 +14,7 @@
 #include "record.h"
 #include "overlay.h"
 #include "settings.h"
+#include "netplay.h"
 #ifdef GCN_OPENXR
 #include "xr_desktop.h"
 #endif
@@ -122,6 +123,7 @@ static void on_interrupt() {
         else { fwrite(g_mem, 1, RAM_SIZE, f); fclose(f); fprintf(stderr, "RAM written to %s\n", path); }
     }
     plat_watchdog(2, 2);  // never hang in here (stdio locks may be held by other threads)
+    netplay::shutdown();
     input_log_end();
     input_map_shutdown();  // a wheel left pushing is a wheel pushing at nobody
     debug_dump_threads();
@@ -255,6 +257,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--list-controls")) return input_map_probe();
         else if (!strcmp(argv[i], "--list-settings")) return settings::list(stdout);
         else if (settings::parse_arg(argv[i])) {}  // --set=<key>=<value>, --settings=<path>
+        else if (netplay::parse_arg(argv[i])) {}   // --netplay-host/join/delay/pad (netplay.h)
         else if (!strcmp(argv[i], "--test-ffb")) test_ffb = true;
         else if (!strncmp(argv[i], "--controls=", 11)) controls = argv[i] + 11;
         else if (!strcmp(argv[i], "--telemetry")) telemetry_to = "";
@@ -331,6 +334,28 @@ int main(int argc, char** argv) {
     // input_log.h. --no-input-log turns it off; --input-log=<dir> names the directory.
     // The memory card is snapshotted into the log, and a replay runs on a scratch copy
     // of that snapshot rather than the real card.
+    // Netplay (netplay.h): the handshake, before the boot loader reads the card and the fonts.
+    // Both players play on a scratch copy of the host's card, which a replay of either
+    // side's input log then starts from too.
+    std::string netplay_card;
+    if (netplay::wanted()) {
+        if (!replay_dir.empty()) {
+            fprintf(stderr, "--netplay-host/--netplay-join cannot run with --replay\n");
+            return 1;
+        }
+        if (!clock_is_virtual()) {
+            fprintf(stderr, "netplay needs the virtual clock (not GCN_CLOCK=host)\n");
+            return 1;
+        }
+        // The variables that change what the guest does (docs/diagnostics.md).
+        netplay::add_check("GCN_CPU_SCALE", [] { const char* e = getenv("GCN_CPU_SCALE"); return std::string(e ? e : ""); });
+        netplay::add_check("GCN_VI_RATE", [] { const char* e = getenv("GCN_VI_RATE"); return std::string(e ? e : ""); });
+        netplay::add_check("GCN_FONT_DIR", [] { const char* e = getenv("GCN_FONT_DIR"); return std::string(e ? e : ""); });
+        const std::string real_card = g_memcard_path ? g_memcard_path
+                                    : std::string(g_save_dir ? g_save_dir : "saves") + "/memcard_a.raw";
+        if (!netplay::connect(iso, real_card.c_str(), netplay_card)) return 1;
+        g_memcard_path = netplay_card.c_str();
+    }
     std::string replay_card;
     if (!replay_dir.empty()) {
         if (!input_replay_load(replay_dir, replay_card)) return 1;
@@ -351,12 +376,17 @@ int main(int argc, char** argv) {
             time_t now = time(nullptr);
             strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&now));
             input_log_dir = std::string("saves/inputs/") + stamp;
+            // Two players on one PC start in the same second.
+            if (netplay::wanted()) input_log_dir += netplay::player() ? "-p2" : "-p1";
         }
-        input_log_start(input_log_dir, replay_card.empty() ? "saves/memcard_a.raw" : replay_card);
+        input_log_start(input_log_dir,
+                        !netplay_card.empty() ? netplay_card : replay_card.empty() ? "saves/memcard_a.raw" : replay_card,
+                        netplay::wanted() ? netplay::epoch() : 0);
     }
 
     if (headless) {
         uint32_t entry = boot_load(iso);
+        if (netplay::wanted() && !netplay::check_boot()) return 1;
         threads_start_boot(entry);
         for (;;) {
             for (int port = 0; port < 4; port++) {
@@ -449,6 +479,7 @@ int main(int argc, char** argv) {
     audio_open();
 
     uint32_t entry = boot_load(iso);
+    if (netplay::wanted() && !netplay::check_boot()) plat_exit_now(1);
     threads_start_boot(entry);
 
     bool running = true;
@@ -545,6 +576,7 @@ int main(int argc, char** argv) {
     }
     overlay::shutdown();
     record::finish();
+    netplay::shutdown();
     input_log_end();
     input_map_shutdown();
     threads_request_quit();

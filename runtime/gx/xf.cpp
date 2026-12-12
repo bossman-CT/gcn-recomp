@@ -2,6 +2,7 @@
 // texgen) on the CPU, primitive assembly, pixel-state snapshots and EFB copies.
 #include "../runtime.h"
 #include "../platform.h"
+#include "../netplay.h"
 #include "gx.h"
 #include "render.h"
 #include "texture.h"
@@ -2031,6 +2032,7 @@ void renderer_efb_copy(uint32_t dest_addr, bool /*unused*/) {
             debug_guest_check("frame");
             heap_trace_frame(g_frames_submitted.load());
             state_hash_frame(g_frames_submitted.load());
+            netplay::frame_end(g_frames_submitted.load());
         }
         if (display_copy_ends_frame(cc)) {
             g_have_last_state = false;

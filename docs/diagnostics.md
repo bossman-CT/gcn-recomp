@@ -212,6 +212,54 @@ from the game's sources; the skipped bytes hash as zeroes, so the blocks keep th
 and the log's header lists them. `state_hash_compute()` is the same digest for code that
 wants it, such as a desync check.
 
+## Netplay
+
+Two players, each on their own instance, in delay-based lockstep (`runtime/netplay.h` has
+the design). Only pad inputs cross the network; both instances compute the same game.
+
+    host:   game --netplay-host=<port> [--netplay-delay=<ticks>] [--netplay-pad=<n>]
+    joiner: game --netplay-join=<address>:<port> [--netplay-pad=<n>]
+
+The host's player is player 1, the joiner's player 2. `--netplay-pad=<n>` (1 to 4, default
+1) is the local controller port the instance sends: on one PC with two controllers, the host
+takes port 1 and the joiner port 2, and each ignores the other's. `--netplay-delay` is the
+input delay in ticks of the SI's 120 Hz poll timer (default 2, 16.7 ms; 1 is enough on one
+PC). The host decides it.
+
+The handshake refuses, with a message naming what differs: another protocol version, another
+executable (the build must be the same file), another disc image (compared by a digest of
+the whole file, kept in `saves/netplay/disc.txt`, so also the same format), or a check a
+game added with `netplay::add_check` (a host setting its hooks let the guest see). The host
+then sends its start time for the RTC, the input delay, its `AffectsGuest` settings and its
+memory card. Both play on a scratch copy of that card (`saves/netplay/memcard_p1.raw` and
+`_p2.raw`): saves made during a session are thrown away. After loading, both compare a hash
+of guest memory and of the system fonts. During a session the guest's settings stay as they
+started (a change waits for the session's end), and the clock's catch-up jumps are off.
+
+At each SI tick the instance sends its pad for the tick `delay` ahead and waits for the
+other's for this tick; the pad registers then return the latched pads until the next tick.
+A wait stops guest time; after one longer than 50 ms the pacer starts again from the present
+(`clock_reanchor`) instead of running ahead to make it up. Every 60 submitted frames
+(`GCN_NETPLAY_HASH_EVERY`) both hash guest state and compare: on a difference both stop
+with `desync at frame N` and the 1 MB blocks that differ. Each side's input log holds every
+channel and replays the match exactly, so a desync is found offline with the state hash and
+`GCN_RAM_DUMP_AT`. Input logs default to `saves/inputs/<stamp>-p1` and `-p2`.
+
+Exit codes: 0 normal (also when the other player leaves), 3 desync, 4 the other player
+stopped answering for 20 s, 5 the host refused.
+
+To test a bad network on one PC:
+
+| Variable | Effect |
+|---|---|
+| `GCN_NETPLAY_DROP=<percent>` | drops that share of this side's outgoing packets, handshake included |
+| `GCN_NETPLAY_LAG=<ms>[:<jitter>]` | holds each outgoing packet that long, plus up to `<jitter>` ms at random, so packets can overtake each other |
+| `GCN_NETPLAY_DESYNC_AT=<frame>` | changes one byte of main RAM on this side at that frame: a test of the desync check |
+| `GCN_EXIT_AT_FRAME=<n>` | stops cleanly at the end of submitted frame n, netplay or not: give both sides the same n |
+
+The summary line at the end says how many ticks ran, how many hashes were compared, the
+packets sent and dropped, and how often and how long the instance waited for the other.
+
 ## Frame dumps
 
 `--hidden --dump-dir=DIR --dump-every=N` runs with the window hidden and writes every Nth

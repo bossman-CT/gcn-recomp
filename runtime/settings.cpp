@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "platform.h"
 #include "input_log.h"
+#include "netplay.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -333,8 +334,30 @@ static void apply_logged(const char* key, const char* text) {
     }
 }
 
+std::string guest_values() {
+    freeze();
+    std::string s;
+    for (Setting* x : g_guest) s += std::string(x->key()) + "=" + x->text() + "\n";
+    return s;
+}
+
 void start_guest() {
     freeze();
+    if (netplay::active() && netplay::player() != 0) {
+        // The host's values, from the defaults up: a key the host's build lacks is at its default.
+        for (Setting* s : g_guest) Access::latch(*s, s->default_value());
+        const std::string& lines = netplay::host_settings();
+        for (size_t a = 0; a < lines.size();) {
+            size_t b = lines.find('\n', a);
+            if (b == std::string::npos) b = lines.size();
+            const std::string line = lines.substr(a, b - a);
+            a = b + 1;
+            const size_t eq = line.find('=');
+            if (eq != std::string::npos) apply_logged(line.substr(0, eq).c_str(), line.substr(eq + 1).c_str());
+        }
+        for (Setting* s : g_guest) input_log_setting(0, s->key(), s->text_of(Access::latched(*s)).c_str());
+        return;
+    }
     if (input_replay_active()) {
         // The replay's own values, from the defaults up: a log from before a setting existed
         // was recorded with it at its default.
@@ -353,6 +376,14 @@ void guest_frame(uint32_t frame) {
     if (!g_guest.empty()) {
         if (input_replay_active()) {
             input_replay_settings(frame, apply_logged);
+        } else if (netplay::active()) {
+            // Fixed for the session: the other player's guest would not take the change.
+            static bool said;
+            for (Setting* s : g_guest)
+                if (!said && s->value() != Access::latched(*s)) {
+                    said = true;
+                    fprintf(stderr, "[settings] %s changes after the netplay session ends: both players' games must read the same value\n", s->key());
+                }
         } else {
             for (Setting* s : g_guest) {
                 const double v = s->value();

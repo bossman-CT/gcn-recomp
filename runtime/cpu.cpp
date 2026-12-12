@@ -698,7 +698,8 @@ static void clock_log() {
 // its own, so a replay is still exact. GCN_CATCHUP=0 keeps the slow-motion behaviour. A
 // host more than kForgiveNs behind is re-anchored as it always was: a stall that size
 // is a load or a shader build, not a frame to make up.
-static const bool g_catchup = !(getenv("GCN_CATCHUP") && atoi(getenv("GCN_CATCHUP")) == 0);
+static bool g_catchup = !(getenv("GCN_CATCHUP") && atoi(getenv("GCN_CATCHUP")) == 0);
+void clock_set_catchup(bool on) { g_catchup = on; }
 static constexpr int64_t kCatchupNs = 4000000;
 static constexpr int64_t kForgiveNs = 100000000;
 
@@ -765,6 +766,11 @@ void guest_pause(bool on) {
 
 bool guest_paused() { return g_pause_held; }
 
+void clock_reanchor() {
+    if (g_virtual_clock && g_time_scale > 0)
+        g_pace_offset_ns = (int64_t)((double)now_ticks() * (1e9 / TB_FREQ) / g_time_scale) - (int64_t)host_ns();
+}
+
 void guest_pause_gate() {
     if (!g_pause_wanted) return;
     {
@@ -774,8 +780,7 @@ void guest_pause_gate() {
         g_pause_held = false;
     }
     // Virtual time stood still while the host's ran on: start pacing again from here.
-    if (g_virtual_clock && g_time_scale > 0)
-        g_pace_offset_ns = (int64_t)((double)now_ticks() * (1e9 / TB_FREQ) / g_time_scale) - (int64_t)host_ns();
+    clock_reanchor();
 }
 
 struct Event {

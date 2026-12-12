@@ -135,7 +135,7 @@ void record(int chan, const PadState& s) {
 
 }  // namespace
 
-bool input_log_start(const std::string& dir, const std::string& memcard_path) {
+bool input_log_start(const std::string& dir, const std::string& memcard_path, long long epoch) {
     plat_make_dirs(dir);
     const std::string path = dir + "/inputs.txt";
     g_out = fopen(path.c_str(), "wb");
@@ -144,7 +144,7 @@ bool input_log_start(const std::string& dir, const std::string& memcard_path) {
         return false;
     }
     char stamp[64] = "";
-    time_t now = time(nullptr);
+    time_t now = epoch ? (time_t)epoch : time(nullptr);
     strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", localtime(&now));
     rtc_set_base(now);
     fprintf(g_out, "# gcn-recomp input log v6\n# game %s  started %s\n# epoch %lld\n", GCN_DISC_ID, stamp, (long long)now);

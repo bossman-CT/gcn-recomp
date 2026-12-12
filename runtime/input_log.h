@@ -22,8 +22,9 @@
 #include <string>
 
 // Start recording into `dir` (created). `memcard_path` is copied in as the snapshot when
-// it exists. Returns false, and records nothing, if the directory cannot be made.
-bool input_log_start(const std::string& dir, const std::string& memcard_path);
+// it exists. Returns false, and records nothing, if the directory cannot be made. The run's
+// start time, which the RTC reads, is `epoch` when given (a netplay session's), else now.
+bool input_log_start(const std::string& dir, const std::string& memcard_path, long long epoch = 0);
 
 
 // Load `dir` for replay. The card snapshot, if any, is copied to `dir`/memcard_replay.raw

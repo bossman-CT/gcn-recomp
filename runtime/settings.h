@@ -192,5 +192,10 @@ void start_guest();
 // replay while one is running, otherwise from the live values, logging what changed --
 // and runs the while_on and on_guest_frame callbacks.
 void guest_frame(uint32_t frame);
+// Every AffectsGuest setting as "key=value" lines, with its current value: what a netplay
+// host sends, so that both players' guests read the same values (netplay.h). In a netplay
+// session the joiner's guest starts from the host's values, and neither side's guest takes
+// a change until the session ends: the other side's would not.
+std::string guest_values();
 
 }  // namespace settings

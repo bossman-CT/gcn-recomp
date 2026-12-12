@@ -88,6 +88,12 @@ void step_override(double s);
 double clock_cpu_scale();
 void clock_update_limit();   // recompute g_vlimit from the next event / decrementer deadline
 void clock_pace();           // sleep if virtual time is ahead of real time (virtual clock only)
+// The catch-up jumps (clock_pace in cpu.cpp) on or off; GCN_CATCHUP=0 starts with them off.
+// Netplay turns them off, since when they come depends on the host's speed.
+void clock_set_catchup(bool on);
+// Starts pacing again from the present, as after a pause: guest time stood still while the
+// host's ran on, and the pacer would otherwise run the guest unpaced until level again.
+void clock_reanchor();
 // Uncounted guest code (virtual clock only). Between begin and end, the guest's work costs
 // no virtual time and takes no interrupt: time reads see the moment the region began, no
 // event or interrupt is polled inside it, and at the end the back-edge count is put back to

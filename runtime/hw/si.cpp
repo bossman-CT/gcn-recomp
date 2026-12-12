@@ -3,6 +3,7 @@
 #include "../input_log.h"
 #include "pad.h"
 #include "../latency.h"
+#include "../netplay.h"
 #include <mutex>
 
 PadState g_pads[4];
@@ -12,14 +13,16 @@ void pad_set_state(int chan, const PadState& s) {
     std::lock_guard<std::mutex> lk(g_pad_mutex);
     g_pads[chan] = s;
 }
+PadState pad_live(int chan) {
+    std::lock_guard<std::mutex> lk(g_pad_mutex);
+    return g_pads[chan & 3];
+}
 static PadState pad_get(int chan) {
-    // Replay substitutes the logged state for the live one; recording sees what the
-    // guest actually read, whichever that was.
+    // Replay substitutes the logged state for the live one, and netplay the state it latched
+    // at the last SI tick for both players; recording sees what the guest actually read,
+    // whichever that was.
     PadState p;
-    {
-        std::lock_guard<std::mutex> lk(g_pad_mutex);
-        p = g_pads[chan];
-    }
+    if (!netplay::pad(chan, p)) p = pad_live(chan);
     input_pad_poll(chan, p);
     return p;
 }
@@ -105,6 +108,9 @@ static void si_transfer_complete() {
 
 // Called every VI field: latch polled controller data.
 void si_poll_tick() {
+    // Netplay's input clock: the players' inputs for this tick are exchanged and latched
+    // here, at the same instant of guest time on both sides.
+    netplay::si_tick();
     uint32_t en = (g_poll >> 4) & 0xF;
     for (int chan = 0; chan < 4; chan++) {
         if (!(en & (0x8 >> chan))) continue;
