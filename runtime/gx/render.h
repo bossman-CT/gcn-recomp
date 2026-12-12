@@ -281,6 +281,9 @@ struct Batch {
 
 // Submission queue (guest thread -> render thread)
 void submit_batch(std::unique_ptr<Batch> b);
+// Set with --dump-dir: submit_batch waits for the renderer instead of dropping a frame after
+// 2 s, since frame dumps are numbered by the frames presented (docs/diagnostics.md).
+extern bool g_keep_every_frame;
 std::unique_ptr<Batch> take_batch(int timeout_ms);
 
 // A game that turns its own camera after the viewer's head -- so that what the head looks

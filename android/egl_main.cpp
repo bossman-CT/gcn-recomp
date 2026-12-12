@@ -421,7 +421,7 @@ int main(int argc, char** argv) {
         else if (!strncmp(argv[i], "--msaa=", 7)) g_eye_msaa = atoi(argv[i] + 7);
         else if (!strcmp(argv[i], "--first-person")) g_fp = true;
         else if (!strncmp(argv[i], "--fp-window=", 12)) sscanf(argv[i] + 12, "%d-%d", &g_fp_lo, &g_fp_hi);
-        else if (!strncmp(argv[i], "--dump-dir=", 11)) gx::g_dump_dir = argv[i] + 11;
+        else if (!strncmp(argv[i], "--dump-dir=", 11)) { gx::g_dump_dir = argv[i] + 11; gx::g_keep_every_frame = true; }
         else if (!strncmp(argv[i], "--dump-every=", 13)) gx::g_dump_every = atoi(argv[i] + 13);
         else if (argv[i][0] != '-') iso = argv[i];
     }

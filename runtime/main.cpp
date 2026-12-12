@@ -276,7 +276,7 @@ int main(int argc, char** argv) {
         else if (!strncmp(argv[i], "--scale=", 8)) scale_arg = argv[i] + 8;
         else if (!strncmp(argv[i], "--window=", 9)) sscanf(argv[i] + 9, "%dx%d", &window_w, &window_h);
         else if (!strncmp(argv[i], "--aspect=", 9)) aspect = argv[i] + 9;
-        else if (!strncmp(argv[i], "--dump-dir=", 11)) gx::g_dump_dir = argv[i] + 11;
+        else if (!strncmp(argv[i], "--dump-dir=", 11)) { gx::g_dump_dir = argv[i] + 11; gx::g_keep_every_frame = true; }
         else if (!strncmp(argv[i], "--dump-every=", 13)) gx::g_dump_every = atoi(argv[i] + 13);
         else if (argv[i][0] != '-') iso = argv[i];
     }

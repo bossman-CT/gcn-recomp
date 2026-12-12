@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 namespace gx {
+bool g_keep_every_frame;  // render.h
 
 std::atomic<uint32_t> g_frames_submitted{0};
 static std::unique_ptr<Batch> g_batch;
@@ -61,16 +62,26 @@ void submit_batch(std::unique_ptr<Batch> b) {
     StallTimer stall(Stall::RenderFull);
     // Wait for room, which throttles the guest to the renderer's rate. The timeout is
     // only a safety valve: if nothing is consuming at all (no window, a stalled render
-    // thread) the guest must not block forever, so drop the oldest frame instead.
-    if (!g_q_cv.wait_for(lk, std::chrono::seconds(2),
-                         [] { return g_queue.size() < kMaxQueuedBatches; })) {
+    // thread) the guest must not block forever, so drop the oldest frame instead. Not
+    // while frames are dumped: the dumps are numbered by the frames presented, and a frame
+    // dropped once (a renderer held up for 2 s by a shader build, or a busy host) put every
+    // dump after it one frame behind the guest's, so a replay compared with its baseline
+    // showed other moments from there on, though the guest ran the same.
+    const auto room = [] { return g_queue.size() < kMaxQueuedBatches; };
+    while (!g_q_cv.wait_for(lk, std::chrono::seconds(2), room)) {
+        if (g_keep_every_frame) {
+            static uint32_t waited;
+            if (waited++ < 8) fprintf(stderr, "[gx] the renderer took no frame for 2 s: waiting for it (frames are dumped)\n");
+            continue;
+        }
         if (!g_queue.empty()) {
             g_queue.pop_front();
             static uint32_t dropped;
             if (dropped++ < 8)
                 fprintf(stderr, "[gx] the renderer took no frame for 2 s: a frame was dropped, so the presented frames "
-                                "(and frame dumps) from here are one more behind the guest's\n");
+                                "from here are one more behind the guest's\n");
         }
+        break;
     }
     g_queue.push_back(std::move(b));
     g_q_cv.notify_all();

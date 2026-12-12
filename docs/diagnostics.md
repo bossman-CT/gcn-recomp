@@ -216,6 +216,11 @@ wants it, such as a desync check.
 
 `--hidden --dump-dir=DIR --dump-every=N` runs with the window hidden and writes every Nth
 presented frame as a PNG. `GCN_DUMP_RANGE=a-b` restricts that to a window of frames.
+Dumps are numbered by the frames presented. In a normal run the renderer's queue drops a
+frame when the renderer takes none for 2 s, so that the guest never blocks for ever; while
+frames are dumped it waits instead (and says so), since one dropped frame put every later dump
+a frame behind the guest's and a replay then differed from its baseline though the guest ran
+the same.
 `GCN_DUMP_FRAMES=<file>` (frame numbers, one per line) writes exactly those frames instead:
 two runs at different frame rates are compared at the same moments by picking, from a log
 of each run's frames and virtual times, the frame each shows at each moment.
