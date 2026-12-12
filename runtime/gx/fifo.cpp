@@ -531,6 +531,18 @@ static void cp_follow_pi() {
 // display list built on the fly -- writes thousands of lines a frame that way.
 static bool g_cp_settled;
 
+// Diverted output (gp_divert_begin in runtime.h). While g_divert holds, a line the pipe writes
+// at g_divert_wptr, the FIFO's write pointer when it began, goes to the command processor
+// instead. The game's partial line is handed over at the start and put back at the end; its
+// bytes are then the first g_cp_skip bytes the FIFO will hold at g_cp_skip_at, which the CP has
+// had already, so the drain skips them there.
+static bool g_divert;
+static uint32_t g_divert_wptr;
+static uint8_t g_divert_line[64];
+static uint32_t g_divert_len;
+static uint32_t g_cp_skip, g_cp_skip_at;
+static uint64_t g_divert_count, g_divert_refused;
+
 // True when it got as far as checking the watermarks.
 static bool cp_drain() {
     g_cp_settled = false;
@@ -556,7 +568,19 @@ static bool cp_drain() {
         if (bp_on && r == bp) break;
         uint32_t stop = wptr > r ? wptr : end;
         if (bp_on && bp > r && bp < stop) stop = bp;
-        if (stop > r) cp_feed(phys_ptr(r), stop - r);
+        uint32_t from = r;
+        if (g_cp_skip && stop > r) {
+            if (r == g_cp_skip_at) {  // the partial line handed over before a diverted stretch
+                const uint32_t k = std::min(g_cp_skip, stop - r);
+                from += k;
+                g_cp_skip -= k;
+                g_cp_skip_at += k;
+            } else {
+                LOG(LOG_GX, "diverted output: the CP read from %08X, not %08X; %u bytes not skipped", r, g_cp_skip_at, g_cp_skip);
+                g_cp_skip = 0;
+            }
+        }
+        if (stop > from) cp_feed(phys_ptr(from), stop - from);
         r = stop >= end ? base : stop;
     }
     bool hit = bp_on && r == bp;
@@ -575,6 +599,12 @@ static bool cp_drain() {
 // and the buffer shifted only when it held more than the line.
 static void gp_flush32() {
     uint32_t& wptr = pi_fifo_wptr();
+    if (g_divert && wptr == g_divert_wptr) {  // diverted: to the CP, not into the FIFO
+        cp_feed(g_gp_buf, 32);
+        if (g_gp_len > 32) memmove(g_gp_buf, g_gp_buf + 32, g_gp_len - 32);
+        g_gp_len -= 32;
+        return;
+    }
     uint32_t addr = wptr & 0x03FFFFFF;
     const uint32_t fit = (addr & 0x01FFFFFF) + 32 <= RAM_SIZE ? 32u : dma_fit("write-gather", addr, 32);
     memcpy(phys_ptr(addr), g_gp_buf, fit);
@@ -608,6 +638,46 @@ uint32_t gp_pending() { return g_gp_len; }
 void gp_reset() {
     if (g_gp_len) LOG(LOG_GX, "gather buffer reset with %u bytes pending at wptr %08X", g_gp_len, pi_fifo_wptr());
     g_gp_len = 0;
+    if (!g_divert) g_cp_skip = 0;  // the bytes the CP had already will never reach the FIFO
+}
+
+bool gp_divert_begin() {
+    if (g_divert) return false;
+    const uint32_t w = pi_fifo_wptr() & 0x03FFFFE0;
+    // The CP must have read everything before the game's partial line, so that what it is
+    // handed now comes after it, as it would have out of the FIFO.
+    if (!(g_cp_cr & CP_CR_LINK) || !(g_cp_cr & CP_CR_READ) || (g_cp_wptr & 0x03FFFFE0) != w ||
+        (g_cp_rptr & 0x03FFFFE0) != w || g_cp_skip > g_gp_len || (g_cp_skip && g_cp_skip_at != w)) {
+        g_divert_refused++;
+        return false;
+    }
+    g_divert_wptr = pi_fifo_wptr();
+    g_divert_len = g_gp_len;
+    memcpy(g_divert_line, g_gp_buf, g_gp_len);
+    if (g_gp_len > g_cp_skip) cp_feed(g_gp_buf + g_cp_skip, g_gp_len - g_cp_skip);
+    g_gp_len = 0;
+    g_divert = true;
+    g_divert_count++;
+    return true;
+}
+
+void gp_divert_end() {
+    if (!g_divert) return;
+    if (pi_fifo_wptr() == g_divert_wptr) {
+        if (g_gp_len) cp_feed(g_gp_buf, g_gp_len);
+    } else {
+        LOG(LOG_GX, "diverted output: the pipe was left at %08X, not %08X; %u bytes dropped", pi_fifo_wptr(), g_divert_wptr, g_gp_len);
+    }
+    memcpy(g_gp_buf, g_divert_line, g_divert_len);
+    g_gp_len = g_divert_len;
+    g_cp_skip = g_divert_len;
+    g_cp_skip_at = g_divert_wptr & 0x03FFFFE0;
+    g_divert = false;
+}
+
+void gp_divert_counts(uint64_t* diverted, uint64_t* refused) {
+    *diverted = g_divert_count;
+    *refused = g_divert_refused;
 }
 
 // Write out whatever the gather buffer holds short of a full line, before the PI FIFO
@@ -632,6 +702,11 @@ void gp_flush_partial() {
         LOG(LOG_GX, "gather buffer drained with %u bytes pending at wptr %08X: %s", g_gp_len, pi_fifo_wptr(), hex);
     }
     uint32_t& wptr = pi_fifo_wptr();
+    if (g_divert && wptr == g_divert_wptr) {  // diverted (gp_flush32)
+        cp_feed(g_gp_buf, g_gp_len);
+        g_gp_len = 0;
+        return;
+    }
     uint32_t addr = wptr & 0x03FFFFFF;
     memcpy(phys_ptr(addr), g_gp_buf, dma_fit("write-gather", addr, g_gp_len));
     wptr = (wptr & 0x04000000) | ((addr + g_gp_len) & 0x03FFFFFF);

@@ -133,6 +133,29 @@ void mem_init() {
     g_aram = (uint8_t*)calloc(1, ARAM_SIZE);
 }
 
+// The host block (runtime.h): committed on first use, past RAM's guard of zeros, so a read
+// that runs a little past RAM still finds zeros.
+static constexpr uint32_t kHostBlockBase = RAM_SIZE + kRamGuard;
+static constexpr uint32_t kHostBlockMax = 0x02000000u - kHostBlockBase;  // phys_ptr's window
+static uint32_t g_host_block_size;
+
+uint32_t mem_host_block(uint32_t size) {
+    size = (size + 0xFFFu) & ~0xFFFu;
+    if (size == 0 || size > kHostBlockMax) return 0;
+    if (size > g_host_block_size) {
+        // A page read before it was committed was mapped read-only (mem_recover_unmapped).
+        if (!plat_commit(g_mem + kHostBlockBase, size) || !plat_protect(g_mem + kHostBlockBase, size, true)) return 0;
+        g_host_block_size = size;
+    }
+    return 0x80000000u | kHostBlockBase;
+}
+
+uint32_t mem_phys_end(uint32_t pa) {
+    pa &= 0x01FFFFFFu;
+    if (pa >= kHostBlockBase && pa < kHostBlockBase + g_host_block_size) return kHostBlockBase + g_host_block_size;
+    return RAM_SIZE;
+}
+
 // ---------------------------------------------------------------------------
 // The write journal (runtime.h): RAM is made read-only to the host; the first write to a
 // page saves it and makes it writable, and the end puts the saved pages back.

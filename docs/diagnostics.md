@@ -616,6 +616,32 @@ ends the journal the same way and calls `fn` for each run of bytes it puts back,
 bytes as the guest wrote them, so they can be swapped in while those lists run (in an
 uncounted region, so no interrupt or other thread sees them) and swapped out again.
 
+### Host memory and diverted output
+
+Kept ranges are still the game's memory. Display lists and queue nodes kept there move what
+the game itself puts after them, and a replay at another setting (or a netplay peer without
+the extra work) then has other bytes in RAM, though it runs the same. Two pieces keep the
+extra work's results out of the game's memory altogether.
+
+`mem_host_block(size)` gives a block of host memory at physical addresses the console doesn't
+have: past RAM and its guard of zeros, up to 32 MB. The game never points into it, the state
+hash (`GCN_STATE_HASH`) and the write journal leave it out, and the guest's code, the
+write-gather pipe and display lists (`CALL_DL`) read and write it as they do RAM
+(`mem_phys_end` tells `dma_fit` where it ends). Extra drawing can build its lists and nodes
+there, under a journal that keeps nothing, and link them into the game's structures only for
+as long as the game runs them.
+
+`gp_divert_begin()` and `gp_divert_end()` keep the extra work's GX commands out of the FIFO in
+RAM. Between them, a line the write-gather pipe writes at the FIFO's write pointer goes
+straight to the command processor: the FIFO's memory, the write pointer and the pipe's
+partial line stay as the game left them, so the game's own commands after it land where,
+and are handed over when, they would have without it. The game's partial line is handed over
+at the start (it came first), and the drain skips its bytes when the line reaches the FIFO.
+Output the guest redirects elsewhere meanwhile (a display list it builds) is written as
+always. Begin refuses, and the output goes into the FIFO as before, when the command
+processor has not read the FIFO up to the write pointer (the GP stopped at a breakpoint, or
+not linked to the CPU's FIFO); `gp_divert_counts()` says how often it diverted and refused.
+
 `GCN_CLOCK=host` restores wall-clock time (the ticker thread polls for due events every
 200 µs). `GCN_TIMESCALE=N` paces virtual time at N× real time (0: unpaced; `--fast` on
 the game, and the benchmark's default). `GCN_CLOCKLOG=1` prints once per virtual second how

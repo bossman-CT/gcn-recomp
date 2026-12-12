@@ -116,6 +116,17 @@ void mem_journal_end();
 typedef void (*MemUndoneFn)(uint32_t addr, const uint8_t* written, uint32_t len, void* user);
 void mem_journal_end_undone(MemUndoneFn undone, void* user);
 size_t mem_journal_pages();  // the pages the open or last journal saved
+// Host memory past the end of main RAM, for the results of work a frontend adds that the
+// console never did (an extra pass of drawing, say), which the game must not see. It lies at
+// physical addresses the console doesn't have (from RAM's end plus its guard of zeros, up to
+// 32 MB), so the game never points into it, the state hash leaves it out and the write journal
+// doesn't cover it, while the guest's code and the GPU's paths (the write-gather pipe, display
+// lists) read and write it as they do RAM. Returns the cached guest address of a block of at
+// least `size` bytes, the same block on every call (grown if need be), or 0 if it can't be
+// that large. mem_phys_end(pa) is where the memory at physical `pa` ends: RAM's size, or the
+// block's end for an address in it (dma_fit uses it).
+uint32_t mem_host_block(uint32_t size);
+uint32_t mem_phys_end(uint32_t pa);
 bool clock_uncounted();                // whether a region is open
 uint64_t clock_uncounted_edges();      // the back-edges left uncounted so far, for diagnostics
 // Pausing (the menu): while a pause is asked for, the guest waits at its next frame
@@ -236,6 +247,19 @@ void dsp_init(); uint16_t dsp_read16(uint32_t off); void dsp_write16(uint32_t of
 void cp_init(); uint16_t cp_read16(uint32_t off); void cp_write16(uint32_t off, uint16_t v);
 uint16_t pe_read16(uint32_t off); void pe_write16(uint32_t off, uint16_t v);
 void gp_write8(uint8_t v); void gp_write16(uint16_t v); void gp_write32(uint32_t v);
+// Diverted gather-pipe output, for drawing a frontend adds in an uncounted region (above).
+// Between begin and end, the lines the pipe writes to the GP's FIFO go straight to the command
+// processor instead of into the FIFO in RAM: the FIFO's memory, its write pointer and the
+// pipe's partial line stay as the game left them, so the game's own commands after it land
+// where, and are handed over when, they would have without it. The game's partial line is
+// handed over first, as it came first. Output the guest redirects elsewhere meanwhile (a
+// display list it builds) is written as always. begin returns false, and diverts nothing,
+// when the command processor has not read the FIFO up to its write pointer (the GP stopped
+// at a breakpoint, or not linked to the CPU's FIFO): the output then goes into the FIFO as
+// before. They don't nest. gp_divert_counts gives how often begin diverted and refused.
+bool gp_divert_begin();
+void gp_divert_end();
+void gp_divert_counts(uint64_t* diverted, uint64_t* refused);
 uint32_t efb_peek(uint32_t addr); void efb_poke(uint32_t addr, uint32_t v);
 
 // iso reading

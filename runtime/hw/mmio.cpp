@@ -174,7 +174,8 @@ extern "C" void mmio_write8(uint32_t a, uint8_t v) {
 // ---------------------------------------------------------------------------
 uint32_t dma_fit(const char* engine, uint32_t pa, uint32_t len) {
     const uint32_t addr = pa & 0x01FFFFFF;   // the address phys_ptr() will actually use
-    const uint32_t fit = addr >= RAM_SIZE ? 0u : std::min(len, RAM_SIZE - addr);
+    const uint32_t end = mem_phys_end(addr);  // RAM, or the host block (runtime.h)
+    const uint32_t fit = addr >= end ? 0u : std::min(len, end - addr);
     if (fit == len) return fit;
     static int shown;
     char msg[160];

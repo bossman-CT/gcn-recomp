@@ -64,7 +64,13 @@ void submit_batch(std::unique_ptr<Batch> b) {
     // thread) the guest must not block forever, so drop the oldest frame instead.
     if (!g_q_cv.wait_for(lk, std::chrono::seconds(2),
                          [] { return g_queue.size() < kMaxQueuedBatches; })) {
-        if (!g_queue.empty()) g_queue.pop_front();
+        if (!g_queue.empty()) {
+            g_queue.pop_front();
+            static uint32_t dropped;
+            if (dropped++ < 8)
+                fprintf(stderr, "[gx] the renderer took no frame for 2 s: a frame was dropped, so the presented frames "
+                                "(and frame dumps) from here are one more behind the guest's\n");
+        }
     }
     g_queue.push_back(std::move(b));
     g_q_cv.notify_all();
