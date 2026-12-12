@@ -342,15 +342,38 @@ def main():
     # (the SDK scheduler's wait for RunQueueBitmap). They poll through IDLE_CHECK, which
     # lets the runtime skip guest time forward to the next event instead of spinning.
     idle_loops = set(load_kv(os.path.join(tables, 'idle.txt')).keys())
-    # patches.txt: "ADDR  <C statement>" replaces the instruction at ADDR.
+    # patches.txt: "ADDR  <C statement>" replaces the instruction at ADDR. "ADDR =WORD
+    # <C statement>" also states the instruction word the patch expects there, in hex: the
+    # build stops when the image holds another word, so a patch whose code moved (a module
+    # added before it, a different build of the game) fails loudly instead of replacing
+    # an unrelated instruction.
     patches = {}
     pp = os.path.join(tables, 'patches.txt')
     if os.path.exists(pp):
-        for line in open(pp):
+        bad = []
+        for n, line in enumerate(open(pp), 1):
             line = line.split('#', 1)[0].rstrip()
-            if line.strip():
-                a, code = line.split(None, 1)
-                patches[int(a, 16)] = code
+            if not line.strip():
+                continue
+            a, code = line.split(None, 1)
+            a = int(a, 16)
+            if code.startswith('='):
+                want, code = (code[1:].split(None, 1) + [''])[:2]
+                want = int(want, 16)
+                try:
+                    have = dol.read32(a)
+                except KeyError:
+                    bad.append(f'{pp}:{n}: {a:08X} is not in the image (expected {want:08X})')
+                else:
+                    if have != want:
+                        bad.append(f'{pp}:{n}: {a:08X} holds {have:08X}, the patch expects {want:08X}')
+            if a in patches:
+                print(f'warning: {pp}:{n}: {a:08X} is patched twice; the last one wins',
+                      file=sys.stderr)
+            patches[a] = code
+        if bad:
+            sys.exit('error: patches do not match the image; did the code move?\n  '
+                     + '\n  '.join(bad))
 
     # steps.txt: "ADDR  A|B|C [power]" marks an instruction as a per-frame step whose named
     # operand carries the value from the previous frame; it is emitted scaled by the
