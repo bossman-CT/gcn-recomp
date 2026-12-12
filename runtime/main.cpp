@@ -528,6 +528,7 @@ int main(int argc, char** argv) {
 
     uint32_t entry = boot_load(iso);
     if (netplay::wanted() && !netplay::check_boot()) plat_exit_now(1);
+    host_profile_start();
     threads_start_boot(entry);
 
     bool running = true;
@@ -629,6 +630,7 @@ int main(int argc, char** argv) {
     input_log_end();
     input_map_shutdown();
     threads_request_quit();
+    host_profile_dump();
     fflush(stderr);
     plat_exit_now(0);
 }

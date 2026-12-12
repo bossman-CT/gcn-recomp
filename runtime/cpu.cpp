@@ -161,10 +161,19 @@ uint32_t mem_phys_end(uint32_t pa) {
 // page saves it and makes it writable, and the end puts the saved pages back.
 // ---------------------------------------------------------------------------
 static constexpr uint32_t kJournalPage = 4096;
+static constexpr uint32_t kJournalPages = RAM_SIZE / kJournalPage;
 static bool g_journal_on;
 static std::vector<MemRange> g_journal_keep;
 static std::vector<uint32_t> g_journal_pages;   // offsets into RAM
 static std::vector<uint8_t> g_journal_data;     // their contents, a page each
+// Which pages the last few journals saved, a bit per journal (bit 0 the latest). A journal
+// saves a page that one of the last four saved when it begins, and leaves it writable,
+// rather than waiting for the write fault: a pass that runs every frame writes much the same
+// pages each time, and a fault costs a couple of microseconds where a copy costs a tenth of
+// that. What is put back is the same either way, since the page is saved before anything in
+// the journal writes it.
+static uint8_t g_journal_heat[kJournalPages];
+static constexpr uint8_t kJournalHot = 0x0F;
 
 static bool journal_fault(void* addr) {
     const uint8_t* a = (const uint8_t*)addr;
@@ -181,12 +190,29 @@ void mem_journal_begin(const MemRange* keep, int n) {
     g_journal_pages.clear();
     g_journal_data.clear();
     g_journal_on = true;
-    if (!plat_protect(g_mem, RAM_SIZE, false)) fatal("mem_journal_begin: could not protect RAM");
-    // Pages wholly inside a kept range are never journaled.
+    // Pages wholly inside a kept range are never journaled; recently saved ones are saved now.
+    static uint8_t writable[kJournalPages];
+    memset(writable, 0, sizeof(writable));
     for (const MemRange& k : g_journal_keep) {
         const uint32_t lo = ((k.low & 0x01FFFFFFu) + kJournalPage - 1) & ~(kJournalPage - 1);
         const uint32_t hi = std::min<uint32_t>(k.high - (k.low & ~0x01FFFFFFu), RAM_SIZE) & ~(kJournalPage - 1);
-        if (hi > lo) plat_protect(g_mem + lo, hi - lo, true);
+        for (uint32_t pg = lo / kJournalPage; pg < hi / kJournalPage; pg++) writable[pg] = 1;
+    }
+    for (uint32_t pg = 0; pg < kJournalPages; pg++) {
+        if (writable[pg] || !(g_journal_heat[pg] & kJournalHot)) continue;
+        writable[pg] = 2;
+        const uint32_t page = pg * kJournalPage;
+        g_journal_pages.push_back(page);
+        g_journal_data.insert(g_journal_data.end(), g_mem + page, g_mem + page + kJournalPage);
+    }
+    // The rest is made read-only, a run at a time.
+    for (uint32_t pg = 0; pg < kJournalPages;) {
+        if (writable[pg]) { pg++; continue; }
+        uint32_t end = pg + 1;
+        while (end < kJournalPages && !writable[end]) end++;
+        if (!plat_protect(g_mem + pg * kJournalPage, (end - pg) * kJournalPage, false))
+            fatal("mem_journal_begin: could not protect RAM");
+        pg = end;
     }
 }
 
@@ -196,11 +222,15 @@ void mem_journal_end_undone(MemUndoneFn undone, void* user) {
     if (!g_journal_on) return;
     g_journal_on = false;
     if (!plat_protect(g_mem, RAM_SIZE, true)) fatal("mem_journal_end: could not unprotect RAM");
+    for (uint32_t pg = 0; pg < kJournalPages; pg++) g_journal_heat[pg] <<= 1;
     // Each saved page goes back, but for the bytes of kept ranges in it, which keep what was
     // written: they are copied into the saved page first.
     for (size_t i = 0; i < g_journal_pages.size(); i++) {
         const uint32_t page = g_journal_pages[i], end = page + kJournalPage;
         uint8_t* saved = &g_journal_data[i * kJournalPage];
+        // A page saved up front that nothing wrote is left as it is, and cools.
+        if (!memcmp(g_mem + page, saved, kJournalPage)) continue;
+        g_journal_heat[page / kJournalPage] |= 1;
         for (const MemRange& k : g_journal_keep) {
             const uint32_t lo = std::max(k.low & 0x01FFFFFFu, page);
             const uint32_t hi = std::min((k.low & 0x01FFFFFFu) + (k.high - k.low), end);
@@ -209,6 +239,16 @@ void mem_journal_end_undone(MemUndoneFn undone, void* user) {
         if (undone) {  // the runs that differ, kept bytes being equal by now
             const uint8_t* now = g_mem + page;
             for (uint32_t a = 0; a < kJournalPage;) {
+                if (!(a & 7)) {  // equal words skipped eight bytes at a time
+                    uint64_t x, y;
+                    while (a < kJournalPage) {
+                        memcpy(&x, now + a, 8);
+                        memcpy(&y, saved + a, 8);
+                        if (x != y) break;
+                        a += 8;
+                    }
+                    if (a >= kJournalPage) break;
+                }
                 if (now[a] == saved[a]) { a++; continue; }
                 uint32_t b = a + 1, same = 0;
                 for (; b < kJournalPage && same < 8; b++) same = now[b] == saved[b] ? same + 1 : 0;

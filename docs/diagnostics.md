@@ -425,7 +425,17 @@ shell picks the headset's on Meta's runtime by itself).
 
 `GCN_PROFILE=<file>` (Linux and Android) samples the host's program counters with a profiling
 timer while `<game>_bench` or `<game>_egl` runs and writes a histogram at the end; it needs no
-perf permissions, which a Quest's shell does not have. The kernel rounds the timer, so the
+perf permissions, which a Quest's shell does not have. On Windows the desktop app does the
+same with call stacks: a thread stops each other thread every millisecond, walks its stack
+with the unwind tables and lets it go on, and weights the sample by the CPU cycles the
+thread used since its last one, so a thread that waits adds nothing. The file then holds
+one line per distinct stack and each thread's name and total; `tools/profile_stacks.py
+<file> <the .exe>` sums it by function, self and inclusive, per thread, and with
+`--children=<function>` shows what that function's time went to. `--nowait` leaves out the
+samples of a thread that was blocked, which carry the cycles it used before it blocked.
+`GCN_PROFILE_DELAY=<seconds>` starts sampling later and `GCN_PROFILE_SECONDS=<n>` writes
+the file that long after it started, so a stretch of an unpaced replay can be profiled
+without a clean exit. The kernel rounds the timer, so the
 counts are proportions rather than milliseconds. `GCN_PROFILE_DELAY=<seconds>` starts
 sampling later, to profile one stretch of a route. `tools/profile_report.py <file>
 <unstripped binary> --addr2line=<llvm-addr2line>` sums it by function, overall and per
@@ -679,6 +689,16 @@ The end puts every saved page back, but for the bytes of the kept ranges (guest 
 reach them. Pages wholly inside a kept range are never saved. Only the guest thread may
 write RAM while a journal is open, and journals don't nest. `mem_journal_pages()` counts the
 pages saved.
+
+A pass that runs every frame writes much the same pages each time, and a fault costs about
+2 microseconds on Windows where copying the page costs a tenth of that. So a journal saves
+any page one of the last four journals changed when it begins, and leaves it writable; only
+the rest of RAM is made read-only, a run of pages at a time. At the end a page saved up front
+that nothing changed is left alone and drops out after four journals. What is put back is
+the same either way, since every page is saved before the journal's work writes it. On a
+24 MB RAM, making it read-only and writable again costs about 0.1 ms each way on Windows,
+so each journal costs about 0.2 ms whatever it saves; a pass that needs one should open one
+per frame, not one per object.
 
 What was undone can still be needed for a moment later: a display list kept may use
 vertices or a list built in memory that was put back. `mem_journal_end_undone(fn, user)`

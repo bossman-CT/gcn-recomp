@@ -497,7 +497,7 @@ function(gcn_add_game)
   elseif(WIN32)
     # opengl32 for the GL entry points, dbghelp to symbolize crash backtraces, ws2_32 for
     # telemetry's socket, winhttp for the update check (update.cpp).
-    list(APPEND GCN_PLATFORM_LIBS opengl32 dbghelp ws2_32 winhttp)
+    list(APPEND GCN_PLATFORM_LIBS opengl32 dbghelp ws2_32 winhttp winmm psapi)
   else()
     find_package(OpenGL REQUIRED)
     list(APPEND GCN_PLATFORM_LIBS OpenGL::GL)
@@ -552,7 +552,7 @@ function(gcn_add_game)
     target_compile_options(${G_NAME}_bench PRIVATE ${GCN_RUNTIME_WARNINGS})
     target_compile_definitions(${G_NAME}_bench PRIVATE ${GCN_GAME_DEFS} ${GCN_ENTRY_DEFS})
     if(WIN32)
-      target_link_libraries(${G_NAME}_bench PRIVATE dbghelp ws2_32 winhttp)
+      target_link_libraries(${G_NAME}_bench PRIVATE dbghelp ws2_32 winhttp winmm psapi)
     endif()
   endif()
 

@@ -178,7 +178,7 @@ void debug_guest_check(const char* where);
 void debug_guard_dma(const char* what, uint32_t addr, uint32_t len);
 
 // GCN_PROFILE=<file>: sample the host's program counters while the game runs, and write the
-// histogram out at the end (host_profile.cpp). Linux and Android only.
+// histogram out at the end (host_profile.cpp). Linux, Android and Windows (with stacks).
 void host_profile_start();
 void host_profile_dump();
 

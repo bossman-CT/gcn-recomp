@@ -11,7 +11,9 @@ Four threads share a frame, besides the renderer's:
 
 - **The guest** runs the game, and skims the GX command stream as the game writes it
   (`gx::skim`, `gx/cmd.cpp`): it walks the commands, copies each complete one into a queue
-  with display lists inlined, and keeps the frame protocol itself. At a draw-done it waits
+  with display lists inlined (a run of commands at a time, up to a display list call or a
+  sync, since an append per command was most of the skim's own time), and keeps the frame
+  protocol itself. At a draw-done it waits
   for the front end to catch up and then raises the signal, at the same guest instruction
   as when everything ran inline, so replays stay exact. A PE token is raised at once, and
   the wait moves to where the game reads the token register: what a token promises is
