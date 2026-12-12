@@ -10,6 +10,7 @@
 #include "fsr1_glsl.h"
 #include "gl.h"
 #include <cstdlib>
+#include <array>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -141,7 +142,10 @@ static bool g_frame_wide = false;     // the batch being drawn is shown wide
 static bool g_present_wide = false;   // the frame last presented was
 static std::vector<float> g_wide_plan;  // per command: a draw's b, or NAN for as the game drew it
 static std::vector<int> g_wide_on;      // per command: the draw (draw log number) of the panel it lies on, or -1
+static bool g_wide_split_views = false; // render_set_wide_split_views
+static std::vector<uint8_t> g_wide_keep;  // per command: a split view's draw, whose scissor stays as drawn
 static float g_cur_wide_s = 1.0f, g_cur_wide_b = 0.0f;   // the draw being applied
+static bool g_cur_wide_keep = false;                      // and whether its scissor stays
 
 // VR eye state. When active, perspective batches are re-projected for the eye and the
 // orthographic ones (the 2D HUD) are painted on a frame standing out in front of the
@@ -1659,6 +1663,7 @@ struct AppliedState {
     int prim;
     bool hud_depth;
     float wide[2];            // the widescreen map the scissor was set for
+    bool wide_keep;           // and whether it kept the scissor as drawn (a split view)
 };
 static AppliedState g_applied;
 // What GL's face culling is set to: -1 unknown, 0 off, 1 front, 2 back, 3 both. Kept apart
@@ -2527,20 +2532,24 @@ static void apply_state(const PixelState& st, int prim) {
     g_applied.prim = prim;
     // Scissor (EFB coords, y down), measured from the same origin as the viewport.
     const bool same_scissor = g_applied.valid && bp[0x20] == abp[0x20] && bp[0x21] == abp[0x21] && bp[0x59] == abp[0x59] &&
-                              g_applied.wide[0] == g_cur_wide_s && g_applied.wide[1] == g_cur_wide_b;
+                              g_applied.wide[0] == g_cur_wide_s && g_applied.wide[1] == g_cur_wide_b &&
+                              g_applied.wide_keep == g_cur_wide_keep;
     if (!same_scissor) {
         g_astat.scissor++;
         int x0 = (int)(bp[0x20] >> 12 & 0x7FF) - xoff, y0 = (int)(bp[0x20] & 0x7FF) - yoff;
         int x1 = (int)(bp[0x21] >> 12 & 0x7FF) - xoff + 1, y1 = (int)(bp[0x21] & 0x7FF) - yoff + 1;
         // A widescreen-mapped draw's scissor moves with it, unless it spans the EFB's width:
         // that one clips nothing at the sides, and the scene beyond the old ones needs it open.
-        if (g_cur_wide_s != 1.0f && (x0 > 0 || x1 < EFB_W)) {
+        // A split view's scissor stays as drawn: its view keeps its place in the EFB, and the
+        // wider scene fills all of it (see wide_plan).
+        if (g_cur_wide_s != 1.0f && !g_cur_wide_keep && (x0 > 0 || x1 < EFB_W)) {
             const float k = 0.5f * EFB_W * (1.0f - g_cur_wide_s + g_cur_wide_b);
             x0 = (int)floorf(g_cur_wide_s * x0 + k);
             x1 = (int)ceilf(g_cur_wide_s * x1 + k);
         }
         g_applied.wide[0] = g_cur_wide_s;
         g_applied.wide[1] = g_cur_wide_b;
+        g_applied.wide_keep = g_cur_wide_keep;
         if (x0 < 0) x0 = 0;
         if (y0 < 0) y0 = 0;
         if (x1 > EFB_W) x1 = EFB_W;
@@ -3878,8 +3887,18 @@ static void mark_offscreen_passes(const Batch& b, std::vector<uint8_t>& skip) {
 //    lies on (render_set_wide_anchor). One lying on a centred 2D shape drawn before it (a
 //    panel) stays centred with it;
 //  - the off-screen passes are left alone: what they draw is a texture, not the frame.
+// With split views on (render_set_wide_split_views), a perspective viewport from one side of
+// the frame to its middle is a player's view in split screen. Each such view keeps its place
+// in the EFB and shows a wider scene in it: its content is narrowed about the view's centre,
+// and its scissor stays as drawn, so the view, stretched back out, runs from the wide frame's
+// side to the middle at its own proportions. A view centred across the middle, in a frame with
+// side views (the third of three players), is widened the same way on both sides. A 2D draw
+// lying wholly in a view moves with the view's nearer edge: in a side view's outer half it
+// moves out with the frame's side, in its inner half it stays, and across the middle (or a
+// listed marker) it moves with the view's scene. A frame with split views is shown wide.
 static void wide_plan(const Batch& b) {
     g_wide_plan.clear();
+    g_wide_keep.clear();
     g_frame_wide = false;
     if (g_wide_s >= 1.0f || g_vr_active) return;
     static const bool env_read = [] {
@@ -3918,6 +3937,43 @@ static void wide_plan(const Batch& b) {
         rects(b.states[c.state], vx0, vx1, sx0, sx1);
         if (vx1 - vx0 >= scene_w) g_frame_wide = true;
     }
+    const float s = g_wide_s;
+    // The split views: their boxes in EFB pixels, and the t (b_for) that moves their left and
+    // right edges out to the wide frame (their scenes take the mean: about the view's centre).
+    struct View { float x0, x1, y0, y1, tl, tr; };
+    std::vector<View> views;
+    auto view_box = [](const PixelState& st, float& y0, float& y1) {
+        int xoff, yoff;
+        scissor_offset(st.bp, xoff, yoff);
+        y0 = st.viewport[4] - yoff - fabsf(st.viewport[1]);
+        y1 = st.viewport[4] - yoff + fabsf(st.viewport[1]);
+    };
+    if (g_wide_split_views) {
+        for (size_t i = 0; i < b.cmds.size(); i++) {
+            const Cmd& c = b.cmds[i];
+            if (c.type != CmdType::Draw || skip[i] || (int)b.states[c.state].proj[6] != 0) continue;
+            float vx0, vx1, sx0, sx1, vy0, vy1;
+            rects(b.states[c.state], vx0, vx1, sx0, sx1);
+            view_box(b.states[c.state], vy0, vy1);
+            const float w = vx1 - vx0;
+            if (w >= scene_w || w < 0.4f * (fx1 - fx0) || vy1 - vy0 < 0.4f * EFB_H) continue;
+            // From a side to the middle; or centred, a view of its own between two others
+            // (the third of three players), taken only in a frame with side views.
+            float tl, tr;
+            if (fabsf(vx0 - fx0) <= 2.0f && fabsf(vx1 - cx) <= 0.1f * hw) tl = -(1.0f - s), tr = 0.0f;
+            else if (fabsf(vx1 - fx1) <= 2.0f && fabsf(vx0 - cx) <= 0.1f * hw) tl = 0.0f, tr = 1.0f - s;
+            else if (fabsf(0.5f * (vx0 + vx1) - cx) <= 2.0f) tl = -0.5f * (1.0f - s), tr = 0.5f * (1.0f - s);
+            else continue;
+            bool seen = false;
+            for (const View& v : views)
+                seen |= fabsf(v.x0 - vx0) < 1.0f && fabsf(v.x1 - vx1) < 1.0f && fabsf(v.y0 - vy0) < 1.0f && fabsf(v.y1 - vy1) < 1.0f;
+            if (!seen) views.push_back({vx0, vx1, vy0, vy1, tl, tr});
+        }
+        bool sides = false;
+        for (const View& v : views) sides |= v.tl == 0.0f || v.tr == 0.0f;
+        if (!sides) views.clear();
+        if (!views.empty()) g_frame_wide = true;
+    }
     if (!g_frame_wide) return;
     // GCN_WIDE_LOG=N: every Nth frame, how far past the sides of the 4:3 frame the game still
     // draws. A scene draw lying wholly beyond one side was not culled to the 4:3 view; the
@@ -3952,16 +4008,32 @@ static void wide_plan(const Batch& b) {
         }
         fprintf(stderr, "[wide] f%u scene draws %d, wholly outside the 4:3 frame %d, farthest inner edge %.2f (wide frame's side %.2f)\n",
                 g_render_frame, n, out, farthest, 1.0f / g_wide_s);
+        // The perspective viewports, and the split views taken from them.
+        std::vector<std::array<float, 4>> seen;
+        for (size_t i = 0; i < b.cmds.size(); i++) {
+            const Cmd& c = b.cmds[i];
+            if (c.type != CmdType::Draw || skip[i] || (int)b.states[c.state].proj[6] != 0) continue;
+            float vx0, vx1, sx0, sx1, vy0, vy1;
+            rects(b.states[c.state], vx0, vx1, sx0, sx1);
+            view_box(b.states[c.state], vy0, vy1);
+            const std::array<float, 4> r{vx0, vx1, vy0, vy1};
+            if (std::find(seen.begin(), seen.end(), r) != seen.end()) continue;
+            seen.push_back(r);
+            fprintf(stderr, "[wide] f%u perspective viewport x %.1f..%.1f y %.1f..%.1f\n", g_render_frame, vx0, vx1, vy0, vy1);
+        }
+        for (const View& v : views)
+            fprintf(stderr, "[wide] f%u split view x %.1f..%.1f y %.1f..%.1f, sides move %.4f %.4f\n", g_render_frame, v.x0, v.x1, v.y0, v.y1, v.tl, v.tr);
     }
-    const float s = g_wide_s;
     // The b of x' = s*x + b (EFB-normalized) that maps the frame's centre, moved t of its
     // half-width, to the centre.
     auto b_for = [&](float t) { return s - 1.0f + 2.0f * ((1.0f - s) * cx + t * hw) / EFB_W; };
     g_wide_plan.assign(b.cmds.size(), NAN);
     g_wide_on.assign(b.cmds.size(), -1);
-    // The boxes of the 2D shapes kept centred so far (not across the frame): the panels a
-    // later draw may lie on, with their numbers in the draw log.
-    struct Box { float x0, x1, y0, y1; int draw; };
+    if (!views.empty()) g_wide_keep.assign(b.cmds.size(), 0);
+    // The boxes of the 2D shapes kept in place so far (not across the frame): the panels a
+    // later draw may lie on, with their numbers in the draw log and the t they were given
+    // (always 0, centred, but in a split view).
+    struct Box { float x0, x1, y0, y1; int draw; float t; };
     std::vector<Box> panels;
     int draw = -1;
     for (size_t i = 0; i < b.cmds.size(); i++) {
@@ -3975,6 +4047,18 @@ static void wide_plan(const Batch& b) {
         if (perspective && vx1 - vx0 >= scene_w) {
             g_wide_plan[i] = b_for(0.0f);
             continue;
+        }
+        if (perspective && !views.empty()) {
+            float vy0, vy1;
+            view_box(st, vy0, vy1);
+            const View* own = nullptr;
+            for (const View& v : views)
+                if (fabsf(v.x0 - vx0) < 1.0f && fabsf(v.x1 - vx1) < 1.0f && fabsf(v.y0 - vy0) < 1.0f && fabsf(v.y1 - vy1) < 1.0f) own = &v;
+            if (own) {
+                g_wide_plan[i] = b_for(0.5f * (own->tl + own->tr));
+                g_wide_keep[i] = 1;
+                continue;
+            }
         }
         // The box it covers in the frame.
         int xoff, yoff;
@@ -4015,21 +4099,34 @@ static void wide_plan(const Batch& b) {
         for (int m = 0; m < 8 && !centred && !g_wide_centred_tex.empty(); m++)
             if (st.tex_id[m] && std::find(g_wide_centred_tex.begin(), g_wide_centred_tex.end(), render_texture_hash(st.tex_id[m])) != g_wide_centred_tex.end())
                 centred = true;
+        // The split view it lies wholly in, if any.
+        const View* in = nullptr;
+        for (const View& v : views)
+            if (x0 >= v.x0 - 1.0f && x1 <= v.x1 + 1.0f && y0 >= v.y0 - 1.0f && y1 <= v.y1 + 1.0f) in = &v;
         float t = 0.0f;
-        if (centred) {}
+        if (in) {
+            const float mid = 0.5f * (in->x0 + in->x1);
+            if (centred) t = 0.5f * (in->tl + in->tr);
+            else if (x1 <= mid) t = in->tl;
+            else if (x0 >= mid) t = in->tr;
+            else t = 0.5f * (in->tl + in->tr);
+            // A scissor around the whole view stays as drawn, with the view.
+            if (sx0 <= in->x0 + 1.0f && sx1 >= in->x1 - 1.0f) g_wide_keep[i] = 1;
+        }
+        else if (centred) {}
         else if (f1 <= -g_wide_split) t = -(1.0f - s);
         else if (f0 >= g_wide_split) t = 1.0f - s;
-        // A draw lying wholly on a panel kept centred, drawn before it, stays with the panel:
+        // A draw lying wholly on a panel kept in place, drawn before it, stays with the panel:
         // the text, cursor and icons of a menu box that crosses the split lie beyond the split
         // themselves, and the rule by position alone would move them out of their box.
-        if (t != 0.0f)
+        if (!centred)
             for (const Box& p : panels)
-                if (x0 >= p.x0 - 1.0f && x1 <= p.x1 + 1.0f && y0 >= p.y0 - 1.0f && y1 <= p.y1 + 1.0f) {
-                    t = 0.0f;
+                if (t != p.t && x0 >= p.x0 - 1.0f && x1 <= p.x1 + 1.0f && y0 >= p.y0 - 1.0f && y1 <= p.y1 + 1.0f) {
+                    t = p.t;
                     g_wide_on[i] = p.draw;
                     break;
                 }
-        if (panel && !centred && t == 0.0f && y1 > y0) panels.push_back({x0, x1, y0, y1, draw});
+        if (panel && !centred && (t == 0.0f || in) && y1 > y0) panels.push_back({x0, x1, y0, y1, draw, t});
         g_wide_plan[i] = b_for(t);
     }
 }
@@ -4048,6 +4145,7 @@ bool render_upscaled(int* in_w, int* in_h, int* out_w, int* out_h) {
 bool render_presented_wide() { return g_present_wide; }
 void render_set_wide_anchor(float split) { g_wide_split = split; }
 void render_set_wide_full(float full) { g_wide_full = full; }
+void render_set_wide_split_views(bool on) { g_wide_split_views = on; }
 void render_set_wide_centred_textures(const uint64_t* hashes, unsigned count) {
     g_wide_centred_tex.assign(hashes, hashes + count);
 }
@@ -4903,6 +5001,7 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
     uint32_t cur_state = UINT32_MAX;
     g_cur_wide_s = 1.0f;
     g_cur_wide_b = 0.0f;
+    g_cur_wide_keep = false;
     gl_state_invalidate();
     view_invalidate();   // the flat view, after an eye
     memset(g_zplane, 0, sizeof(g_zplane));  // none yet this frame
@@ -5157,9 +5256,11 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
             {
                 const float wb = g_wide_plan.empty() ? NAN : g_wide_plan[ci];
                 const float ws = std::isnan(wb) ? 1.0f : g_wide_s, wbb = std::isnan(wb) ? 0.0f : wb;
-                if (ws != g_cur_wide_s || wbb != g_cur_wide_b) {
+                const bool wk = ci < g_wide_keep.size() && g_wide_keep[ci];
+                if (ws != g_cur_wide_s || wbb != g_cur_wide_b || wk != g_cur_wide_keep) {
                     g_cur_wide_s = ws;
                     g_cur_wide_b = wbb;
+                    g_cur_wide_keep = wk;
                     cur_state = UINT32_MAX;
                 }
             }

@@ -102,6 +102,12 @@ void render_set_wide_anchor(float split);
 // fade and stretched over the wider picture instead (default 0.95). GCN_WIDE_FULL
 // overrides it.
 void render_set_wide_full(float full);
+// Split screen: a perspective viewport from one side of the frame to its middle (at least
+// 40% of the frame across and down) is taken for a player's view, as is one centred across
+// the middle beside such views; each is widened on its own, keeping its place, and 2D draws
+// lying in a view move with its nearer edge. Off by default:
+// with it off, a frame whose scene is drawn only through such views is shown 4:3.
+void render_set_wide_split_views(bool on);
 // 2D draws sampling one of these textures (by content hash, as the draw log's `t0=` shows)
 // are never anchored to a side, whatever the split: they stay centred, with the scene.
 // For a marker the game places over a point of the scene (an aiming reticle, a lock-on

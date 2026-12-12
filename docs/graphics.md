@@ -1140,6 +1140,18 @@ presented. So:
   aiming reticle, a lock-on bracket, a label over a target). Such a marker crosses the split
   as the point does, and by position alone it would jump outward there, its pieces tearing
   apart where each crosses it;
+- split screen (`render_set_wide_split_views`, off by default): a perspective viewport that runs
+  from one side of the frame to its middle, at least 40% of the frame across and down, is taken
+  for a player's view, and so is one centred across the middle in a frame that has side views
+  (the third of three players). Each view keeps its place in the EFB and shows a wider scene in
+  it: its draws are mapped about the view's own centre, and its scissor stays as drawn, so the
+  view, stretched out, is 1/s times as wide at its own proportions, a side view running from the
+  wide frame's side to the middle. A 2D draw lying wholly in a view moves with the view's nearer
+  edge: one in its left half with its left edge, one in its right half with its right edge, and
+  one across its middle, or with a listed texture, with its scene. So in a side view the HUD in
+  the outer half keeps its distance from the frame's side, and the HUD in the inner half stays.
+  A scissor around the whole view stays as drawn too. A frame with split views is shown wide; without the setting,
+  a frame whose scene is drawn only through them is shown 4:3;
 - a scissor rect moves with its draw, unless it spans the EFB's width;
 - the off-screen passes (`mark_offscreen_passes`) are left alone, since what they draw is a
   texture;
