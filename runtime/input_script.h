@@ -13,7 +13,9 @@
 // Buttons: A B X Y Z L R START UP DOWN LEFT RIGHT; stick: SL SR SU SD, all the way, or
 // as far as a number after them says (SR19); C stick: CL CR CU CD, likewise.
 // MX<n> and MY<n> move the mouse n counts each update (right and down positive), for a
-// filter that reads it (input_ports::raw).
+// filter that reads it (input_ports::raw); MBL, MBM and MBR hold its left, middle and right
+// buttons. K<key> holds a keyboard key, by its SDL scancode name ("900:KW+KA:60", "KSpace"):
+// the keyboard's default keys and controls.txt's key bindings see it, as the real keyboard.
 // GCN_INPUT_LOG=1 logs each press as it fires.
 //
 // `spec` null or empty falls back to the GCN_INPUT environment variable, which an
@@ -25,5 +27,9 @@ void input_script_init(const char* spec = nullptr);
 void input_script_apply(PadState& p, int port = 0);
 // The ports the script presses anything on, a bit per port (bit 0 the first).
 unsigned input_script_ports();
-// Whether a press is active on `port` now, and the mouse motion the active ones give.
-bool input_script_now(int port, int* mx, int* my);
+// Whether a press is active on `port` now, and the mouse motion and buttons (input_ports::Raw's
+// mbuttons bits) the active ones give.
+bool input_script_now(int port, int* mx, int* my, unsigned* mbuttons = nullptr);
+// The keys (SDL scancode names) the active presses on `port` hold, up to `max` into `out`;
+// returns how many.
+int input_script_keys(int port, const char** out, int max);

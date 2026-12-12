@@ -17,6 +17,22 @@
 #include <SDL.h>
 
 namespace input_ports {
+
+const uint8_t* keyboard_state() {
+    static uint8_t s_keys[SDL_NUM_SCANCODES];
+    int n = 0;
+    const uint8_t* k = SDL_GetKeyboardState(&n);
+    memset(s_keys, 0, sizeof(s_keys));
+    memcpy(s_keys, k, (size_t)std::min(n, (int)SDL_NUM_SCANCODES));
+    const char* names[16];
+    const int held = input_script_keys(0, names, 16);
+    for (int i = 0; i < held; i++) {
+        const SDL_Scancode sc = SDL_GetScancodeFromName(names[i]);
+        if (sc != SDL_SCANCODE_UNKNOWN) s_keys[sc] = 1;
+    }
+    return s_keys;
+}
+
 namespace {
 
 enum Key {
@@ -221,7 +237,7 @@ const KeyDefault kKeys[] = {
 bool key_default_on(const KeyDefault& d, uint32_t skip) { return !(skip & d.bit) && !input_map_key_used(d.key); }
 
 void keyboard(PadState& p, int type) {
-    const uint8_t* k = SDL_GetKeyboardState(nullptr);
+    const uint8_t* k = keyboard_state();
     const uint32_t skip = input_map_key_override(0, type);
     int sx = 0, sy = 0;
     for (const KeyDefault& d : kKeys) {
@@ -507,18 +523,21 @@ void update() {
         Raw r;
         read_raw(port, r);
         // While a scripted press is active it stands in for the controller here too: its
-        // sticks as the raw ones, and its mouse motion (MX, MY) as the mouse.
+        // sticks as the raw ones, and its mouse motion (MX, MY) and buttons (MBL, MBM, MBR)
+        // as the mouse.
         int mx, my;
-        if (input_script_now(port, &mx, &my)) {
+        unsigned mb;
+        if (input_script_now(port, &mx, &my, &mb)) {
             r.pad = true;
             r.lx = ((int)p.stick_x - 128) / 100.0f;
             r.ly = ((int)p.stick_y - 128) / 100.0f;
             r.rx = ((int)p.cstick_x - 128) / 100.0f;
             r.ry = ((int)p.cstick_y - 128) / 100.0f;
-            if (mx || my) {
+            if (mx || my || mb) {
                 r.mouse = true;
                 r.mx += (float)mx;
                 r.my += (float)my;
+                r.mbuttons |= mb;
             }
         }
         set_raw(port, r);

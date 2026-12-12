@@ -103,6 +103,9 @@ bool raw(int port, Raw& out);
 void want(int port, unsigned what);
 // For the frontend: what was wanted, and the raw input it read.
 unsigned wanted(int port);
+// The keyboard's state (SDL scancodes, SDL_NUM_SCANCODES entries) with the keys a scripted
+// press holds (input_script.h, K<key>) added: what reads the keyboard for port 1 uses this.
+const uint8_t* keyboard_state();
 void set_raw(int port, const Raw& r);
 
 // Whether the port reads as plugged in.

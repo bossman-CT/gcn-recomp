@@ -606,7 +606,7 @@ void input_map_event(const SDL_Event& e) {
 void input_map_apply(int port, PadState& p, SDL_GameController* pad, int type) {
     if (port == 0) ffb_update(pad_motor(0));
     if (g_bindings.empty()) return;
-    const uint8_t* keys = SDL_GetKeyboardState(nullptr);
+    const uint8_t* keys = input_ports::keyboard_state();  // with scripted keys
     float v[(int)Target::Count] = {};
     bool pressed[(int)Target::Count] = {};
     for (const auto& b : g_bindings) {

@@ -9,7 +9,14 @@
 #include <vector>
 
 namespace {
-struct ScriptedPress { uint32_t at, dur; uint16_t buttons; int sx, sy, cx, cy, mx, my; int port; };
+struct ScriptedPress {
+    uint32_t at, dur;
+    uint16_t buttons;
+    int sx, sy, cx, cy, mx, my;
+    int port;
+    unsigned mbuttons = 0;
+    std::vector<std::string> keys;
+};
 std::vector<ScriptedPress> g_script;
 bool g_log;
 }  // namespace
@@ -50,6 +57,11 @@ void input_script_init(const char* spec) {
             else if (b == "UP") p.buttons |= PAD_UP; else if (b == "DOWN") p.buttons |= PAD_DOWN;
             else if (b == "LEFT") p.buttons |= PAD_LEFT; else if (b == "RIGHT") p.buttons |= PAD_RIGHT;
             // SL SR SU SD push the stick all the way (100); SR19 and the like push it that far.
+            // MBL MBM MBR: the mouse's buttons, held.
+            else if (b == "MBL") p.mbuttons |= 1u; else if (b == "MBM") p.mbuttons |= 2u;
+            else if (b == "MBR") p.mbuttons |= 4u;
+            // KW, KSpace: a keyboard key, held, by its SDL scancode name.
+            else if (b.size() >= 2 && b[0] == 'K') p.keys.push_back(b.substr(1));
             // MX5 MY-3: the mouse moves that many counts each update (right and down positive).
             else if (b.size() >= 3 && b[0] == 'M' && (b[1] == 'X' || b[1] == 'Y')) {
                 (b[1] == 'X' ? p.mx : p.my) = atoi(b.c_str() + 2);
@@ -74,9 +86,10 @@ unsigned input_script_ports() {
     return m;
 }
 
-bool input_script_now(int port, int* mx, int* my) {
+bool input_script_now(int port, int* mx, int* my, unsigned* mbuttons) {
     if (mx) *mx = 0;
     if (my) *my = 0;
+    if (mbuttons) *mbuttons = 0;
     if (g_script.empty()) return false;
     const uint32_t frame = gx::g_frames_submitted.load();
     bool any = false;
@@ -85,8 +98,21 @@ bool input_script_now(int port, int* mx, int* my) {
         any = true;
         if (mx) *mx += s.mx;
         if (my) *my += s.my;
+        if (mbuttons) *mbuttons |= s.mbuttons;
     }
     return any;
+}
+
+int input_script_keys(int port, const char** out, int max) {
+    if (g_script.empty()) return 0;
+    const uint32_t frame = gx::g_frames_submitted.load();
+    int n = 0;
+    for (const auto& s : g_script) {
+        if (s.port != port || frame < s.at || frame >= s.at + s.dur) continue;
+        for (const auto& k : s.keys)
+            if (n < max) out[n++] = k.c_str();
+    }
+    return n;
 }
 
 void input_script_apply(PadState& p, int port) {
