@@ -726,6 +726,9 @@ static void render(int w, int h) {
     ImGuiIO& io = ImGui::GetIO();
     if (captures_input()) io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     else io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    // A hint or a toast over the game must not show the pointer: it is sync_cursor's then.
+    if (g_open) io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    else io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
     if (g_open) draw_menu(scale);
@@ -750,6 +753,19 @@ static void autosave() {
     else if (now - g_dirty_since >= 2000) { settings::save(); g_dirty_since = 0; }
 }
 
+// The mouse pointer while the menu is closed: hidden in fullscreen, so it does not sit over the
+// game; shown in a window. While the menu is open, ImGui shows it and picks its shape (render).
+// Relative mouse mode (input_ports) hides it on its own.
+static int g_cursor = -1;  // what sync_cursor last set; -1 after the menu had it
+static void sync_cursor() {
+    if (g_open) { g_cursor = -1; return; }
+    const bool full = g_win && (SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN);
+    const int want = full ? SDL_DISABLE : SDL_ENABLE;
+    if (want == g_cursor) return;
+    g_cursor = want;
+    SDL_ShowCursor(want);
+}
+
 static void frame_common() {
     if (!g_start_ms) g_start_ms = SDL_GetTicks() | 1;
     if (g_open_at >= 0 && gx::present_count() >= (uint32_t)g_open_at) {
@@ -765,6 +781,7 @@ static void frame_common() {
         open();
     }
     sync_pause();
+    sync_cursor();
     autosave();
 }
 
