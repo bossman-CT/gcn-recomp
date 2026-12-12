@@ -524,7 +524,19 @@ static uint64_t g_uncounted_from, g_uncounted_limit, g_uncounted_edges;
 static constexpr uint64_t kUncountedMax = 1ull << 30;
 
 bool clock_is_virtual() { return g_virtual_clock; }
-void clock_set_scale(double s) { g_time_scale = s; }
+// A change of scale keeps the pacer's lead or lag. The pacer compares virtual time divided
+// by the scale with the host's clock, so changing the scale alone moves that point: a game
+// sped up for a few seconds and then put back would wait out a hundredfold of them (the
+// pacer sleeps until the host catches up), or a speed-up would look like a long lag. Going
+// to or from unpaced (0) has no lead to keep and starts pacing from the present.
+void clock_set_scale(double s) {
+    if (g_virtual_clock && s != g_time_scale) {
+        const double ns = (double)now_ticks() * (1e9 / TB_FREQ);
+        if (s > 0 && g_time_scale > 0) g_pace_offset_ns += (int64_t)(ns / s - ns / g_time_scale);
+        else if (s > 0) g_pace_offset_ns = (int64_t)(ns / s) - (int64_t)host_ns();
+    }
+    g_time_scale = s;
+}
 double clock_scale() { return g_time_scale; }
 static inline uint64_t virtual_ticks() {
     const uint64_t n = g_uncounted ? g_uncounted_from : g_vcount;  // time stands still in a region

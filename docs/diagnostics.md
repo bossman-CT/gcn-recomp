@@ -617,6 +617,9 @@ uncounted region, so no interrupt or other thread sees them) and swapped out aga
 200 µs). `GCN_TIMESCALE=N` paces virtual time at N× real time (0: unpaced; `--fast` on
 the game, and the benchmark's default). `GCN_CLOCKLOG=1` prints once per virtual second how
 virtual and host time compare, the work per presented frame and the sound delivered.
+A game can change the pace while it runs (`clock_set_scale`, for a stretch the player only waits
+through): the pacer keeps its lead or lag across the change, so putting the pace back does not
+make the guest wait for the time it saved. Guest time, and so a replay, does not change.
 
 `GCN_FRAMETIME=1` prints a line per frame from each thread: the guest's interval between
 presents and how much of it the GX front end took, the batch's shape, and the renderer's
