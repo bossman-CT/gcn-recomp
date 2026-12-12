@@ -222,14 +222,21 @@ wants it, such as a desync check.
 Two players, each on their own instance, in delay-based lockstep (`runtime/netplay.h` has
 the design). Only pad inputs cross the network; both instances compute the same game.
 
-    host:   game --netplay-host=<port> [--netplay-delay=<ticks>] [--netplay-pad=<n>]
-    joiner: game --netplay-join=<address>:<port> [--netplay-pad=<n>]
+    host:   game --netplay-host=<port> [--netplay-delay=<ticks>] [--netplay-pad=<n>] [--netplay-bind=<address>]
+    joiner: game --netplay-join=<address>:<port> [--netplay-pad=<n>] [--netplay-bind=<address>]
 
 The host's player is player 1, the joiner's player 2. `--netplay-pad=<n>` (1 to 4, default
 1) is the local controller port the instance sends: on one PC with two controllers, the host
 takes port 1 and the joiner port 2, and each ignores the other's. `--netplay-delay` is the
 input delay in ticks of the SI's 120 Hz poll timer (default 2, 16.7 ms; 1 is enough on one
-PC). The host decides it.
+PC). The host decides it; the joiner keeps it in the same range, 1 to 30.
+
+Both sides bind their UDP socket to 127.0.0.1, so by default netplay works only between two
+instances on one PC. A socket bound to every address is a listening program to the OS
+firewall: on Windows it shows a "Windows Security Alert" window once for each new program
+path, and the user's answer stays as a firewall rule. `--netplay-bind=0.0.0.0` (or one local
+address) asks for the network on purpose, on both sides. A joiner given an address that is
+not on this PC, without `--netplay-bind`, stops with a message that says so.
 
 The handshake refuses, with a message naming what differs: another protocol version, another
 executable (the build must be the same file), another disc image (compared by a digest of

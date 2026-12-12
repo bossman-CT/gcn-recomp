@@ -150,6 +150,11 @@ bool g_wanted, g_host;
 int g_port;
 std::string g_join;          // address:port
 int g_delay = 2;
+// The local address the socket is bound to. Loopback by default: a socket bound to every
+// address is a listening program to the OS firewall, which on Windows asks the user (a
+// "Windows Security Alert" window, once for each new program path). Play over a network asks
+// for it on purpose with --netplay-bind=0.0.0.0.
+std::string g_bind = "127.0.0.1";
 int g_local_port;            // 0 to 3: the local controller port this player's pad comes from
 std::atomic<bool> g_active{false};
 
@@ -466,7 +471,7 @@ void on_packet(const uint8_t* p, size_t n, const sockaddr_in& from) {
         std::string settings_text = r.str();
         if (!r.ok || proto != kProtocol || size == 0 || size > (16u << 20)) return;
         g_epoch = epoch;
-        g_delay = delay;
+        g_delay = std::clamp(delay, 1, kMaxDelay);
         g_card_size = size;
         g_card_digest = dig;
         g_card.assign(size, 0);
@@ -734,7 +739,8 @@ void make_socket(int port) {
 #endif
     sockaddr_in a{};
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (inet_pton(AF_INET, g_bind.c_str(), &a.sin_addr) != 1)
+        fatal("netplay: --netplay-bind expects an IPv4 address, not %s", g_bind.c_str());
     a.sin_port = htons((uint16_t)port);
     if (bind(g_sock, (const sockaddr*)&a, sizeof a) != 0)
         fatal("netplay: cannot listen on UDP port %d (another program has it?)", port);
@@ -774,6 +780,7 @@ bool parse_arg(const char* a) {
     if (!strncmp(a, "--netplay-host=", 15)) { g_wanted = g_host = true; g_port = atoi(a + 15); return true; }
     if (!strncmp(a, "--netplay-join=", 15)) { g_wanted = true; g_host = false; g_join = a + 15; return true; }
     if (!strncmp(a, "--netplay-delay=", 16)) { g_delay = std::clamp(atoi(a + 16), 1, kMaxDelay); return true; }
+    if (!strncmp(a, "--netplay-bind=", 15)) { g_bind = a + 15; return true; }
     if (!strncmp(a, "--netplay-pad=", 14)) { g_local_port = std::clamp(atoi(a + 14), 1, 4) - 1; return true; }
     return false;
 }
@@ -824,6 +831,14 @@ bool connect(const char* iso, const char* card, std::string& scratch_card, int t
         }
     } else {
         if (!host_addr(g_join, g_peer)) { fprintf(stderr, "--netplay-join: expected <address>:<port>, not %s\n", g_join.c_str()); return false; }
+        const bool peer_local = (ntohl(g_peer.sin_addr.s_addr) >> 24) == 127;
+        in_addr bound{};
+        const bool bind_local = inet_pton(AF_INET, g_bind.c_str(), &bound) == 1 && (ntohl(bound.s_addr) >> 24) == 127;
+        if (!peer_local && bind_local) {
+            fprintf(stderr, "[netplay] %s is not on this PC. Netplay binds to 127.0.0.1 unless --netplay-bind=0.0.0.0 "
+                            "asks for the network (the OS firewall may then ask to allow this program).\n", g_join.c_str());
+            return false;
+        }
         g_have_peer = true;
         make_socket(0);
         g_net_run = true;

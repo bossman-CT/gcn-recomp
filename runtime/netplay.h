@@ -4,8 +4,11 @@
 // fed the same inputs at the same instants of guest time, so both compute the same game (the
 // virtual clock in runtime.h makes the guest's timeline a function of its own execution).
 //
-//   host:   --netplay-host=<port> [--netplay-delay=<ticks>] [--netplay-pad=<n>]
-//   joiner: --netplay-join=<address>:<port> [--netplay-pad=<n>]
+//   host:   --netplay-host=<port> [--netplay-delay=<ticks>] [--netplay-pad=<n>] [--netplay-bind=<a>]
+//   joiner: --netplay-join=<address>:<port> [--netplay-pad=<n>] [--netplay-bind=<a>]
+//
+// The socket binds to 127.0.0.1 unless --netplay-bind names another local address
+// (0.0.0.0 for every one): only a socket open to the network makes the OS firewall ask.
 //
 // The host's player is player 1 (the game's first channel), the joiner's player 2. Each
 // instance sends only the pad of its own local port <n> (1 to 4, default 1): with several
