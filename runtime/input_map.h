@@ -18,6 +18,7 @@
 //
 // Sources:
 //   key <name>                    an SDL scancode name: X, Return, Space, "Left Shift"
+//   mouse left|middle|right|x1|x2 a mouse button, while the game's window has the keyboard
 //   "<device>" button <n>
 //   "<device>" hat <n> up|down|left|right
 //   "<device>" axis <n>           the whole axis. Onto a one-way control (a button, a
@@ -49,6 +50,18 @@
 // leaves whatever b did by default unbound. `Z = none` frees a pad control. A stick axis bound from the gamepad has a dead zone of 0.12
 // unless the line gives one.
 //
+// The keyboard's defaults (on port 1) work the same way: a pad control bound from a key or
+// a mouse button, or to `key none`, loses its default key, and a key the file binds on any
+// port loses its default use.
+//
+// The menu's lines (Controls > Remap). The game's menu keeps its own bindings at the end of
+// the file, between a line starting `# ---- menu: begin` and one starting `# ---- menu: end`,
+// one `[port N]` section for each port, and rewrites them whenever one changes. A menu line
+// for a pad control on a port replaces the file's other lines for that control on that
+// port, in its own family of sources: the controller's (gamepad, a device, none) or the
+// keyboard's (key, mouse, key none). Lines after the block are in the section they would be
+// in without it.
+//
 // Sections. Lines before any section bind port 1, as they always have; settings there
 // apply to every port. After a `[port 2]` line, bindings and settings are port 2's. After
 // `[all]`, every port's. After a controller type -- `[ps4]`, `[playstation]`, `[xbox]`,
@@ -76,6 +89,7 @@
 #include "hw/pad.h"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 union SDL_Event;
 struct _SDL_Joystick;
@@ -108,6 +122,23 @@ uint32_t input_map_gamepad_override(int port, int type);
 // The gamepad controls the file binds on this port, which lose their default use: bit
 // `button` for a SDL_GameControllerButton, bit 32 + `axis` for an axis.
 uint64_t input_map_gamepad_sources(int port, int type);
+// The pad controls bound on this port from a key, a mouse button or `key none` (they lose
+// their default key), as input_map_gamepad_override's bits.
+uint32_t input_map_key_override(int port, int type);
+// Whether the file binds the key (an SDL_Scancode) on any port: it loses its default use.
+bool input_map_key_used(int scancode);
+// The sources of the file's lines (the menu's too) for pad control `target` ("A",
+// "stick_up") on this port, as written ("gamepad b", "key Space", "none"): the keyboard's
+// family with `keys`, else the controller's.
+std::vector<std::string> input_map_sources(int port, int type, const char* target, bool keys);
+// The menu's line for `target` on `port` in a family, as its source text, or "".
+std::string input_map_menu_get(int port, const char* target, bool keys);
+// Sets the menu's line (an empty source drops it) and rewrites the file's menu block. False,
+// with `err` saying why, for a source the file would not take or one of the other family;
+// also when the file can't be written, though the binding then holds for this run.
+bool input_map_menu_set(int port, const char* target, const std::string& source, bool keys, std::string* err = nullptr);
+// Drops all of the menu's lines for the port, and rewrites the block.
+void input_map_menu_reset(int port);
 // The file's value for a per-port setting (input_ports.h) on this port, or null.
 const char* input_map_setting(int port, int type, const char* key);
 // A gamepad control's name: its SDL_GameControllerButton in `button`, or its axis in

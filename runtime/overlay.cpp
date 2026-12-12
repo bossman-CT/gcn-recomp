@@ -190,8 +190,18 @@ void init(SDL_Window* win) {
 
 // ---- input ----
 
+static bool (*g_capture)(const SDL_Event&);
+void set_capture(bool (*fn)(const SDL_Event& e)) { g_capture = fn; }
+void set_gamepad_nav(bool on) {
+    if (!g_ready) return;
+    ImGuiIO& io = ImGui::GetIO();
+    if (on) io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    else io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+}
+
 bool handle_event(const SDL_Event& e) {
     if (!g_ready) return false;
+    if (g_capture && g_open && g_capture(e)) return true;
     if (e.type == SDL_QUIT || e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED ||
         e.type == SDL_WINDOWEVENT)
         return false;

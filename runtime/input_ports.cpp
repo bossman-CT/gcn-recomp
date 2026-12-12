@@ -202,25 +202,40 @@ uint8_t axis_to_u8(int v, bool invert) {
     return (uint8_t)std::clamp(r, 0, 255);
 }
 
-void keyboard(PadState& p) {
+// The keyboard's default keys on port 1. `bit` is the pad control's in
+// input_map_gamepad_override's terms; a stick key's dx, dy is its direction.
+struct KeyDefault { SDL_Scancode key; const char* target; uint32_t bit; int dx, dy; };
+const KeyDefault kKeys[] = {
+    {SDL_SCANCODE_RETURN, "start", PAD_START, 0, 0}, {SDL_SCANCODE_X, "A", PAD_A, 0, 0},
+    {SDL_SCANCODE_Z, "B", PAD_B, 0, 0}, {SDL_SCANCODE_C, "X", PAD_X, 0, 0},
+    {SDL_SCANCODE_S, "Y", PAD_Y, 0, 0}, {SDL_SCANCODE_D, "Z", PAD_Z, 0, 0},
+    {SDL_SCANCODE_Q, "L", PAD_L, 0, 0}, {SDL_SCANCODE_W, "R", PAD_R, 0, 0},
+    {SDL_SCANCODE_I, "dpad_up", PAD_UP, 0, 0}, {SDL_SCANCODE_K, "dpad_down", PAD_DOWN, 0, 0},
+    {SDL_SCANCODE_J, "dpad_left", PAD_LEFT, 0, 0}, {SDL_SCANCODE_L, "dpad_right", PAD_RIGHT, 0, 0},
+    {SDL_SCANCODE_LEFT, "stick_left", INPUT_MAP_STICK_X, -100, 0}, {SDL_SCANCODE_RIGHT, "stick_right", INPUT_MAP_STICK_X, 100, 0},
+    {SDL_SCANCODE_UP, "stick_up", INPUT_MAP_STICK_Y, 0, 100}, {SDL_SCANCODE_DOWN, "stick_down", INPUT_MAP_STICK_Y, 0, -100},
+};
+
+// Whether a default key is still the keyboard's: controls.txt neither binds the key nor
+// rebinds its pad control from the keyboard's family.
+bool key_default_on(const KeyDefault& d, uint32_t skip) { return !(skip & d.bit) && !input_map_key_used(d.key); }
+
+void keyboard(PadState& p, int type) {
     const uint8_t* k = SDL_GetKeyboardState(nullptr);
-    if (k[SDL_SCANCODE_RETURN] && !(SDL_GetModState() & KMOD_ALT)) p.buttons |= PAD_START;  // Alt+Enter is fullscreen
-    if (k[SDL_SCANCODE_X]) p.buttons |= PAD_A;
-    if (k[SDL_SCANCODE_Z]) p.buttons |= PAD_B;
-    if (k[SDL_SCANCODE_C]) p.buttons |= PAD_X;
-    if (k[SDL_SCANCODE_S]) p.buttons |= PAD_Y;
-    if (k[SDL_SCANCODE_D]) p.buttons |= PAD_Z;
-    if (k[SDL_SCANCODE_Q]) { p.buttons |= PAD_L; p.trig_l = 255; }
-    if (k[SDL_SCANCODE_W]) { p.buttons |= PAD_R; p.trig_r = 255; }
-    if (k[SDL_SCANCODE_I]) p.buttons |= PAD_UP;
-    if (k[SDL_SCANCODE_K]) p.buttons |= PAD_DOWN;
-    if (k[SDL_SCANCODE_J]) p.buttons |= PAD_LEFT;
-    if (k[SDL_SCANCODE_L]) p.buttons |= PAD_RIGHT;
+    const uint32_t skip = input_map_key_override(0, type);
     int sx = 0, sy = 0;
-    if (k[SDL_SCANCODE_LEFT]) sx -= 100;
-    if (k[SDL_SCANCODE_RIGHT]) sx += 100;
-    if (k[SDL_SCANCODE_UP]) sy += 100;
-    if (k[SDL_SCANCODE_DOWN]) sy -= 100;
+    for (const KeyDefault& d : kKeys) {
+        if (!k[d.key] || !key_default_on(d, skip)) continue;
+        if (d.key == SDL_SCANCODE_RETURN && (SDL_GetModState() & KMOD_ALT)) continue;  // Alt+Enter is fullscreen
+        if (d.dx || d.dy) {
+            sx += d.dx;
+            sy += d.dy;
+            continue;
+        }
+        p.buttons |= (uint16_t)d.bit;
+        if (d.bit == PAD_L) p.trig_l = 255;
+        if (d.bit == PAD_R) p.trig_r = 255;
+    }
     if (sx || sy) {
         p.stick_x = (uint8_t)(128 + sx);
         p.stick_y = (uint8_t)(128 + sy);
@@ -407,6 +422,10 @@ auto& s_gyro_sens = settings::slider("controls.gyro_sensitivity", "Controls/Cont
                         .help("Full deflection at 100 degrees a second, times this. Wins over controls.txt once "
                               "changed, or whenever Gyro is set here.");
 
+auto& s_rumble = settings::slider("controls.rumble", "Controls/Controller", "Rumble", 100, 0, 100)
+                     .format("%d%%")
+                     .help("How hard the controller shakes when the game runs the pad's rumble motor. 0 turns it off.");
+
 // Applies the menu's entries to every port when one of them changes (and on the first
 // update, after settings.txt is loaded).
 void apply_menu() {
@@ -462,13 +481,16 @@ void event(const SDL_Event& e) {
 
 void merge(int port, PadState& p) {
     Port& P = g_ports[port];
-    if (port == 0) keyboard(p);
+    if (port == 0) keyboard(p, P.type);
     if (P.ctl) gamepad(P, port, p);
     input_map_apply(port, p, P.ctl, P.type);
     if (P.ctl) gyro(P, p);
     // The pad's rumble motor on the controller, renewed while it runs.
-    const bool motor = pad_motor(port) && !guest_paused();  // a paused game leaves its motor on
-    if (P.ctl && (motor || P.rumbling)) SDL_GameControllerRumble(P.ctl, motor ? 0x6000 : 0, motor ? 0xA000 : 0, motor ? 200 : 0);
+    const bool motor = pad_motor(port) && !guest_paused() && s_rumble.get() > 0;  // a paused game leaves its motor on
+    if (P.ctl && (motor || P.rumbling)) {
+        const float k = s_rumble.get() / 100.0f;
+        SDL_GameControllerRumble(P.ctl, motor ? (Uint16)(0x6000 * k) : 0, motor ? (Uint16)(0xA000 * k) : 0, motor ? 200 : 0);
+    }
     P.rumbling = motor;
 }
 
@@ -593,6 +615,156 @@ bool check_setting(const std::string& key, const std::string& value, std::string
         return false;
     }
     return true;
+}
+
+namespace {
+
+// The default mapping's gamepad control for a pad control, as controls.txt spells it, and
+// the pad control's bit in input_map_gamepad_override's terms.
+struct PadDefault { const char* target; const char* positional; const char* modern; uint32_t bit; };
+const PadDefault kPadDefaults[] = {
+    {"A", "a", "a", PAD_A}, {"B", "x", "b", PAD_B}, {"X", "b", "x", PAD_X}, {"Y", "y", "y", PAD_Y},
+    {"Z", "rightshoulder", "rightshoulder", PAD_Z}, {"start", "start", "start", PAD_START},
+    {"dpad_up", "dpup", "dpup", PAD_UP}, {"dpad_down", "dpdown", "dpdown", PAD_DOWN},
+    {"dpad_left", "dpleft", "dpleft", PAD_LEFT}, {"dpad_right", "dpright", "dpright", PAD_RIGHT},
+    {"L", "lefttrigger", "lefttrigger", PAD_L}, {"R", "righttrigger", "righttrigger", PAD_R},
+    {"stick_left", "leftx-", "leftx-", INPUT_MAP_STICK_X}, {"stick_right", "leftx+", "leftx+", INPUT_MAP_STICK_X},
+    {"stick_up", "lefty+", "lefty+", INPUT_MAP_STICK_Y}, {"stick_down", "lefty-", "lefty-", INPUT_MAP_STICK_Y},
+    {"cstick_left", "rightx-", "rightx-", INPUT_MAP_CSTICK_X}, {"cstick_right", "rightx+", "rightx+", INPUT_MAP_CSTICK_X},
+    {"cstick_up", "righty+", "righty+", INPUT_MAP_CSTICK_Y}, {"cstick_down", "righty-", "righty-", INPUT_MAP_CSTICK_Y},
+};
+
+bool family(int type, const char* name) { return type >= 0 && (type_mask(name) >> (unsigned)type & 1); }
+
+const char* button_label(int type, int b) {
+    static const char* const kGeneric[] = {
+        "Bottom button", "Right button", "Left button", "Top button", "Back", "Guide", "Start",
+        "Left stick click", "Right stick click", "Left shoulder", "Right shoulder",
+        "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Misc", "Paddle 1", "Paddle 2",
+        "Paddle 3", "Paddle 4", "Touchpad"};
+    static const char* const kPlayStation[] = {
+        "Cross", "Circle", "Square", "Triangle", "Share", "PS", "Options", "L3", "R3", "L1", "R1",
+        "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Mute", "Paddle 1", "Paddle 2",
+        "Paddle 3", "Paddle 4", "Touchpad"};
+    static const char* const kXbox[] = {
+        "A", "B", "X", "Y", "View", "Xbox", "Menu", "LS", "RS", "LB", "RB",
+        "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Share", "P1", "P2", "P3", "P4", "Touchpad"};
+    if (b < 0 || b >= (int)(sizeof kGeneric / sizeof kGeneric[0])) return "?";
+    if (family(type, "playstation")) {
+        if (type == SDL_CONTROLLER_TYPE_PS5 && b == SDL_CONTROLLER_BUTTON_BACK) return "Create";
+        if (type == SDL_CONTROLLER_TYPE_PS3 && b == SDL_CONTROLLER_BUTTON_BACK) return "Select";
+        if (type == SDL_CONTROLLER_TYPE_PS3 && b == SDL_CONTROLLER_BUTTON_START) return "Start";
+        return kPlayStation[b];
+    }
+    if (family(type, "xbox")) {
+        if (type == SDL_CONTROLLER_TYPE_XBOX360 && b == SDL_CONTROLLER_BUTTON_BACK) return "Back";
+        if (type == SDL_CONTROLLER_TYPE_XBOX360 && b == SDL_CONTROLLER_BUTTON_START) return "Start";
+        return kXbox[b];
+    }
+    return kGeneric[b];
+}
+
+std::string axis_label(int type, int a, char half) {
+    if (a == SDL_CONTROLLER_AXIS_TRIGGERLEFT || a == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+        const bool l = a == SDL_CONTROLLER_AXIS_TRIGGERLEFT;
+        if (family(type, "playstation")) return l ? "L2" : "R2";
+        if (family(type, "xbox")) return l ? "LT" : "RT";
+        return l ? "Left trigger" : "Right trigger";
+    }
+    std::string s = a < SDL_CONTROLLER_AXIS_RIGHTX ? "Left stick" : "Right stick";
+    const bool x = a == SDL_CONTROLLER_AXIS_LEFTX || a == SDL_CONTROLLER_AXIS_RIGHTX;
+    if (half == '+') return s + (x ? " right" : " up");
+    if (half == '-') return s + (x ? " left" : " down");
+    return s + (x ? " left and right" : " up and down");
+}
+
+}  // namespace
+
+std::vector<std::string> sources(int port, const char* target, bool keys) {
+    std::vector<std::string> out;
+    if (port < 0 || port > 3) return out;
+    const Port& P = g_ports[port];
+    if (keys) {
+        if (port == 0) {
+            const uint32_t skip = input_map_key_override(0, P.type);
+            for (const KeyDefault& d : kKeys)
+                if (!SDL_strcasecmp(d.target, target) && key_default_on(d, skip)) {
+                    const std::string n = SDL_GetScancodeName(d.key);
+                    out.push_back("key " + (n.find(' ') != std::string::npos ? "\"" + n + "\"" : n));
+                }
+        }
+    } else {
+        const uint32_t skip = input_map_gamepad_override(port, P.type);
+        const uint64_t used = input_map_gamepad_sources(port, P.type);
+        for (const PadDefault& d : kPadDefaults) {
+            if (SDL_strcasecmp(d.target, target) || (skip & d.bit)) continue;
+            std::string name = P.cfg.modern ? d.modern : d.positional;
+            const char half = name.back();
+            if (half == '+' || half == '-') name.pop_back();
+            int b, a;
+            if (!input_map_gamepad_control(name, b, a)) continue;
+            if (b >= 0 ? (used >> b & 1) : (used >> (32 + a) & 1)) continue;
+            out.push_back(std::string("gamepad ") + (P.cfg.modern ? d.modern : d.positional));
+        }
+    }
+    for (const std::string& s : input_map_sources(port, P.type, target, keys))
+        if (s != "none" && s != "key none") out.push_back(s);
+    return out;
+}
+
+std::string source_label(int port, const std::string& source) {
+    const int type = port >= 0 && port < 4 ? g_ports[port].type : -1;
+    std::string w0, rest;
+    const size_t sp = source.find(' ');
+    w0 = source.substr(0, sp);
+    rest = sp == std::string::npos ? "" : source.substr(sp + 1);
+    std::string w1 = rest.substr(0, rest.find(' '));
+    if (w1.size() > 1 && w1.front() == '"') w1 = rest.substr(1, rest.find('"', 1) - 1);
+    if (w0 == "none") return "Nothing";
+    if (w0 == "key") return w1 == "none" ? "Nothing" : w1 + " key";
+    if (w0 == "mouse") {
+        if (w1 == "left") return "Left mouse button";
+        if (w1 == "right") return "Right mouse button";
+        if (w1 == "middle") return "Middle mouse button";
+        return w1 == "x1" ? "Mouse button 4" : "Mouse button 5";
+    }
+    if (w0 == "gamepad") {
+        char half = 0;
+        if (w1.size() > 1 && (w1.back() == '+' || w1.back() == '-')) {
+            half = w1.back();
+            w1.pop_back();
+        }
+        int b, a;
+        if (!input_map_gamepad_control(w1, b, a)) return source;
+        return b >= 0 ? button_label(type, b) : axis_label(type, a, half);
+    }
+    return source;
+}
+
+int controller_type(int port) { return port >= 0 && port < 4 ? g_ports[port].type : -1; }
+int controller_id(int port) { return port >= 0 && port < 4 && g_ports[port].ctl ? (int)g_ports[port].id : -1; }
+
+void swap(int a, int b) {
+    if (a < 0 || a > 3 || b < 0 || b > 3 || a == b) return;
+    Port &A = g_ports[a], &B = g_ports[b];
+    std::swap(A.ctl, B.ctl);
+    std::swap(A.id, B.id);
+    std::swap(A.type, B.type);
+    std::swap(A.label, B.label);
+    std::swap(A.last, B.last);
+    std::swap(A.has_gyro, B.has_gyro);
+    std::swap(A.gyro_on, B.gyro_on);
+    std::swap(A.gx, B.gx);
+    std::swap(A.gy, B.gy);
+    std::swap(A.gyro_t, B.gyro_t);
+    std::swap(A.rumbling, B.rumbling);
+    resolve(a);
+    resolve(b);
+    fprintf(stderr, "[input] port %d: %s; port %d: %s\n", a + 1, describe(a).c_str(), b + 1, describe(b).c_str());
+}
+
+void identify(int port) {
+    if (port >= 0 && port < 4 && g_ports[port].ctl) SDL_GameControllerRumble(g_ports[port].ctl, 0xC000, 0xC000, 400);
 }
 
 namespace {

@@ -41,9 +41,10 @@ const TargetName kTargets[] = {
 
 bool bipolar(Target t) { return t >= Target::StickX && t <= Target::CStickY; }
 
-// Gamepad: the port's game controller, by SDL's names for its controls. None: no source,
-// only taking the control's default gamepad source away.
-enum class Kind { Key, Button, Hat, Axis, Gamepad, None };
+// Gamepad: the port's game controller, by SDL's names for its controls. Mouse: a mouse
+// button. None: no source, only taking the control's default away (its gamepad source, or
+// with `key none` its key).
+enum class Kind { Key, Button, Hat, Axis, Gamepad, Mouse, None };
 enum class Half { Whole, Plus, Minus };
 
 struct Binding {
@@ -60,10 +61,21 @@ struct Binding {
     float deadzone = -1.0f, gain = 1.0f, threshold = -1.0f;
     SDL_Joystick* joy = nullptr;  // resolved whenever a device comes or goes
     int pad_button = -1, pad_axis = -1;  // Kind::Gamepad
+    uint32_t mouse_mask = 0;             // Kind::Mouse: SDL_BUTTON_*MASK
+    bool key_none = false;               // Kind::None: `key none`, which takes the key away
     // Where it applies: a bit per port, and the controller types of a type section.
     uint8_t ports = 1;
     unsigned types = ~0u;
+    // The ports the file's line gives, before a menu line for the same control takes
+    // some away (rebuild_menu), and whether it is one of the menu's own lines.
+    uint8_t file_ports = 1;
+    bool from_menu = false;
+    std::string source;  // the source and its options, as controls.txt spells them
 };
+
+// The two families of source. A menu line replaces the file's lines of its own family only,
+// so that remapping the controller leaves the keyboard alone and the other way round.
+bool keyish(const Binding& b) { return b.kind == Kind::Key || b.kind == Kind::Mouse || (b.kind == Kind::None && b.key_none); }
 
 // A per-port setting (input_ports.h), with where it applies. `level` orders the scopes:
 // the most specific line wins, and among equals the last.
@@ -257,9 +269,27 @@ bool parse_line(const std::vector<std::string>& w, Binding& b, std::string& err)
         if (!SDL_strcasecmp(t.name, w[0].c_str())) { b.target = t.t; found = true; }
     if (!found) { err = "unknown pad control \"" + w[0] + "\""; return false; }
     size_t i = 2;
+    for (size_t k = 2; k < w.size(); k++) {
+        if (k > 2) b.source += ' ';
+        b.source += w[k].find_first_of(" #=") != std::string::npos ? "\"" + w[k] + "\"" : w[k];
+    }
     if (w[i] == "none") {
         b.kind = Kind::None;
         i++;
+    } else if (w[i] == "key" && i + 1 < w.size() && w[i + 1] == "none") {
+        b.kind = Kind::None;
+        b.key_none = true;
+        i += 2;
+    } else if (w[i] == "mouse") {
+        if (i + 1 >= w.size()) { err = "mouse: which button (left, middle, right, x1, x2)?"; return false; }
+        static const struct { const char* name; uint32_t mask; } kMouse[] = {
+            {"left", SDL_BUTTON_LMASK}, {"middle", SDL_BUTTON_MMASK}, {"right", SDL_BUTTON_RMASK},
+            {"x1", SDL_BUTTON_X1MASK}, {"x2", SDL_BUTTON_X2MASK}};
+        b.kind = Kind::Mouse;
+        for (const auto& m : kMouse)
+            if (!SDL_strcasecmp(m.name, w[i + 1].c_str())) b.mouse_mask = m.mask;
+        if (!b.mouse_mask) { err = "unknown mouse button \"" + w[i + 1] + "\" (left, middle, right, x1, x2)"; return false; }
+        i += 2;
     } else if (w[i] == "gamepad") {
         if (i + 1 >= w.size()) { err = "gamepad: which control?"; return false; }
         b.kind = Kind::Gamepad;
@@ -342,6 +372,10 @@ float value(const Binding& b, const uint8_t* keys, SDL_GameController* pad) {
     switch (b.kind) {
     case Kind::None: return 0.0f;
     case Kind::Key: v = keys[b.key] ? 1.0f : 0.0f; break;
+    case Kind::Mouse:
+        // Only while the window has the keyboard: a click elsewhere is not the game's.
+        v = SDL_GetKeyboardFocus() && (SDL_GetMouseState(nullptr, nullptr) & b.mouse_mask) ? 1.0f : 0.0f;
+        break;
     case Kind::Button: v = b.joy && SDL_JoystickGetButton(b.joy, b.index) ? 1.0f : 0.0f; break;
     case Kind::Hat: v = b.joy && (SDL_JoystickGetHat(b.joy, b.index) & b.hat_dir) ? 1.0f : 0.0f; break;
     case Kind::Axis:
@@ -431,6 +465,39 @@ uint32_t control_bits(Target t) {
     }
 }
 
+// The marks around the menu's own lines in controls.txt. The menu rewrites what is between
+// them; the section a line is in is the same after the block as before it.
+const char* const kMenuBegin = "# ---- menu: begin";
+const char* const kMenuEnd = "# ---- menu: end";
+bool starts(const char* line, const char* prefix) {
+    while (isspace((unsigned char)*line)) line++;
+    return !strncmp(line, prefix, strlen(prefix));
+}
+
+// A menu line for a pad control on a port takes that port from the file's other lines for
+// the control in the same family (keyish), so the menu's choice is the only one there.
+void rebuild_menu() {
+    for (auto& b : g_bindings) {
+        if (b.from_menu) continue;
+        uint8_t taken = 0;
+        for (const auto& m : g_bindings)
+            if (m.from_menu && m.target == b.target && keyish(m) == keyish(b)) taken |= m.ports;
+        b.ports = b.file_ports & (uint8_t)~taken;
+    }
+}
+
+const char* target_name(Target t) {
+    for (const auto& k : kTargets)
+        if (k.t == t) return k.name;
+    return "?";
+}
+
+bool find_target(const char* name, Target& t) {
+    for (const auto& k : kTargets)
+        if (!SDL_strcasecmp(k.name, name)) { t = k.t; return true; }
+    return false;
+}
+
 void print_targets() {
     fprintf(stderr, "Pad controls:");
     for (const auto& t : kTargets) fprintf(stderr, " %s", t.name);
@@ -452,13 +519,16 @@ bool input_map_load(const char* path) {
     char line[512];
     int n = 0;
     bool ok = true;
-    Section sec;
+    Section sec, before_menu;
+    bool in_menu = false;
     while (fgets(line, sizeof(line), f)) {
         n++;
         std::vector<std::string> w;
         std::string err;
         Binding b;
         b.line = n;
+        if (starts(line, kMenuBegin)) { in_menu = true; before_menu = sec; continue; }
+        if (starts(line, kMenuEnd)) { in_menu = false; sec = before_menu; continue; }
         if (parse_section(line, sec, err)) {
             if (err.empty()) continue;
         } else if (tokenize(line, w, err)) {
@@ -472,9 +542,18 @@ bool input_map_load(const char* path) {
                 }
             } else if (err.empty() && (w[0].compare(0, 3, "ffb") == 0 ? parse_ffb(w, err) : parse_line(w, b, err))) {
                 if (w[0].compare(0, 3, "ffb") != 0) {
-                    b.ports = sec.ports;
+                    b.ports = b.file_ports = sec.ports;
                     b.types = sec.types;
-                    g_bindings.push_back(b);
+                    b.from_menu = in_menu;
+                    if (!in_menu) g_bindings.push_back(b);
+                    else  // the menu's lines are one port's each
+                        for (int p = 0; p < 4; p++)
+                            if (sec.ports >> p & 1) {
+                                Binding one = b;
+                                one.ports = one.file_ports = (uint8_t)(1 << p);
+                                one.types = ~0u;
+                                g_bindings.push_back(one);
+                            }
                 }
                 continue;
             }
@@ -483,6 +562,7 @@ bool input_map_load(const char* path) {
         ok = false;
     }
     fclose(f);
+    rebuild_menu();
     fprintf(stderr, "%s: %zu binding%s", path, g_bindings.size(), g_bindings.size() == 1 ? "" : "s");
     if (!g_settings.empty()) fprintf(stderr, ", %zu setting%s", g_settings.size(), g_settings.size() == 1 ? "" : "s");
     for (int a = 0; a < 4; a++)
@@ -559,8 +639,148 @@ void input_map_apply(int port, PadState& p, SDL_GameController* pad, int type) {
 uint32_t input_map_gamepad_override(int port, int type) {
     uint32_t m = 0;
     for (const auto& b : g_bindings)
-        if ((b.kind == Kind::Gamepad || b.kind == Kind::None) && applies(b.ports, b.types, port, type)) m |= control_bits(b.target);
+        if ((b.kind == Kind::Gamepad || (b.kind == Kind::None && !b.key_none)) && applies(b.ports, b.types, port, type))
+            m |= control_bits(b.target);
     return m;
+}
+
+uint32_t input_map_key_override(int port, int type) {
+    uint32_t m = 0;
+    for (const auto& b : g_bindings)
+        if (keyish(b) && applies(b.ports, b.types, port, type)) m |= control_bits(b.target);
+    return m;
+}
+
+bool input_map_key_used(int scancode) {
+    for (const auto& b : g_bindings)
+        if (b.kind == Kind::Key && b.ports && (int)b.key == scancode) return true;
+    return false;
+}
+
+std::vector<std::string> input_map_sources(int port, int type, const char* target, bool keys) {
+    std::vector<std::string> out;
+    Target t;
+    if (!find_target(target, t)) return out;
+    for (const auto& b : g_bindings)
+        if (b.target == t && keyish(b) == keys && applies(b.ports, b.types, port, type)) out.push_back(b.source);
+    return out;
+}
+
+std::string input_map_menu_get(int port, const char* target, bool keys) {
+    Target t;
+    if (port < 0 || port > 3 || !find_target(target, t)) return "";
+    for (const auto& b : g_bindings)
+        if (b.from_menu && b.target == t && keyish(b) == keys && (b.ports >> port & 1)) return b.source;
+    return "";
+}
+
+namespace {
+// Rewrites the menu's block in controls.txt (input_map.h), or adds it at the end.
+bool save_menu(std::string* err) {
+    std::vector<std::string> lines;
+    bool crlf = false;
+    if (FILE* f = fopen(g_path.c_str(), "rb")) {
+        char buf[1024];
+        std::string cur;
+        while (fgets(buf, sizeof buf, f)) {
+            cur += buf;
+            if (!cur.empty() && cur.back() == '\n') {
+                if (cur.size() > 1 && cur[cur.size() - 2] == '\r') crlf = true;
+                lines.push_back(cur);
+                cur.clear();
+            }
+        }
+        if (!cur.empty()) lines.push_back(cur + "\n");
+        fclose(f);
+    }
+    const char* nl = crlf ? "\r\n" : "\n";
+    std::vector<std::string> block;
+    bool any = false;
+    for (const auto& b : g_bindings) any |= b.from_menu;
+    if (any) {
+        block.push_back(std::string(kMenuBegin) + ": the game's menu (Controls > Remap) rewrites the lines up to \"menu: end\" ----" + nl);
+        for (int p = 0; p < 4; p++) {
+            bool header = false;
+            for (const auto& b : g_bindings) {
+                if (!b.from_menu || !(b.ports >> p & 1)) continue;
+                if (!header) block.push_back("[port " + std::to_string(p + 1) + "]" + nl);
+                header = true;
+                block.push_back(std::string(target_name(b.target)) + " = " + b.source + nl);
+            }
+        }
+        block.push_back(std::string(kMenuEnd) + " ----" + nl);
+    }
+    std::vector<std::string> out;
+    bool placed = false, skipping = false;
+    for (const auto& l : lines) {
+        if (starts(l.c_str(), kMenuBegin)) {
+            skipping = true;
+            if (!placed) out.insert(out.end(), block.begin(), block.end());
+            placed = true;
+            continue;
+        }
+        if (skipping) {
+            if (starts(l.c_str(), kMenuEnd)) skipping = false;
+            continue;
+        }
+        out.push_back(l);
+    }
+    if (!placed && !block.empty()) {
+        if (!out.empty() && out.back().find_first_not_of(" \t\r\n") != std::string::npos) out.push_back(nl);
+        out.insert(out.end(), block.begin(), block.end());
+    }
+    if (lines.empty() && block.empty()) return true;  // no file, and nothing to write
+    FILE* f = fopen(g_path.c_str(), "wb");
+    bool ok = f != nullptr;
+    for (const auto& l : out) ok = ok && fwrite(l.data(), 1, l.size(), f) == l.size();
+    if (f && fclose(f) != 0) ok = false;
+    if (!ok) {
+        if (err) *err = "could not write " + g_path;
+        fprintf(stderr, "%s: could not write the menu's bindings\n", g_path.c_str());
+    }
+    return ok;
+}
+}  // namespace
+
+bool input_map_menu_set(int port, const char* target, const std::string& source, bool keys, std::string* err) {
+    std::string e;
+    Target t;
+    if (port < 0 || port > 3) e = "no such port";
+    else if (!find_target(target, t)) e = std::string("unknown pad control \"") + target + "\"";
+    Binding b;
+    if (e.empty() && !source.empty()) {
+        std::vector<std::string> w;
+        if (tokenize((std::string(target) + " = " + source).c_str(), w, e) && parse_line(w, b, e) && keyish(b) != keys)
+            e = keys ? "a key or a mouse button, or key none" : "a controller's control, or none";
+    }
+    if (!e.empty()) {
+        if (err) *err = e;
+        return false;
+    }
+    g_bindings.erase(std::remove_if(g_bindings.begin(), g_bindings.end(),
+                                    [&](const Binding& m) {
+                                        return m.from_menu && m.target == t && keyish(m) == keys && (m.ports >> port & 1);
+                                    }),
+                     g_bindings.end());
+    if (!source.empty()) {
+        b.ports = b.file_ports = (uint8_t)(1 << port);
+        b.types = ~0u;
+        b.from_menu = true;
+        g_bindings.push_back(b);
+    }
+    rebuild_menu();
+    resolve();
+    return save_menu(err);
+}
+
+void input_map_menu_reset(int port) {
+    if (port < 0 || port > 3) return;
+    g_bindings.erase(std::remove_if(g_bindings.begin(), g_bindings.end(),
+                                    [&](const Binding& m) { return m.from_menu && (m.ports >> port & 1); }),
+                     g_bindings.end());
+    rebuild_menu();
+    resolve();
+    save_menu(nullptr);
 }
 
 uint64_t input_map_gamepad_sources(int port, int type) {

@@ -43,6 +43,7 @@
 #pragma once
 #include "hw/pad.h"
 #include <string>
+#include <vector>
 
 union SDL_Event;
 
@@ -108,6 +109,32 @@ void set_raw(int port, const Raw& r);
 bool connected(int port);
 // What drives the port, for a menu or a message: `"<device>" (<type>)`, or "" for nothing.
 std::string describe(int port);
+
+// ---- for a menu: players and remapping ----
+// The SDL_GameControllerType of the port's controller, or -1 for none.
+int controller_type(int port);
+// The SDL joystick instance id of the port's controller, or -1 for none: to tell its events
+// (SDL_CONTROLLERBUTTONDOWN's `which`) from another's.
+int controller_id(int port);
+// Swaps the controllers of two ports for this run, as if each had been plugged into the
+// other's port. Each port keeps its own settings. A controller unplugged and plugged back
+// in returns to the port it moved to.
+void swap(int a, int b);
+// A short rumble on the port's controller, so that a player can tell which one it is.
+void identify(int port);
+// The sources that drive pad control `target` ("A", "stick_up", input_map.h's names) on
+// `port` now, as controls.txt spells them: what is left of the default mapping (the
+// keyboard's on port 1, the controller's through its layout), then controls.txt's lines and
+// the menu's. With `keys` the keyboard's family (keys, mouse buttons), else the
+// controller's. "none" lines are left out.
+std::vector<std::string> sources(int port, const char* target, bool keys);
+// A source as a player reads it, in the names printed on the port's controller: "Cross" and
+// "L1" on a PlayStation controller, "A" and "LB" on an Xbox one, "Bottom button" on another;
+// "X key", "Left mouse button". A source it doesn't know comes back as it is.
+std::string source_label(int port, const std::string& source);
+//
+// The menu's Controls > Players page moves controllers between ports (swap) and Controls >
+// Remap binds each port's pad controls (input_map_menu_set), saved in controls.txt.
 
 // ---- settings ----
 struct SettingInfo {

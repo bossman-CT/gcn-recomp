@@ -57,6 +57,13 @@ void reset_console();
 // Content a page draws itself with ImGui, at `path` ("Menu/Page[/Section]"), among its
 // entries in the order made.
 void add_draw(const char* path, void (*draw)());
+// For a page that waits for a key or a button (Controls > Remap): while set, every event
+// goes to `fn` before the menu acts on it, and true takes it from the menu and the game.
+// Null ends it.
+void set_capture(bool (*fn)(const SDL_Event& e));
+// Whether a controller moves around the menu (on by default): a page turns it off while a
+// press is meant for it alone, and on again once the controller is let go.
+void set_gamepad_nav(bool on);
 // The pages' own startup and per-frame work.
 void pages_startup(float& scale, bool& match_window, bool& fullscreen, bool aspect_given);
 void pages_frame();
