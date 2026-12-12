@@ -19,5 +19,6 @@ void render_set_wide_anchor(float) {}
 void render_set_wide_centred_textures(const uint64_t*, unsigned) {}
 void render_set_wide_full(float) {}
 void render_set_wide_split_views(bool) {}
+void render_set_wide_scene_scissor(float) {}
 uint32_t present_count() { return 0; }
 }  // namespace gx

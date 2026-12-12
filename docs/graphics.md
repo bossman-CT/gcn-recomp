@@ -1152,7 +1152,12 @@ presented. So:
   the outer half keeps its distance from the frame's side, and the HUD in the inner half stays.
   A scissor around the whole view stays as drawn too. A frame with split views is shown wide; without the setting,
   a frame whose scene is drawn only through them is shown 4:3;
-- a scissor rect moves with its draw, unless it spans the EFB's width;
+- a scissor rect moves with its draw, unless it spans the EFB's width. A scene shown in a
+  window, its scissor on the window's inner edges and the window's frame drawn across the
+  picture (and so stretched with it), would then be cut at the 4:3 window's place inside the
+  wide one. `render_set_wide_scene_scissor(span)` keeps a scene draw's scissor as drawn when
+  it spans at least `span` of the frame, so the wider scene fills the window. It is off by
+  default; `GCN_WIDE_SCENE_SCISSOR` overrides it;
 - the off-screen passes (`mark_offscreen_passes`) are left alone, since what they draw is a
   texture;
 - a batch with no 3D scene across it (a menu, a movie, a still) is shown 4:3 as it was made, so

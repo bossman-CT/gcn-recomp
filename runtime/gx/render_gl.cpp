@@ -143,7 +143,8 @@ static bool g_present_wide = false;   // the frame last presented was
 static std::vector<float> g_wide_plan;  // per command: a draw's b, or NAN for as the game drew it
 static std::vector<int> g_wide_on;      // per command: the draw (draw log number) of the panel it lies on, or -1
 static bool g_wide_split_views = false; // render_set_wide_split_views
-static std::vector<uint8_t> g_wide_keep;  // per command: a split view's draw, whose scissor stays as drawn
+static float g_wide_scene_scissor = 2.0f; // render_set_wide_scene_scissor; above 1 is off
+static std::vector<uint8_t> g_wide_keep;  // per command: a draw whose scissor stays as drawn (a split view's, or a scene's)
 static float g_cur_wide_s = 1.0f, g_cur_wide_b = 0.0f;   // the draw being applied
 static bool g_cur_wide_keep = false;                      // and whether its scissor stays
 
@@ -2541,7 +2542,8 @@ static void apply_state(const PixelState& st, int prim) {
         // A widescreen-mapped draw's scissor moves with it, unless it spans the EFB's width:
         // that one clips nothing at the sides, and the scene beyond the old ones needs it open.
         // A split view's scissor stays as drawn: its view keeps its place in the EFB, and the
-        // wider scene fills all of it (see wide_plan).
+        // wider scene fills all of it (see wide_plan). So does a scene's scissor across the
+        // frame, when the game asks for it (render_set_wide_scene_scissor).
         if (g_cur_wide_s != 1.0f && !g_cur_wide_keep && (x0 > 0 || x1 < EFB_W)) {
             const float k = 0.5f * EFB_W * (1.0f - g_cur_wide_s + g_cur_wide_b);
             x0 = (int)floorf(g_cur_wide_s * x0 + k);
@@ -3904,6 +3906,7 @@ static void wide_plan(const Batch& b) {
     static const bool env_read = [] {
         if (const char* e = getenv("GCN_WIDE_ANCHOR")) g_wide_split = (float)atof(e);
         if (const char* e = getenv("GCN_WIDE_FULL")) g_wide_full = (float)atof(e);
+        if (const char* e = getenv("GCN_WIDE_SCENE_SCISSOR")) g_wide_scene_scissor = (float)atof(e);
         return true;
     }();
     (void)env_read;
@@ -4029,7 +4032,7 @@ static void wide_plan(const Batch& b) {
     auto b_for = [&](float t) { return s - 1.0f + 2.0f * ((1.0f - s) * cx + t * hw) / EFB_W; };
     g_wide_plan.assign(b.cmds.size(), NAN);
     g_wide_on.assign(b.cmds.size(), -1);
-    if (!views.empty()) g_wide_keep.assign(b.cmds.size(), 0);
+    if (!views.empty() || g_wide_scene_scissor <= 1.0f) g_wide_keep.assign(b.cmds.size(), 0);
     // The boxes of the 2D shapes kept in place so far (not across the frame): the panels a
     // later draw may lie on, with their numbers in the draw log and the t they were given
     // (always 0, centred, but in a split view).
@@ -4046,6 +4049,10 @@ static void wide_plan(const Batch& b) {
         rects(st, vx0, vx1, sx0, sx1);
         if (perspective && vx1 - vx0 >= scene_w) {
             g_wide_plan[i] = b_for(0.0f);
+            // A scissor across the frame, but short of the EFB's width (a window around the
+            // scene), stays as drawn if the game asks: the window's frame spans the picture
+            // and is stretched with it, so its inner edges are where the scissor was drawn.
+            if (sx1 - sx0 >= g_wide_scene_scissor * (fx1 - fx0)) g_wide_keep[i] = 1;
             continue;
         }
         if (perspective && !views.empty()) {
@@ -4146,6 +4153,7 @@ bool render_presented_wide() { return g_present_wide; }
 void render_set_wide_anchor(float split) { g_wide_split = split; }
 void render_set_wide_full(float full) { g_wide_full = full; }
 void render_set_wide_split_views(bool on) { g_wide_split_views = on; }
+void render_set_wide_scene_scissor(float span) { g_wide_scene_scissor = span; }
 void render_set_wide_centred_textures(const uint64_t* hashes, unsigned count) {
     g_wide_centred_tex.assign(hashes, hashes + count);
 }
@@ -5144,6 +5152,7 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
                     if (std::isnan(g_wide_plan[ci])) fprintf(stderr, " wide=as-drawn");
                     else fprintf(stderr, " wide=%.4f", g_wide_plan[ci]);
                     if (g_wide_on[ci] >= 0) fprintf(stderr, " on=%d", g_wide_on[ci]);
+                    if (ci < g_wide_keep.size() && g_wide_keep[ci]) fprintf(stderr, " sc-kept");
                 }
                 if (slivers) fprintf(stderr, "\n       ");
                 // Each texture by id and, for a decoded one, by its content hash, which is

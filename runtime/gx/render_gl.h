@@ -108,6 +108,14 @@ void render_set_wide_full(float full);
 // lying in a view move with its nearer edge. Off by default:
 // with it off, a frame whose scene is drawn only through such views is shown 4:3.
 void render_set_wide_split_views(bool on);
+// A scene draw (a perspective viewport at least 90% of the frame across) whose scissor spans
+// at least `span` of the frame's width keeps that scissor as drawn, instead of moving it with
+// the narrowed scene. For a scene shown in a window whose frame is drawn across the picture,
+// and so stretched with it (render_set_wide_full): the scissor then stays on the window's
+// inner edges, and the wider scene fills the window. Off by default (2, more than any span):
+// a scissor short of the EFB's width moves with its draw and clips at the 4:3 window's place.
+// GCN_WIDE_SCENE_SCISSOR overrides it.
+void render_set_wide_scene_scissor(float span);
 // 2D draws sampling one of these textures (by content hash, as the draw log's `t0=` shows)
 // are never anchored to a side, whatever the split: they stay centred, with the scene.
 // For a marker the game places over a point of the scene (an aiming reticle, a lock-on

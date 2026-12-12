@@ -296,7 +296,8 @@ is at most the frames in flight after the frame's own, so the pick is within a f
 `--headless` runs the guest with no renderer at all. A frame shown widescreen (`--aspect`) is
 dumped stretched to its aspect. `GCN_WIDE_LOG=N` reports, every Nth frame, how far past the
 4:3 frame's sides the game still draws (graphics.md, "Widescreen"); `GCN_WIDE_ANCHOR` and
-`GCN_WIDE_FULL` override a game's widescreen HUD settings, for trying others.
+`GCN_WIDE_FULL` override a game's widescreen HUD settings, for trying others, and
+`GCN_WIDE_SCENE_SCISSOR` its scene scissor setting (2 turns it off).
 `GCN_DUMP_OUTPUT=1` dumps the picture as the output shows it instead: the rect it is
 presented in, at the window's size, after any upscaling (graphics.md, "Upscaling"). With
 `--hidden`, `--window=WxH` sets that size. `GCN_UPSCALE_TIMING=1` prints the GPU time the
@@ -767,7 +768,9 @@ use, which every lookup prolonged.
   piece of the image to the draws that made it. In a frame shown widescreen it also gives
   each draw's viewport and scissor across, in EFB pixels (`vp=`, `sc=`), and the `b` its x
   is mapped by (`wide=`; 0 is centred, `as-drawn` is left as the game drew it; see
-  graphics.md, "Widescreen"): which of a HUD's pieces are anchored to a side.
+  graphics.md, "Widescreen"): which of a HUD's pieces are anchored to a side. `sc-kept`
+  marks a draw whose scissor stays as drawn (a split view's, or a scene's under
+  `render_set_wide_scene_scissor`).
 - `GCN_PIXEL=x,y[;x,y...]` (EFB pixels) with `GCN_DRAWLOG` reads each listed pixel back
   after every draw of that frame and prints it, colour and 24-bit depth, whenever it
   changed, with the draw's index: which draws touch a pixel and what each leaves there,
