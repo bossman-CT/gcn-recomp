@@ -58,9 +58,11 @@ The game project provides:
   waiting for a runnable thread), where the runtime skips guest time to the next event.
 - `recomp/names.txt`, `recomp/patches.txt` — hand-named functions and instruction patches,
   usually empty. A patch line is `ADDR { C statement }`, which replaces the instruction at
-  ADDR. Write `ADDR =WORD { C statement }` to also give the instruction word the patch
-  expects at ADDR, in hex. The build then stops with an error when the image holds another
-  word there, for example when the code moved because a module was added before it.
+  ADDR. Write `ADDR ~TAG { C statement }` to also check that ADDR holds the instruction the
+  patch was written for. TAG is four hex digits from a hash of the address and that
+  instruction, so the table holds no bytes of the game: `recomp/patch_tags.py` prints the
+  tags or fills them in. The build stops with an error when the instruction differs, for
+  example when the code moved because a module was added before it.
 - `recomp/steps.txt` — the game's per-frame steps, for running it at another frame rate
   (`docs/diagnostics.md`, "Finding a game's per-frame steps"); absent for a game that
   does not try.

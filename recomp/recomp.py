@@ -19,6 +19,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FUNCS_PER_FILE = 150
 
 
+def patch_tag(addr, word):
+    """A patch's check tag: the low 16 bits of FNV-1a over the address and the instruction
+    word, both big-endian, as 4 hex digits. A wrong instruction passes 1 time in 65536."""
+    h = 0x811C9DC5
+    for b in struct.pack('>II', addr, word):
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return f'{h & 0xFFFF:04X}'
+
+
 def load_kv(path):
     """addr name lines -> {addr: name}"""
     out = {}
@@ -342,11 +351,13 @@ def main():
     # (the SDK scheduler's wait for RunQueueBitmap). They poll through IDLE_CHECK, which
     # lets the runtime skip guest time forward to the next event instead of spinning.
     idle_loops = set(load_kv(os.path.join(tables, 'idle.txt')).keys())
-    # patches.txt: "ADDR  <C statement>" replaces the instruction at ADDR. "ADDR =WORD
-    # <C statement>" also states the instruction word the patch expects there, in hex: the
-    # build stops when the image holds another word, so a patch whose code moved (a module
-    # added before it, a different build of the game) fails loudly instead of replacing
-    # an unrelated instruction.
+    # patches.txt: "ADDR  <C statement>" replaces the instruction at ADDR. "ADDR ~TAG
+    # <C statement>" also checks that the instruction at ADDR is the one the patch was
+    # written for: TAG is patch_tag() of the address and that instruction, so the table
+    # holds no bytes of the game. The build stops when the image holds another
+    # instruction, so a patch whose code moved (a module added before it, a different
+    # build of the game) fails loudly instead of replacing an unrelated instruction.
+    # recomp/patch_tags.py prints or fills in the tags.
     patches = {}
     pp = os.path.join(tables, 'patches.txt')
     if os.path.exists(pp):
@@ -358,15 +369,19 @@ def main():
             a, code = line.split(None, 1)
             a = int(a, 16)
             if code.startswith('='):
+                sys.exit(f'error: {pp}:{n}: {a:08X}: give a tag ("~TAG", see '
+                         'recomp/patch_tags.py), not the instruction word: the table must hold '
+                         'no bytes of the game')
+            if code.startswith('~'):
                 want, code = (code[1:].split(None, 1) + [''])[:2]
-                want = int(want, 16)
                 try:
-                    have = dol.read32(a)
+                    have = patch_tag(a, dol.read32(a))
                 except KeyError:
-                    bad.append(f'{pp}:{n}: {a:08X} is not in the image (expected {want:08X})')
+                    bad.append(f'{pp}:{n}: {a:08X} is not in the image')
                 else:
-                    if have != want:
-                        bad.append(f'{pp}:{n}: {a:08X} holds {have:08X}, the patch expects {want:08X}')
+                    if have != want.upper():
+                        bad.append(f'{pp}:{n}: {a:08X}: the code at this address is not the '
+                                   'instruction this patch expects')
             if a in patches:
                 print(f'warning: {pp}:{n}: {a:08X} is patched twice; the last one wins',
                       file=sys.stderr)
