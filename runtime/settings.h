@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace settings {
@@ -107,6 +108,7 @@ protected:
     double step_ = 0.0;
     double def_, lo_, hi_;
     std::vector<const char*> names_;
+    std::vector<std::pair<const char*, int>> aliases_;  // old choice names, and the choice each now means
     uint32_t order_;
     bool (*enabled_if_)() = nullptr;
     bool (*visible_if_)() = nullptr;
@@ -133,6 +135,9 @@ public:
     // d-pad press. settings.txt and --set may still hold any value in range.
     Typed& step(double size) { step_ = size; return *this; }
     Typed& on_change(void (*fn)(T value)) { on_change_ = fn; return *this; }   // main thread, after a change
+    // A choice's old name, which settings.txt, --set and replays may still hold, and the
+    // choice it now means. Saving writes the old name back until the menu changes the value.
+    Typed& alias(const char* old_name, int choice) { aliases_.emplace_back(old_name, choice); return *this; }
     Typed& enabled_if(bool (*fn)(), const char* why) { enabled_if_ = fn; why_ = why; return *this; }  // else greyed out
     Typed& visible_if(bool (*fn)()) { visible_if_ = fn; return *this; }
     // The guest thread, at the end of each guest frame the setting is on (latched): where a

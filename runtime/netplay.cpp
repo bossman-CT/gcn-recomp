@@ -901,7 +901,8 @@ bool check_boot() {
     lk.unlock();
     send_boot(true);
     if (g_peer_boot[1] != g_own_boot[1]) {
-        fprintf(stderr, "[netplay] the system fonts differ between the two players (a font setting, an IPL dump, or GCN_FONT_DIR)\n");
+        fprintf(stderr, "[netplay] the system fonts differ between the two players: both need the same Graphics > Text > "
+                        "System font (Console uses an IPL dump when there is one), and no GCN_FONT_DIR\n");
         return false;
     }
     if (g_peer_boot[0] != g_own_boot[0]) {

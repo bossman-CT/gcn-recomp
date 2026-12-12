@@ -1091,7 +1091,7 @@ keeps the instruction it replaces -- the first instruction of `OSAllocFromHeap` 
 
 The SDK's `OSInitFont` reads the console's two system fonts (ANSI and Shift-JIS) from the
 IPL ROM over EXI. The runtime serves them at the ROM offsets the loader reads, from one of
-two places:
+these places:
 
 - **The player's own IPL dump**, which holds the console's real fonts. Nobody may ship these,
   so the player dumps the IPL from their own console. The runtime reads `<save dir>/IPL.bin`
@@ -1100,21 +1100,33 @@ two places:
   1.2, MPAL 1.1, PAL 1.0 and 1.2, Triforce 1.0). It takes the Shift-JIS font from offset
   `0x1AFF00` (`0x4A24D` bytes) and the ANSI font from `0x1FCF00` (`0x2575` bytes). These
   bytes are outside the scrambled part of the ROM, so they are read as they are.
-- **The substitutes**, Dolphin's Yay0 fonts generated from Droid Sans (Apache-2.0,
-  `fonts/font-licenses.txt`), not Nintendo's. They load from `fonts/` in this repository, or
-  from `GCN_FONT_DIR`. A missing or invalid file is logged, and the game's system text is
-  then blank.
+- **The substitutes**: two pairs of Yay0 fonts made with Dolphin's gc-font-tool, not
+  Nintendo's. The runtime loads them from `fonts/` in this repository, or from
+  `GCN_FONT_DIR`. A missing or invalid file is logged, and the game's system text is then
+  blank.
+  - **Rounded**, in `fonts/rounded/`: from M PLUS Rounded 1c (SIL Open Font License 1.1,
+    `fonts/rounded/font-licenses.txt`, which also names the Dolphin commit they come from).
+    Its shapes and widths are closer to the console's font. This is the fallback without a
+    dump.
+  - **Droid Sans**, in `fonts/`: Dolphin's older pair (Apache-2.0,
+    `fonts/font-licenses.txt`). It is narrower than the console's font.
 
-The setting `graphics.system_font` (Graphics > Text > System font) chooses: `console` (the
-default) uses a good dump when there is one, and `substitute` always uses the substitutes.
-It applies after a restart. At boot the log has one line, `[ipl] System font: ...`, that
-says which font is in use and, for the substitute, why: no dump, the wrong size, an unknown
-CRC-32, no fonts at the offsets, or the setting. The menu shows the same text under the
-setting.
+The setting `graphics.system_font` (Graphics > Text > System font) chooses:
+
+- `console` (the default) uses a good dump when there is one, else the Rounded substitute.
+- `rounded_substitute` always uses the Rounded substitute.
+- `droid_sans_substitute` always uses the Droid Sans substitute.
+
+The old value `substitute`, from before there were two substitutes, still loads and means
+`droid_sans_substitute`, the font it chose then. A choice's `.alias()` (`settings.h`) maps an
+old name like this. The setting applies after a restart. At boot the log has one line,
+`[ipl] System font: ...`, that says which font is in use and, for a substitute, why: no
+dump, the wrong size, an unknown CRC-32, no fonts at the offsets, or the setting. The menu
+shows the same text under the setting.
 
 `GCN_IPL_ANY_HASH=1` takes a dump with an unknown CRC-32. It is for tests only: a made-up
 2 MiB file with the substitutes at the two offsets checks the path without a real dump.
 
-The font is guest data, so a replay must use the font its recording used. A run with the
-console's font and a run with the substitute part at the first frame that lays out system
-text.
+The font is guest data, so a replay must use the font its recording used. Runs with
+different fonts part at the first frame that lays out system text. Netplay compares a digest
+of the fonts in use (`exi_font_digest()`) when the players connect.

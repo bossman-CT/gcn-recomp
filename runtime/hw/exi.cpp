@@ -28,8 +28,9 @@ static std::string g_uart_line;
 // The system fonts the SDK's OSInitFont reads from the IPL ROM, as Yay0-compressed images,
 // served at the ROM offsets the font loader reads. They come from the player's own IPL dump
 // when there is a known one (the console's own fonts, which cannot be shipped), else from
-// the substitutes in fonts/ (Dolphin's, made from Droid Sans). GCN_FONT_DIR overrides where
-// the substitutes are loaded from.
+// a pair of substitutes made with Dolphin's gc-font-tool: fonts/rounded/ (M PLUS Rounded 1c,
+// the closer match, used without a dump) or fonts/ (Droid Sans, the older pair).
+// GCN_FONT_DIR overrides where the substitutes are loaded from.
 #ifndef GCN_DEFAULT_FONT_DIR
 #define GCN_DEFAULT_FONT_DIR "fonts"
 #endif
@@ -39,13 +40,17 @@ static constexpr uint32_t kRomFontSjisSize = 0x0004A24D, kRomFontAnsiSize = 0x00
 static constexpr uint32_t kIplSize = 0x00200000;
 static std::vector<uint8_t> g_font_sjis, g_font_ansi;
 
+enum SystemFont { kFontConsole, kFontRounded, kFontDroid };
 static auto& s_system_font =
-    settings::choice("graphics.system_font", "Graphics/Text", "System font", {"Console", "Substitute"}, 0)
+    settings::choice("graphics.system_font", "Graphics/Text", "System font",
+                     {"Console", "Rounded substitute", "Droid Sans substitute"}, kFontConsole)
+        // Before there were two substitutes, the one choice was "Substitute": Droid Sans.
+        .alias("Substitute", kFontDroid)
         .flags(settings::Restart)
         .help("The font the console keeps in its IPL ROM, for a game's system text. Console reads it from "
               "your own IPL dump, IPL.bin in the save folder (or the file GCN_IPL names), when that is a known "
-              "dump. "
-              "Without one, or with Substitute, the game uses a free substitute font.");
+              "dump. Without one the game uses the Rounded substitute, a free font (M PLUS Rounded 1c) close "
+              "to the console's. Droid Sans substitute is the older, narrower free font.");
 // Which font is in use and why, for the menu and the log; written once, at exi_init.
 static char g_font_note[320] = "System font: not loaded yet.";
 static const bool s_font_note = [] {
@@ -53,9 +58,10 @@ static const bool s_font_note = [] {
     return true;
 }();
 
-static std::vector<uint8_t> load_rom_font(const char* name) {
+// `sub` is the substitute's folder under the font directory: "" or "rounded/".
+static std::vector<uint8_t> load_rom_font(const char* sub, const char* name) {
     const char* dir = getenv("GCN_FONT_DIR");
-    const std::string path = std::string(dir && *dir ? dir : GCN_DEFAULT_FONT_DIR) + "/" + name;
+    const std::string path = std::string(dir && *dir ? dir : GCN_DEFAULT_FONT_DIR) + "/" + sub + name;
     std::ifstream f(path, std::ios::binary);
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (data.size() < 4 || memcmp(data.data(), "Yay0", 4) != 0) {
@@ -144,13 +150,17 @@ static bool load_ipl_fonts(std::string& why) {
 // good, else the substitutes. Says which, once, in the log and in the menu.
 static void load_system_fonts() {
     std::string why;
-    if (s_system_font.get() == 0 && load_ipl_fonts(why)) {
+    const int choice = s_system_font.get();
+    if (choice == kFontConsole && load_ipl_fonts(why)) {
         snprintf(g_font_note, sizeof(g_font_note), "In use: the console's font, from %s.", why.c_str());
     } else {
-        if (s_system_font.get() != 0) why = "Substitute is chosen";
-        g_font_ansi = load_rom_font("font_western.bin");
-        g_font_sjis = load_rom_font("font_japanese.bin");
-        snprintf(g_font_note, sizeof(g_font_note), "In use: the substitute font (%s).", why.c_str());
+        const bool droid = choice == kFontDroid;
+        if (choice != kFontConsole) why = "it is chosen";
+        const char* sub = droid ? "" : "rounded/";
+        g_font_ansi = load_rom_font(sub, "font_western.bin");
+        g_font_sjis = load_rom_font(sub, "font_japanese.bin");
+        snprintf(g_font_note, sizeof(g_font_note), "In use: the %s substitute font (%s).",
+                 droid ? "Droid Sans" : "Rounded", why.c_str());
     }
     fprintf(stderr, "[ipl] System font: %s\n", g_font_note + 8);
 }

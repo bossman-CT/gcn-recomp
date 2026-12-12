@@ -126,6 +126,8 @@ bool Setting::parse(const char* text, double& out) const {
     case Type::Choice:
         for (size_t i = 0; i < names_.size(); i++)
             if (file_name(names_[i]) == file_name(text)) { out = (double)i; return true; }
+        for (const auto& [name, i] : aliases_)
+            if (file_name(name) == file_name(text)) { out = (double)i; return true; }
         return false;
     }
     return false;

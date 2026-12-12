@@ -5,6 +5,18 @@
 The in-game menu uses Dear ImGui, vendored in `third_party/imgui`. Its MIT license is in
 `third_party/imgui/LICENSE.txt`.
 
+## Substitute system fonts
+
+`fonts/` holds two pairs of substitute system fonts, made with Dolphin's gc-font-tool. Each
+folder keeps its license next to the fonts.
+
+- `fonts/font_western.bin`, `fonts/font_japanese.bin`: from Droid Sans, copyright Google,
+  Apache License 2.0 (`fonts/font-licenses.txt`).
+- `fonts/rounded/font_western.bin`, `fonts/rounded/font_japanese.bin`: from M PLUS Rounded
+  1c, copyright The Rounded M+ Project Authors, SIL Open Font License 1.1
+  (`fonts/rounded/font-licenses.txt`). They come from Dolphin pull request 14929; the
+  license file names the commit.
+
 ## AMD FidelityFX Super Resolution 1
 
 The present's upscaler (`runtime/gx/fsr1_glsl.h`, `render_set_upscaler`) implements the two
