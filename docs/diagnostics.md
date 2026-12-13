@@ -233,6 +233,11 @@ the design). Only pad inputs cross the network; both instances compute the same 
     joiner: game --netplay-join=<address>:<port> [--netplay-online] [--netplay-pad=<n>]
             game --netplay-join=<code> [--netplay-pad=<n>]
 
+A build configured with `-DGCN_NETPLAY_ONLINE=OFF` (the option is ON by default) plays
+netplay on this PC only: it refuses `--netplay-online`, `--netplay-bind`, and a join code or
+address that is not loopback, before it opens a socket or talks to a router. A game project
+can set it OFF for a release that should not offer online play yet.
+
 The host's player is player 1, the joiner's player 2. `--netplay-pad=<n>` (1 to 4, default
 1) is the local controller port the instance sends: on one PC with two controllers, the host
 takes port 1 and the joiner port 2, and each ignores the other's. `<address>` is an IPv4

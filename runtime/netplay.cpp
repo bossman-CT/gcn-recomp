@@ -1534,6 +1534,20 @@ void say_delay() {
         g_host ? (g_delay_given ? "set by --netplay-delay" : "chosen from the ping") : "chosen by the host");
 }
 
+// A build made with GCN_NETPLAY_ONLINE=OFF plays netplay on this PC only: no router, no port
+// open to the network, no peer elsewhere. --netplay-bind is refused too, since it can bind to
+// the network without --netplay-online.
+bool local_only_ok() {
+#ifdef GCN_NETPLAY_LOCAL_ONLY
+    if (g_online || !g_bind.empty()) {
+        say("[netplay] this build plays netplay on this PC only. Netplay over the network is off "
+            "(rebuild with -DGCN_NETPLAY_ONLINE=ON to test it).\n");
+        return false;
+    }
+#endif
+    return true;
+}
+
 bool connect_inner(const char* iso, const char* card, std::string& scratch_card, int timeout_s) {
     read_env();
     net_start();  // before any name is looked up
@@ -1547,6 +1561,7 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
     auto deadline = Clock::now() + std::chrono::seconds(timeout_s);
     if (g_host) {
         if (g_port <= 0 || g_port > 65535) { say("--netplay-host: expected a UDP port\n"); return false; }
+        if (!local_only_ok()) return false;
         // The host's card, on its scratch copy: opened once as the game will open it, so that a
         // card that needs a fix (a zero serial) or does not exist yet (formatted) is fixed or
         // formatted here, once, and both sides start from the same bytes.
@@ -1593,6 +1608,7 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
             // A code is an address on the internet; one that is this PC (a test) stays on loopback.
             if (hostport.rfind("127.", 0) != 0) g_online = true;
         }
+        if (!local_only_ok()) return false;
         if (!resolve(g_join, g_peer, why)) { say("--netplay-join=%s: %s\n", g_join.c_str(), why.c_str()); return false; }
         Addr bound;
         if (!g_bind.empty()) resolve((g_bind.find(':') != std::string::npos ? "[" + g_bind + "]" : g_bind) + ":1", bound, why);

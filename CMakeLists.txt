@@ -18,6 +18,10 @@ option(GCN_BENCH_ONLY "Build only the headless benchmark (no SDL2, no renderer)"
 # "which guest function did that?" and gives a crash dump something to print.
 option(GCN_TRACE_CALLS "Maintain a guest call stack (diagnostics)" OFF)
 option(GCN_GUEST_CHECKS "Call the game project's consistency checks at every poll, DMA and frame (diagnostics)" OFF)
+# Netplay over the network (--netplay-online, a join code with a remote address, a --netplay-bind
+# that is not loopback). OFF builds keep netplay on this PC only (two instances over loopback):
+# for a release that should not open ports or talk to a router yet.
+option(GCN_NETPLAY_ONLINE "Allow netplay over the network, not only on this PC" ON)
 
 # PC VR: the desktop executable's --vr. Windows only for now: the frontend binds OpenXR to
 # the window's WGL context (openxr/xr_desktop.cpp), and no other desktop binding is written.
@@ -567,6 +571,9 @@ function(gcn_add_game)
     GCN_DEFAULT_FONT_DIR="${GCN_RECOMP_DIR}/fonts")
   if(GCN_GUEST_CHECKS)
     list(APPEND GCN_GAME_DEFS GCN_GUEST_CHECKS)
+  endif()
+  if(NOT GCN_NETPLAY_ONLINE)
+    list(APPEND GCN_GAME_DEFS GCN_NETPLAY_LOCAL_ONLY)
   endif()
   set(GCN_ENTRY_DEFS
     GCN_DEFAULT_ISO="${GAME_ISO}"
