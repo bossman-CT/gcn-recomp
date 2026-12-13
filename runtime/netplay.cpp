@@ -2,13 +2,17 @@
 #include "netplay.h"
 #include "runtime.h"
 #include "platform.h"
+#include "portmap.h"
 #include "settings.h"
 #include "input_log.h"
 #include "hw/memcard.h"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +24,15 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if __has_include("gcn_build_id.h")
+#include "gcn_build_id.h"
+#endif
+#ifndef GCN_BUILD_ID
+#define GCN_BUILD_ID "unknown"
+#define GCN_BUILD_LABEL "unknown"
+#define GCN_BUILD_TOOLCHAIN ""
+#endif
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -33,15 +46,13 @@ static void close_sock(sock_t s) { closesocket(s); }
 #endif
 #else
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 using sock_t = int;
 static const sock_t kNoSock = -1;
 static void close_sock(sock_t s) { close(s); }
@@ -57,17 +68,29 @@ using Clock = std::chrono::steady_clock;
 
 // ---- the protocol ----
 constexpr uint32_t kMagic = 0x504E4347;  // "GCNP"
-constexpr uint32_t kProtocol = 1;
-enum Type : uint8_t { HELLO = 1, REJECT, WELCOME, CARD, CARD_ACK, READY, BOOT, INPUT, DESYNC, BYE };
+constexpr uint32_t kProtocol = 2;
+enum Type : uint8_t {
+    HELLO = 1, REJECT, WELCOME, CARD, CARD_ACK, READY, BOOT, INPUT, DESYNC, BYE, PING, PONG, START, START_ACK,
+};
 constexpr int kTicksPerHash = 60;          // submitted frames between state hashes (GCN_NETPLAY_HASH_EVERY)
 constexpr int kMaxDelay = 30;              // ticks
-constexpr size_t kMaxPacket = 1400;
+constexpr size_t kMaxPacket = 1400;        // nothing larger is sent, and nothing larger is read
+constexpr size_t kMaxText = 1000;          // the longest string field
 constexpr uint32_t kCardChunk = 1024;
 constexpr uint32_t kCardWindow = 32;       // chunks in flight
+// The memory card the EXI emulates (hw/exi.cpp: MemCard with 4 Mbit). A card of any other
+// size is refused: the host's build is the same as this one, so its card is this size too.
+constexpr uint32_t kCardBytes = 4u * 1024 * 1024 / 8;
 constexpr int kRing = 1024;                // ticks of input kept, each side
+constexpr uint32_t kMaxInputsPerPacket = 100;
 constexpr int kHashRing = 8;
 constexpr int kBlocks = (RAM_SIZE + ARAM_SIZE) / 0x100000;
-constexpr int kPeerTimeoutS = 20;          // no packet for this long: the other side is gone
+constexpr int kPeerTimeoutS = 20;          // no packet for this long: the other side is gone (not while paused)
+constexpr int kPings = 20;                 // round trips measured in the handshake
+constexpr uint16_t kPadButtons = PAD_LEFT | PAD_RIGHT | PAD_DOWN | PAD_UP | PAD_Z | PAD_R | PAD_L | PAD_A | PAD_B |
+                                 PAD_X | PAD_Y | PAD_START;
+// The session's start time must be a time the RTC can hold: from 2000 (its epoch) to 2100.
+constexpr long long kEpochMin = 946684800, kEpochMax = 4102444800;
 
 // Exit codes for a session that stops.
 constexpr int kExitDesync = 3, kExitPeerGone = 4, kExitRefused = 5;
@@ -100,6 +123,7 @@ struct Digest {
         memcpy(tail, p, n);
         ntail = n;
     }
+    void add_u64(uint64_t v) { add(&v, sizeof v); }
     uint64_t done() {
         memset(tail + ntail, 0, 32 - ntail);
         if (ntail) block(tail);
@@ -119,44 +143,245 @@ struct Writer {
     void u32(uint32_t v) { u16((uint16_t)v); u16((uint16_t)(v >> 16)); }
     void u64(uint64_t v) { u32((uint32_t)v); u32((uint32_t)(v >> 32)); }
     void bytes(const void* p, size_t k) { k = std::min(k, sizeof buf - n); memcpy(buf + n, p, k); n += k; }
-    void str(const std::string& s) { const uint16_t k = (uint16_t)std::min<size_t>(s.size(), 1000); u16(k); bytes(s.data(), k); }
+    void str(const std::string& s) { const uint16_t k = (uint16_t)std::min(s.size(), kMaxText); u16(k); bytes(s.data(), k); }
     void pad(const PadState& p) {
         u8(p.connected ? 1 : 0); u16(p.buttons);
         u8(p.stick_x); u8(p.stick_y); u8(p.cstick_x); u8(p.cstick_y); u8(p.trig_l); u8(p.trig_r);
     }
 };
+// Every read is checked against the packet's length: past the end, `ok` turns false and the
+// read gives 0. A string longer than kMaxText fails the same way.
 struct Reader {
     const uint8_t* p;
     size_t n, i = 0;
     bool ok = true;
     Reader(const uint8_t* p_, size_t n_) : p(p_), n(n_) {}
-    bool need(size_t k) { if (i + k > n) ok = false; return ok; }
+    bool need(size_t k) { if (!ok || k > n - i) ok = false; return ok; }
     uint8_t u8() { return need(1) ? p[i++] : 0; }
     uint16_t u16() { const uint16_t lo = u8(); return (uint16_t)(lo | (u8() << 8)); }
     uint32_t u32() { const uint32_t lo = u16(); return lo | ((uint32_t)u16() << 16); }
     uint64_t u64() { const uint64_t lo = u32(); return lo | ((uint64_t)u32() << 32); }
     const uint8_t* bytes(size_t k) { if (!need(k)) return nullptr; const uint8_t* q = p + i; i += k; return q; }
-    std::string str() { const uint16_t k = u16(); const uint8_t* q = bytes(k); return q ? std::string((const char*)q, k) : std::string(); }
+    std::string str() {
+        const uint16_t k = u16();
+        if (k > kMaxText) { ok = false; return std::string(); }
+        const uint8_t* q = bytes(k);
+        return q ? std::string((const char*)q, k) : std::string();
+    }
     PadState pad() {
         PadState s;
         s.connected = u8() != 0; s.buttons = u16();
         s.stick_x = u8(); s.stick_y = u8(); s.cstick_x = u8(); s.cstick_y = u8(); s.trig_l = u8(); s.trig_r = u8();
+        // Whatever the other side sends, the channel is plugged in and holds only real buttons.
+        s.connected = true;
+        s.buttons &= kPadButtons;
         return s;
     }
 };
 
+// Text from the other side, made safe to print: printable ASCII only, and not too long.
+std::string printable(const std::string& s, size_t max = 300) {
+    std::string o;
+    for (char c : s) {
+        if (o.size() >= max) { o += "..."; break; }
+        o += (c >= 0x20 && c < 0x7F) ? c : '?';
+    }
+    return o;
+}
+
+// ---- addresses: IPv4, or IPv6 on an online socket ----
+struct Addr {
+    sockaddr_storage ss{};
+    socklen_t len = 0;
+};
+bool same_addr(const Addr& a, const Addr& b) {
+    if (a.ss.ss_family != b.ss.ss_family) return false;
+    if (a.ss.ss_family == AF_INET) {
+        const auto &x = (const sockaddr_in&)a.ss, &y = (const sockaddr_in&)b.ss;
+        return x.sin_port == y.sin_port && x.sin_addr.s_addr == y.sin_addr.s_addr;
+    }
+    if (a.ss.ss_family == AF_INET6) {
+        const auto &x = (const sockaddr_in6&)a.ss, &y = (const sockaddr_in6&)b.ss;
+        return x.sin6_port == y.sin6_port && !memcmp(&x.sin6_addr, &y.sin6_addr, sizeof x.sin6_addr);
+    }
+    return false;
+}
+// "1.2.3.4:5" or "[2001:db8::1]:5"; an IPv4 address seen on a dual-stack socket as IPv4.
+std::string addr_text(const Addr& a) {
+    char host[INET6_ADDRSTRLEN] = "?";
+    unsigned port = 0;
+    if (a.ss.ss_family == AF_INET) {
+        const auto& x = (const sockaddr_in&)a.ss;
+        inet_ntop(AF_INET, &x.sin_addr, host, sizeof host);
+        port = ntohs(x.sin_port);
+    } else if (a.ss.ss_family == AF_INET6) {
+        const auto& x = (const sockaddr_in6&)a.ss;
+        inet_ntop(AF_INET6, &x.sin6_addr, host, sizeof host);
+        port = ntohs(x.sin6_port);
+        if (!strncmp(host, "::ffff:", 7) && strchr(host + 7, '.')) return std::string(host + 7) + ":" + std::to_string(port);
+        return "[" + std::string(host) + "]:" + std::to_string(port);
+    }
+    return std::string(host) + ":" + std::to_string(port);
+}
+bool addr_is_loopback(const Addr& a) {
+    if (a.ss.ss_family == AF_INET) return (ntohl(((const sockaddr_in&)a.ss).sin_addr.s_addr) >> 24) == 127;
+    if (a.ss.ss_family == AF_INET6) {
+        const uint8_t* b = ((const sockaddr_in6&)a.ss).sin6_addr.s6_addr;
+        static const uint8_t lo[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+        static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+        return !memcmp(b, lo, 16) || (!memcmp(b, mapped, 12) && b[12] == 127);
+    }
+    return false;
+}
+
+// "<host>:<port>" or "[<IPv6>]:<port>", by name or number. An IPv4 answer comes first.
+bool resolve(const std::string& spec, Addr& out, std::string& why) {
+    std::string host, port;
+    if (!spec.empty() && spec[0] == '[') {
+        const size_t close = spec.find(']');
+        if (close == std::string::npos || close + 1 >= spec.size() || spec[close + 1] != ':') { why = "expected [<IPv6>]:<port>"; return false; }
+        host = spec.substr(1, close - 1);
+        port = spec.substr(close + 2);
+    } else {
+        const size_t colon = spec.rfind(':');
+        if (colon == std::string::npos) { why = "expected <address>:<port>"; return false; }
+        host = spec.substr(0, colon);
+        port = spec.substr(colon + 1);
+        if (host.find(':') != std::string::npos) { why = "an IPv6 address goes in brackets: [<IPv6>]:<port>"; return false; }
+    }
+    const int p = atoi(port.c_str());
+    if (host.empty() || p <= 0 || p > 65535 || port.find_first_not_of("0123456789") != std::string::npos) { why = "expected a port from 1 to 65535"; return false; }
+    addrinfo hints{}, *res = nullptr;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) { why = "cannot find the address of " + host; return false; }
+    const addrinfo* pick = nullptr;
+    for (const addrinfo* r = res; r; r = r->ai_next)
+        if (r->ai_family == AF_INET) { pick = r; break; }
+    if (!pick)
+        for (const addrinfo* r = res; r; r = r->ai_next)
+            if (r->ai_family == AF_INET6) { pick = r; break; }
+    if (pick && pick->ai_addrlen <= sizeof out.ss) {
+        memset(&out, 0, sizeof out);
+        memcpy(&out.ss, pick->ai_addr, pick->ai_addrlen);
+        out.len = (socklen_t)pick->ai_addrlen;
+    }
+    freeaddrinfo(res);
+    if (!pick) { why = "no IPv4 or IPv6 address for " + host; return false; }
+    return true;
+}
+
+// ---- join codes ----
+// A join code is the host's public IPv4 address and port in a form that is easy to read out
+// and type: PREFIX-XXXX-XXXX. It holds nothing else, and nothing is looked up to make or read
+// it. It is not a secret: anyone with the code has the host's address.
+//
+// The digits are base 31 with no characters that look alike (no 0, O, 1, I or L). With the
+// usual port (kCodePort) the code holds the address alone: 7 digits and a check character.
+// With another port it holds both: 10 digits and a check character (PREFIX-XXXX-XXXX-XXX).
+// The check character makes a weighted sum of all the characters come out right, modulo 31.
+// Since 31 has no divisors but 1 and itself, and the weights 1..11 differ, one wrong
+// character or two neighbours swapped never pass.
+#ifndef GCN_NETPLAY_CODE_PREFIX
+#define GCN_NETPLAY_CODE_PREFIX "GC"
+#endif
+constexpr char kCodeDigits[] = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+constexpr uint64_t kCodeBase = 31;
+constexpr uint16_t kCodePort = 7000;
+// The check character c makes 1*d[0] + 2*d[1] + ... + n*d[n-1] + (n+1)*c equal n, modulo 31.
+uint64_t code_check(const uint8_t* d, size_t n) {
+    uint64_t sum = 0;
+    for (size_t i = 0; i < n; i++) sum += (i + 1) * d[i];
+    const uint64_t want = (n + kCodeBase * 64 - sum % kCodeBase) % kCodeBase;  // (n+1)*c must be this
+    for (uint64_t c = 0; c < kCodeBase; c++)
+        if ((n + 1) * c % kCodeBase == want) return c;
+    return 0;
+}
+// The code for an IPv4 address (in network order) and port.
+std::string make_code(const in_addr& ip, uint16_t port) {
+    uint64_t v = ntohl(ip.s_addr);
+    const size_t n = port == kCodePort ? 7 : 10;
+    if (port != kCodePort) v = (v << 16) | port;
+    uint8_t d[10];
+    for (size_t i = n; i-- > 0;) { d[i] = (uint8_t)(v % kCodeBase); v /= kCodeBase; }
+    std::string chars;
+    for (size_t i = 0; i < n; i++) chars += kCodeDigits[d[i]];
+    chars += kCodeDigits[code_check(d, n)];
+    std::string out = GCN_NETPLAY_CODE_PREFIX;
+    for (size_t i = 0; i < chars.size(); i++) {
+        if (i % 4 == 0) out += '-';
+        out += chars[i];
+    }
+    return out;
+}
+// Whether `text` is meant as a code: it has no ':' (an address always has a port).
+bool looks_like_code(const std::string& text) { return text.find(':') == std::string::npos; }
+// A code back to "<IPv4>:<port>"; false with the reason for a code with a typo.
+bool read_code(const std::string& text, std::string& hostport, std::string& why) {
+    std::string c;
+    for (char ch : text) {
+        if (ch == '-' || ch == ' ') continue;
+        c += (char)toupper((unsigned char)ch);
+    }
+    const std::string prefix = GCN_NETPLAY_CODE_PREFIX;
+    if (c.size() > prefix.size() && c.compare(0, prefix.size(), prefix) == 0 &&
+        (c.size() - prefix.size() == 8 || c.size() - prefix.size() == 11))
+        c.erase(0, prefix.size());
+    for (char ch : c)
+        if (!strchr(kCodeDigits, ch) || !ch) {
+            const bool alike = strchr("0O1IL", ch) != nullptr;
+            why = std::string("the code has '") + (ch >= 0x20 && ch < 0x7F ? ch : '?') + "', which " +
+                  (alike ? "no code uses (codes never use 0, O, 1, I or L)" : "is not part of a code") +
+                  ". Check the code with the host.";
+            return false;
+        }
+    if (c.size() != 8 && c.size() != 11) {
+        why = "a code has 8 or 11 characters after " + prefix + "- (for example " + prefix +
+              "-ABCD-EFGH). Check the code with the host.";
+        return false;
+    }
+    const size_t n = c.size() - 1;
+    uint8_t d[10];
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++) {
+        d[i] = (uint8_t)(strchr(kCodeDigits, c[i]) - kCodeDigits);
+        v = v * kCodeBase + d[i];
+    }
+    if ((uint8_t)(strchr(kCodeDigits, c[n]) - kCodeDigits) != code_check(d, n)) {
+        why = "the code has a typo (its check character does not match). Check the code with the host.";
+        return false;
+    }
+    uint64_t ip = v;
+    uint16_t port = kCodePort;
+    if (n == 10) { ip = v >> 16; port = (uint16_t)(v & 0xFFFF); }
+    if (ip > 0xFFFFFFFFull || port == 0) { why = "the code holds no valid address. Check the code with the host."; return false; }
+    char buf[32];
+    snprintf(buf, sizeof buf, "%u.%u.%u.%u:%u", (unsigned)(ip >> 24), (unsigned)(ip >> 16) & 255,
+             (unsigned)(ip >> 8) & 255, (unsigned)ip & 255, port);
+    hostport = buf;
+    return true;
+}
+
 // ---- configuration (the command line) ----
 bool g_wanted, g_host;
 int g_port;
-std::string g_join;          // address:port
+std::string g_join;          // address:port, or a join code
+std::string g_public;        // --netplay-public: the host's public IPv4 address, for the code
+bool g_code_test;            // --netplay-code-test
 int g_delay = 2;
-// The local address the socket is bound to. Loopback by default: a socket bound to every
-// address is a listening program to the OS firewall, which on Windows asks the user (a
-// "Windows Security Alert" window, once for each new program path). Play over a network asks
-// for it on purpose with --netplay-bind=0.0.0.0.
-std::string g_bind = "127.0.0.1";
+bool g_delay_given;          // --netplay-delay: the host's choice, not one from the ping
+// The local address the socket is bound to. Loopback unless the player asks for the network:
+// a socket bound to every address is a listening program to the OS firewall, which on Windows
+// asks the user (a "Windows Security Alert" window, once for each new program path).
+std::string g_bind;          // --netplay-bind; empty: 127.0.0.1, or every address with --netplay-online
+bool g_online;               // --netplay-online
+bool g_portmap = true;       // --netplay-no-portmap turns the router mapping off
 int g_local_port;            // 0 to 3: the local controller port this player's pad comes from
 std::atomic<bool> g_active{false};
+uint64_t g_fuzz_packets;     // --netplay-fuzz
+uint32_t g_fuzz_seed = 1;
+int g_portmap_test;          // --netplay-portmap-test
+std::string g_digest_image;  // --netplay-disc-digest
 
 struct Check { const char* name; std::string (*value)(); };
 // A game's static initializers may add checks before this file's statics exist.
@@ -164,10 +389,12 @@ std::vector<Check>& checks() { static auto* v = new std::vector<Check>; return *
 
 // ---- the session ----
 sock_t g_sock = kNoSock;
-sockaddr_in g_peer{};
+Addr g_peer;
 bool g_have_peer;
 long long g_epoch;
 std::string g_host_settings;
+bool g_fuzz;                 // the fuzz test: nothing is sent, a stop is an exception
+bool g_quiet;                // the fuzz test: nothing is printed
 
 std::mutex g_m;
 std::condition_variable g_cv;
@@ -175,24 +402,47 @@ std::condition_variable g_cv;
 // Handshake state.
 std::string g_reject;                 // the host's refusal, on the joiner
 bool g_welcomed;                      // joiner: the session arrived; host: it was sent
+std::string g_peer_label, g_peer_toolchain;
 std::vector<uint8_t> g_card;          // host: what it sends; joiner: what has arrived
 uint32_t g_card_size;                 // the whole card
 uint64_t g_card_digest;
 uint32_t g_card_got;                  // joiner: bytes in order so far; host: what the joiner has acknowledged
 bool g_card_done, g_ready;            // joiner: card complete; host: the joiner said so
-Clock::time_point g_card_sent;
+Clock::time_point g_card_sent, g_welcome_resent, g_last_reject;
 std::vector<uint8_t> g_welcome_pkt;   // host: kept, sent again on a repeated hello
+Clock::time_point g_ping_sent[64];    // host: when each PING went
+bool g_ping_answered[64];
+std::vector<double> g_rtts;           // host: the round trips measured, ms
+bool g_started, g_start_acked;        // joiner: START arrived; host: the joiner confirmed it
+double g_handshake_rtt_ms = -1;       // the round trip measured in the handshake
 bool g_have_peer_boot, g_have_own_boot;
 uint64_t g_peer_boot[2], g_own_boot[2];
+bool g_lockstep;                      // connect() is done: inputs count from here
 
 // Lockstep state. Ticks count from 1; ticks up to the delay are neutral on both sides.
-struct Slot { uint32_t tick = 0; PadState pad; };
+// One tick's input, and how far the sender's guest clock was behind its host clock (ms,
+// 0..kMaxLagMs) when it made it: see shared_jump.
+struct Slot { uint32_t tick = 0; PadState pad; uint8_t lag_ms = 0; };
+constexpr uint8_t kMaxLagMs = 100;
 Slot g_local[kRing], g_remote[kRing];
-uint32_t g_tick;              // guest thread: SI ticks so far
+std::atomic<uint32_t> g_tick{0}; // SI ticks so far (the guest thread counts them)
 uint32_t g_local_last;        // the last tick of local input made
 uint32_t g_remote_contig;     // every remote tick up to here is in
 uint32_t g_peer_ack;          // the other side has every local tick up to here
 PadState g_latched[4];        // guest thread
+
+// The pause: each side's own (the menu, or the test switch), told to the other in every INPUT
+// packet.
+std::atomic<bool> g_menu_paused{false}, g_test_paused{false}, g_remote_paused{false};
+bool local_paused() { return g_menu_paused || g_test_paused; }
+std::atomic<bool> g_waiting{false};   // the guest thread waits for the other player now
+Clock::time_point g_wait_since;
+Clock::time_point g_active_since;
+
+// The live round trip: each INPUT carries the sender's clock and an echo of the other's.
+uint32_t g_peer_ms;                   // the newest sender clock seen from the other side
+Clock::time_point g_peer_ms_at;       // when it came
+double g_rtt_ms = -1;                 // smoothed
 
 // State hashes.
 struct HashReport { uint32_t frame = 0; uint64_t all = 0, checks = 0; uint32_t blocks[kBlocks] = {}; bool valid = false; };
@@ -209,33 +459,28 @@ std::deque<Delayed> g_delayed;
 std::mutex g_send_m;
 
 // Counters, for the summary at the end.
-std::atomic<uint64_t> g_sent{0}, g_dropped{0}, g_received{0}, g_waits{0}, g_wait_us{0}, g_max_wait_us{0};
+uint64_t g_shared_jumps = 0, g_shared_jump_ms_total = 0;  // see shared_jump
+std::atomic<uint64_t> g_sent{0}, g_dropped{0}, g_received{0}, g_bad{0}, g_waits{0}, g_wait_us{0}, g_max_wait_us{0};
 Clock::time_point g_last_heard = Clock::now();
+const Clock::time_point g_t0 = Clock::now();
 
 std::atomic<bool> g_net_run{false};
 
-bool host_addr(const std::string& spec, sockaddr_in& out) {
-    const size_t colon = spec.rfind(':');
-    if (colon == std::string::npos) return false;
-    const std::string host = spec.substr(0, colon);
-    const int port = atoi(spec.c_str() + colon + 1);
-    if (port <= 0 || port > 65535) return false;
-    memset(&out, 0, sizeof out);
-    out.sin_family = AF_INET;
-    out.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host.c_str(), &out.sin_addr) == 1) return true;
-    addrinfo hints{}, *res = nullptr;
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-    if (getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || !res) return false;
-    out.sin_addr = ((sockaddr_in*)res->ai_addr)->sin_addr;
-    freeaddrinfo(res);
-    return true;
+void say(const char* fmt, ...) GCN_PRINTF_FMT(1, 2);
+void say(const char* fmt, ...) {
+    if (g_quiet) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
 }
 
+// Milliseconds since start, never 0 (0 means "none" in a packet).
+uint32_t now_ms() { return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_t0).count() | 1u; }
+
 void raw_send(const uint8_t* p, size_t n) {
-    if (!g_have_peer) return;
-    sendto(g_sock, (const char*)p, (int)n, 0, (const sockaddr*)&g_peer, sizeof g_peer);
+    if (!g_have_peer || g_fuzz || g_sock == kNoSock) return;
+    sendto(g_sock, (const char*)p, (int)n, 0, (const sockaddr*)&g_peer.ss, g_peer.len);
 }
 
 // Every packet goes out through here, where the simulated network drops or holds it.
@@ -292,13 +537,21 @@ std::string first_check_difference(const std::string& host, const std::string& j
     for (size_t i = 0; i < std::max(m.size(), t.size()); i++) {
         const std::string a = i < m.size() ? m[i] : "", b = i < t.size() ? t[i] : "";
         if (a != b) return "the host has " + (a.empty() ? std::string("nothing") : a) + ", the joiner " +
-                           (b.empty() ? std::string("nothing") : b);
+                           (b.empty() ? std::string("nothing") : printable(b, 100));
     }
     return "";
 }
 
 // ---- the stops ----
+struct FuzzStop { int code; };
+
+void release_router() {
+    if (!g_fuzz) portmap::remove();
+}
+
 [[noreturn]] void stop(int code) {
+    if (g_fuzz) throw FuzzStop{code};
+    release_router();
     input_log_end();
     fflush(stderr);
     plat_exit_now(code);
@@ -306,12 +559,13 @@ std::string first_check_difference(const std::string& host, const std::string& j
 
 void say_summary() {
     const uint64_t waits = g_waits.load();
-    fprintf(stderr, "[netplay] %u ticks, %u state hashes compared and equal; %llu packets sent (%llu dropped by "
-                    "GCN_NETPLAY_DROP), %llu received; waited for the other player %llu times, %.1f ms in all, "
-                    "%.1f ms at most\n",
-            g_tick, g_compared, (unsigned long long)g_sent.load(), (unsigned long long)g_dropped.load(),
-            (unsigned long long)g_received.load(), (unsigned long long)waits, g_wait_us.load() / 1000.0,
-            g_max_wait_us.load() / 1000.0);
+    say("[netplay] %u ticks, %u state hashes compared and equal; %llu packets sent (%llu dropped by "
+        "GCN_NETPLAY_DROP), %llu received (%llu ignored as damaged); waited for the other player %llu times, "
+        "%.1f ms in all, %.1f ms at most; round trip %.1f ms; %llu shared clock jumps (%llu ms)\n",
+        g_tick.load(), g_compared, (unsigned long long)g_sent.load(), (unsigned long long)g_dropped.load(),
+        (unsigned long long)g_received.load(), (unsigned long long)g_bad.load(), (unsigned long long)waits,
+        g_wait_us.load() / 1000.0, g_max_wait_us.load() / 1000.0, g_rtt_ms,
+        (unsigned long long)g_shared_jumps, (unsigned long long)g_shared_jump_ms_total);
 }
 
 // Two hash reports for one frame that differ. Called with g_m held.
@@ -330,10 +584,10 @@ void say_summary() {
     if (n > 12) { snprintf(buf, sizeof buf, " and %d more", n - 12); where += buf; }
     if (!n && a.checks != b.checks) where = " none: a checked value changed during the session (netplay::add_check)";
     else if (!n) where = " none: the locked cache or the virtual time";
-    fprintf(stderr, "\n[netplay] desync at frame %u. The two instances' guest state differs; blocks that differ:%s\n"
-                    "[netplay] Both input logs replay the match: replay each with GCN_STATE_HASH=%u and compare the logs "
-                    "(gcn-recomp/tools/state_hash_diff.py), or with GCN_RAM_DUMP_AT=%u for the bytes.\n",
-            a.frame, where.c_str(), g_hash_every, a.frame);
+    say("\n[netplay] desync at frame %u. The two instances' guest state differs; blocks that differ:%s\n"
+        "[netplay] Both input logs replay the match: replay each with GCN_STATE_HASH=%u and compare the logs "
+        "(gcn-recomp/tools/state_hash_diff.py), or with GCN_RAM_DUMP_AT=%u for the bytes.\n",
+        a.frame, where.c_str(), g_hash_every, a.frame);
     Writer w(DESYNC);
     w.u32(a.frame);
     for (int i = 0; i < 5; i++) raw_send(w.buf, w.n);
@@ -357,12 +611,16 @@ void compare_hashes() {
 // ---- packets ----
 void send_input_locked(Writer& w) {
     const uint32_t first = g_peer_ack + 1;
-    const uint32_t count = g_local_last >= first ? std::min<uint32_t>(g_local_last - first + 1, 100) : 0;
+    const uint32_t count = g_local_last >= first ? std::min<uint32_t>(g_local_last - first + 1, kMaxInputsPerPacket) : 0;
     w.u32(first);
     w.u8((uint8_t)count);
-    for (uint32_t t = first; t < first + count; t++) w.pad(g_local[t % kRing].pad);
+    for (uint32_t t = first; t < first + count; t++) { w.pad(g_local[t % kRing].pad); w.u8(g_local[t % kRing].lag_ms); }
     w.u32(g_remote_contig);
-    w.u8(g_latest_own.frame ? 1 : 0);
+    w.u8((local_paused() ? 1 : 0) | (g_latest_own.frame ? 2 : 0));
+    w.u32(now_ms());
+    w.u32(g_peer_ms);
+    const auto held = g_peer_ms ? std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_peer_ms_at).count() : 0;
+    w.u16((uint16_t)std::clamp<long long>(held, 0, 65535));
     if (g_latest_own.frame) {
         w.u32(g_latest_own.frame);
         w.u64(g_latest_own.all);
@@ -407,16 +665,22 @@ void send_boot(bool have_yours) {
 // The host's answer to a hello. g_m held.
 std::string verify_hello(Reader& r);
 
-void on_packet(const uint8_t* p, size_t n, const sockaddr_in& from) {
+// One packet from the network. Anything from anyone but the other player is ignored, and
+// every field is checked before it is used: the other player may be anyone on the internet.
+void on_packet(const uint8_t* p, size_t n, const Addr& from) {
+    if (n > kMaxPacket) { g_bad++; return; }
     Reader r(p, n);
-    if (r.u32() != kMagic) return;
+    if (r.u32() != kMagic || !r.ok) return;
     const Type type = (Type)r.u8();
     std::unique_lock<std::mutex> lk(g_m);
     if (g_host && !g_have_peer) {
         if (type != HELLO) return;
+        // A stranger's hellos cost a check and a refusal each: not more than a few a second.
+        const auto now = Clock::now();
+        if (now - g_last_reject < std::chrono::milliseconds(200)) return;
         g_peer = from;
         g_have_peer = true;
-    } else if (g_have_peer && (from.sin_addr.s_addr != g_peer.sin_addr.s_addr || from.sin_port != g_peer.sin_port)) {
+    } else if (g_have_peer && !same_addr(from, g_peer)) {
         return;  // not the other player
     }
     g_received++;
@@ -425,6 +689,10 @@ void on_packet(const uint8_t* p, size_t n, const sockaddr_in& from) {
     case HELLO: {
         if (!g_host) return;
         if (!g_welcome_pkt.empty()) {
+            // A repeated hello: the welcome was lost. Again, but not faster than every 100 ms.
+            const auto now = Clock::now();
+            if (now - g_welcome_resent < std::chrono::milliseconds(100)) return;
+            g_welcome_resent = now;
             raw_send(g_welcome_pkt.data(), g_welcome_pkt.size());
             if (!g_ready) send_card_window();
             return;
@@ -434,30 +702,34 @@ void on_packet(const uint8_t* p, size_t n, const sockaddr_in& from) {
             Writer w(REJECT);
             w.str(why);
             for (int i = 0; i < 3; i++) raw_send(w.buf, w.n);
-            fprintf(stderr, "[netplay] refused the player who joined: %s\n", why.c_str());
+            say("[netplay] refused the player who joined from %s: %s\n", addr_text(from).c_str(), why.c_str());
             g_have_peer = false;  // the next to say hello may match
+            g_last_reject = Clock::now();
             return;
         }
         Writer w(WELCOME);
         w.u32(kProtocol);
         w.u64((uint64_t)g_epoch);
-        w.u8((uint8_t)g_delay);
         w.u32(g_card_size);
         w.u64(g_card_digest);
         w.str(g_host_settings);
+        w.str(GCN_BUILD_LABEL);
+        w.str(GCN_BUILD_TOOLCHAIN);
         g_welcome_pkt.assign(w.buf, w.buf + w.n);
         g_welcomed = true;
         send(w);
         send_card_window();
-        char a[64];
-        inet_ntop(AF_INET, &from.sin_addr, a, sizeof a);
-        fprintf(stderr, "[netplay] player 2 joined from %s:%u; sending the session and the %u-byte memory card\n", a,
-                ntohs(from.sin_port), g_card_size);
+        say("[netplay] player 2 joined from %s; sending the session and the %u-byte memory card\n",
+            addr_text(from).c_str(), g_card_size);
+        if (!g_peer_toolchain.empty() && g_peer_toolchain != GCN_BUILD_TOOLCHAIN)
+            say("[netplay] note: player 2's build was made with %s, this one with %s. The source is the same, so "
+                "the games should agree; a desync check stops the match if they do not.\n",
+                g_peer_toolchain.c_str(), GCN_BUILD_TOOLCHAIN);
         break;
     }
     case REJECT:
-        if (g_host) return;
-        g_reject = r.str();
+        if (g_host || g_welcomed) return;
+        g_reject = printable(r.str(), 600);
         if (g_reject.empty()) g_reject = "refused";
         g_cv.notify_all();
         break;
@@ -465,159 +737,251 @@ void on_packet(const uint8_t* p, size_t n, const sockaddr_in& from) {
         if (g_host || g_welcomed) return;
         const uint32_t proto = r.u32();
         const long long epoch = (long long)r.u64();
-        const int delay = r.u8();
         const uint32_t size = r.u32();
         const uint64_t dig = r.u64();
         std::string settings_text = r.str();
-        if (!r.ok || proto != kProtocol || size == 0 || size > (16u << 20)) return;
+        std::string label = r.str(), toolchain = r.str();
+        if (!r.ok || proto != kProtocol) { g_bad++; return; }
+        if (size != kCardBytes || epoch < kEpochMin || epoch > kEpochMax) {
+            g_reject = "the host sent a session this build cannot use (a memory card of " + std::to_string(size) +
+                       " bytes, or a start time out of range)";
+            g_cv.notify_all();
+            return;
+        }
         g_epoch = epoch;
-        g_delay = std::clamp(delay, 1, kMaxDelay);
         g_card_size = size;
         g_card_digest = dig;
         g_card.assign(size, 0);
         g_card_got = 0;
+        // Only text: settings.cpp takes from it just the keys this build marks AffectsGuest,
+        // each clamped to its range (apply_logged), and nothing else.
         g_host_settings = std::move(settings_text);
+        g_peer_label = printable(label, 200);
+        g_peer_toolchain = printable(toolchain, 200);
         g_welcomed = true;
         g_cv.notify_all();
         break;
     }
     case CARD: {
-        if (g_host || !g_welcomed) return;
+        if (g_host || !g_welcomed || g_card_done) return;
         const uint32_t off = r.u32();
         const uint16_t len = r.u16();
         const uint8_t* data = r.bytes(len);
-        if (!data) return;
-        if (off == g_card_got && off + len <= g_card_size) {
+        if (!data || len == 0 || len > kCardChunk) { g_bad++; return; }
+        if (off == g_card_got && len <= g_card_size - off) {
             memcpy(g_card.data() + off, data, len);
             g_card_got += len;
         }
         Writer w(CARD_ACK);
         w.u32(g_card_got);
         send(w);
-        if (g_card_got == g_card_size && !g_card_done) {
+        if (g_card_got == g_card_size) {
             Digest d;
             d.add(g_card.data(), g_card.size());
             if (d.done() != g_card_digest) {
-                fprintf(stderr, "[netplay] the memory card arrived damaged; asking again\n");
+                say("[netplay] the memory card arrived damaged; asking again\n");
                 g_card_got = 0;
                 return;
             }
             g_card_done = true;
             g_cv.notify_all();
-        }
-        if (g_card_done) {
             Writer rd(READY);
             send(rd);
         }
         break;
     }
     case CARD_ACK: {
-        if (!g_host) return;
+        if (!g_host || !g_welcomed) return;
         const uint32_t got = r.u32();
-        if (got > g_card_got && got <= g_card_size) {
+        if (r.ok && got > g_card_got && got <= g_card_size) {
             g_card_got = got;
             send_card_window();
         }
         break;
     }
     case READY:
-        if (!g_host) return;
+        if (!g_host || !g_welcomed) return;
         g_card_got = g_card_size;
         g_ready = true;
         g_cv.notify_all();
         break;
-    case BOOT:
-        g_peer_boot[0] = r.u64();
-        g_peer_boot[1] = r.u64();
-        if (r.u8() == 0 && r.ok && g_have_own_boot) send_boot(true);
+    case PING: {
+        if (g_host || !g_welcomed) return;
+        const uint32_t seq = r.u32();
         if (!r.ok) return;
+        Writer w(PONG);
+        w.u32(seq);
+        send(w);
+        break;
+    }
+    case PONG: {
+        if (!g_host || !g_ready) return;
+        const uint32_t seq = r.u32();
+        if (!r.ok || seq >= 64 || g_ping_answered[seq] || g_ping_sent[seq] == Clock::time_point{}) return;
+        g_ping_answered[seq] = true;
+        g_rtts.push_back(std::chrono::duration<double, std::milli>(Clock::now() - g_ping_sent[seq]).count());
+        g_cv.notify_all();
+        break;
+    }
+    case START: {
+        if (g_host || !g_card_done) return;
+        const int delay = r.u8();
+        const uint32_t rtt_us = r.u32();
+        if (!r.ok) return;
+        if (!g_started) {
+            g_delay = std::clamp(delay, 1, kMaxDelay);
+            g_handshake_rtt_ms = std::min<uint32_t>(rtt_us, 10000000u) / 1000.0;
+            g_started = true;
+            g_cv.notify_all();
+        }
+        Writer w(START_ACK);
+        send(w);
+        break;
+    }
+    case START_ACK:
+        if (!g_host || !g_ready) return;
+        g_start_acked = true;
+        g_cv.notify_all();
+        break;
+    case BOOT: {
+        if (!g_lockstep) return;
+        const uint64_t a = r.u64(), b = r.u64();
+        const bool have_mine = r.u8() != 0;
+        if (!r.ok) return;
+        g_peer_boot[0] = a;
+        g_peer_boot[1] = b;
+        if (!have_mine && g_have_own_boot) send_boot(true);
         g_have_peer_boot = true;
         g_cv.notify_all();
         break;
+    }
     case INPUT: {
+        if (!g_lockstep) return;
         const uint32_t first = r.u32();
         const uint32_t count = r.u8();
-        for (uint32_t i = 0; i < count; i++) {
-            const PadState s = r.pad();
-            if (!r.ok) return;
-            const uint32_t t = first + i;
-            if (t > g_remote_contig && t <= g_remote_contig + kRing - 8) g_remote[t % kRing] = Slot{t, s};
-        }
-        while (g_remote[(g_remote_contig + 1) % kRing].tick == g_remote_contig + 1) g_remote_contig++;
+        if (count > kMaxInputsPerPacket) { g_bad++; return; }
+        PadState pads[kMaxInputsPerPacket];
+        uint8_t lags[kMaxInputsPerPacket];
+        for (uint32_t i = 0; i < count; i++) { pads[i] = r.pad(); lags[i] = std::min(r.u8(), kMaxLagMs); }
         const uint32_t ack = r.u32();
-        if (r.ok && ack > g_peer_ack && ack <= g_local_last) g_peer_ack = ack;
-        if (r.u8() && r.ok) {
-            HashReport h;
+        const uint8_t flags = r.u8();
+        const uint32_t sent_ms = r.u32(), echo_ms = r.u32();
+        const uint16_t held = r.u16();
+        HashReport h;
+        if (flags & 2) {
             h.frame = r.u32();
             h.all = r.u64();
             h.checks = r.u64();
             for (int i = 0; i < kBlocks; i++) h.blocks[i] = r.u32();
-            h.valid = r.ok;
-            if (h.valid) {
-                bool known = false;
-                for (const HashReport& t : g_theirs) known |= t.frame == h.frame;
-                if (!known) {
-                    HashReport& slot = g_theirs[(h.frame / g_hash_every) % kHashRing];
-                    slot = h;
-                    compare_hashes();
-                }
+        }
+        if (!r.ok) { g_bad++; return; }  // nothing of a damaged packet is used
+        for (uint32_t i = 0; i < count; i++) {
+            const uint32_t t = first + i;
+            // Within the ring, and never so far ahead that it would take the slot of a tick
+            // this side has yet to play.
+            if (t > g_remote_contig && t - g_remote_contig <= (uint32_t)kRing - 8 && t - g_tick.load() < (uint32_t)kRing - 8)
+                g_remote[t % kRing] = Slot{t, pads[i], lags[i]};
+        }
+        while (g_remote[(g_remote_contig + 1) % kRing].tick == g_remote_contig + 1) g_remote_contig++;
+        if (ack > g_peer_ack && ack <= g_local_last) g_peer_ack = ack;
+        // The pause and the clock only from a packet newer than the last: under jitter an
+        // old one may arrive late.
+        if (sent_ms && (int32_t)(sent_ms - g_peer_ms) > 0) {
+            g_peer_ms = sent_ms;
+            g_peer_ms_at = Clock::now();
+            const bool paused = (flags & 1) != 0;
+            if (paused != g_remote_paused)
+                say(paused ? "[netplay] player %d paused the game\n" : "[netplay] player %d resumed the game\n", 2 - player());
+            g_remote_paused = paused;
+            if (echo_ms) {
+                const double rtt = (double)(int32_t)(now_ms() - echo_ms) - held;
+                if (rtt >= 0 && rtt < 5000) g_rtt_ms = g_rtt_ms < 0 ? rtt : g_rtt_ms + (rtt - g_rtt_ms) / 16;
+            }
+        }
+        if (flags & 2) {
+            h.valid = true;
+            bool known = false;
+            for (const HashReport& t : g_theirs) known |= t.valid && t.frame == h.frame;
+            if (!known) {
+                g_theirs[(h.frame / g_hash_every) % kHashRing] = h;
+                compare_hashes();
             }
         }
         g_cv.notify_all();
         break;
     }
     case DESYNC: {
+        if (!g_lockstep) return;
         const uint32_t frame = r.u32();
         lk.unlock();
-        fprintf(stderr, "\n[netplay] the other player's instance found a desync at frame %u and stopped; stopping too\n", frame);
+        say("\n[netplay] the other player's instance found a desync at frame %u and stopped; stopping too\n", frame);
         say_summary();
         stop(kExitDesync);
     }
     case BYE:
+        if (!g_welcomed) return;
         lk.unlock();
-        fprintf(stderr, "\n[netplay] the other player left the session; stopping\n");
+        say("\n[netplay] the other player left the session; stopping\n");
         say_summary();
         stop(0);
+    default:
+        g_bad++;
+        break;
+    }
+}
+
+void receive_all() {
+    uint8_t buf[2048];
+    for (;;) {
+        Addr from;
+        socklen_t fl = sizeof from.ss;
+        const int n = (int)recvfrom(g_sock, (char*)buf, sizeof buf, 0, (sockaddr*)&from.ss, &fl);
+        if (n < 0) {
+#ifdef _WIN32
+            // Too large for the buffer: Windows drops the rest and says so. Read on.
+            if (WSAGetLastError() == WSAEMSGSIZE) { g_bad++; continue; }
+#endif
+            break;
+        }
+        from.len = fl;
+        if (n > 0) on_packet(buf, (size_t)n, from);
     }
 }
 
 void net_thread() {
     auto last_input = Clock::now();
-    uint8_t buf[2048];
+    auto last_ready = Clock::now();
     while (g_net_run) {
         fd_set rd;
         FD_ZERO(&rd);
         FD_SET(g_sock, &rd);
         timeval tv{0, 1000};
-        const int ready = select((int)g_sock + 1, &rd, nullptr, nullptr, &tv);
-        if (ready > 0) {
-            for (;;) {
-                sockaddr_in from{};
-                socklen_t fl = sizeof from;
-                const int n = (int)recvfrom(g_sock, (char*)buf, sizeof buf, 0, (sockaddr*)&from, &fl);
-                if (n <= 0) break;
-                on_packet(buf, (size_t)n, from);
-            }
-        }
+        if (select((int)g_sock + 1, &rd, nullptr, nullptr, &tv) > 0) receive_all();
         flush_delayed();
         const auto now = Clock::now();
         // Inputs again every 4 ms while the session runs, so a lost packet costs at most that
-        // much, and the acknowledgements and the hash keep flowing while a guest is held up.
+        // much, and the acknowledgements, the pause and the hash keep flowing while a guest
+        // is held up.
         if (g_active && now - last_input >= std::chrono::milliseconds(4)) {
             last_input = now;
             send_input();
         }
+        bool silent, paused;
         {
             std::lock_guard<std::mutex> lk(g_m);
             if (g_host && g_welcomed && !g_ready && now - g_card_sent > std::chrono::milliseconds(40)) send_card_window();
-        }
-        bool silent;
-        {
-            std::lock_guard<std::mutex> lk(g_m);
+            // The joiner's READY again until the session starts: the last one may be lost.
+            if (!g_host && g_card_done && !g_started && now - last_ready > std::chrono::milliseconds(100)) {
+                last_ready = now;
+                Writer w(READY);
+                send(w);
+            }
             silent = now - g_last_heard > std::chrono::seconds(kPeerTimeoutS);
+            paused = local_paused() || g_remote_paused;
         }
-        if (g_active && silent) {
-            fprintf(stderr, "\n[netplay] nothing from the other player for %d s; stopping\n", kPeerTimeoutS);
+        // Nobody is timed out while a pause is on: a player may sit in the menu for long.
+        if (g_active && silent && !paused) {
+            say("\n[netplay] nothing from the other player for %d s; stopping\n", kPeerTimeoutS);
             say_summary();
             stop(kExitPeerGone);
         }
@@ -625,48 +989,126 @@ void net_thread() {
 }
 
 // ---- digests of what both must have ----
-std::string exe_path() {
-#ifdef _WIN32
-    wchar_t w[MAX_PATH * 2];
-    const DWORD n = GetModuleFileNameW(nullptr, w, (DWORD)(sizeof w / sizeof w[0]));
-    if (!n) return "";
-    const int k = WideCharToMultiByte(CP_UTF8, 0, w, (int)n, nullptr, 0, nullptr, nullptr);
-    std::string s((size_t)k, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w, (int)n, s.data(), k, nullptr, nullptr);
-    return s;
-#elif defined(__APPLE__)
-    char p[4096];
-    uint32_t sz = sizeof p;
-    return _NSGetExecutablePath(p, &sz) == 0 ? std::string(p) : std::string();
-#else
-    char p[4096];
-    const ssize_t n = readlink("/proc/self/exe", p, sizeof p - 1);
-    return n > 0 ? std::string(p, (size_t)n) : std::string();
-#endif
-}
-
-bool digest_file(const std::string& path, uint64_t& out) {
-    std::FILE* f = nullptr;
+FILE* open_utf8(const std::string& path) {
 #ifdef _WIN32
     const int k = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
     std::wstring w((size_t)k, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), k);
-    f = _wfopen(w.c_str(), L"rb");
+    return _wfopen(w.c_str(), L"rb");
 #else
-    f = fopen(path.c_str(), "rb");
+    return fopen(path.c_str(), "rb");
 #endif
-    if (!f) return false;
+}
+
+// The disc as the game sees it, from a plain image or a CISO (hw/di.cpp has the format).
+struct Disc {
+    FILE* f = nullptr;
+    uint32_t block = 0;             // CISO block size; 0 for a plain image
+    std::vector<int32_t> map;       // disc block -> stored block, -1 if absent
+    uint64_t size = 0;              // what can be read
+    ~Disc() { if (f) fclose(f); }
+    bool open(const std::string& path) {
+        f = open_utf8(path);
+        if (!f) return false;
+        uint8_t hdr[0x8000];
+        const size_t got = fread(hdr, 1, sizeof hdr, f);
+        if (got == sizeof hdr && !memcmp(hdr, "CISO", 4)) {
+            block = (uint32_t)hdr[4] | (uint32_t)hdr[5] << 8 | (uint32_t)hdr[6] << 16 | (uint32_t)hdr[7] << 24;
+            if (!block || block > (64u << 20)) return false;
+            map.assign(sizeof hdr - 8, -1);
+            int32_t stored = 0;
+            for (size_t i = 0; i < map.size(); i++)
+                if (hdr[8 + i] == 1) map[i] = stored++;
+            size = (uint64_t)map.size() * block;
+        } else {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            size = fs::file_size(fs::path(std::u8string(path.begin(), path.end())), ec);
+            if (ec) return false;
+        }
+        return true;
+    }
+    bool read_at(uint64_t off, void* dst, size_t len) {
+        if (off > size || len > size - off) return false;
+        uint8_t* p = (uint8_t*)dst;
+        while (len) {
+            uint64_t file_off;
+            size_t n = len;
+            if (block) {
+                const uint64_t blk = off / block;
+                const uint32_t in = (uint32_t)(off % block);
+                n = (size_t)std::min<uint64_t>(len, block - in);
+                if (map[blk] < 0) { memset(p, 0, n); p += n; off += n; len -= n; continue; }
+                file_off = 0x8000 + (uint64_t)map[blk] * block + in;
+            } else {
+                file_off = off;
+            }
+#ifdef _WIN32
+            if (_fseeki64(f, (long long)file_off, SEEK_SET) != 0) return false;
+#else
+            if (fseeko(f, (off_t)file_off, SEEK_SET) != 0) return false;
+#endif
+            if (fread(p, 1, n, f) != n) return false;
+            p += n; off += n; len -= n;
+        }
+        return true;
+    }
+};
+
+uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+// A digest of what the game can read from the disc: the disc header and its second part
+// (boot.bin, bi2.bin), the apploader, main.dol, the file table and every file it names, each
+// with its place on the disc. Nothing else: the space between files differs between a full
+// image (where it holds the disc's filler) and a CISO or a trimmed image (where it is zeros
+// or absent). So the .iso and the .ciso of one disc give one digest, and a different
+// revision or a changed file gives another. False when the image is not a GameCube disc.
+bool disc_content_digest(const std::string& path, uint64_t& out, std::string& why) {
+    Disc d;
+    if (!d.open(path)) { why = "cannot read it"; return false; }
+    Digest h;
     std::vector<uint8_t> buf(4u << 20);
-    Digest d;
-    size_t n;
-    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) d.add(buf.data(), n);
-    fclose(f);
-    out = d.done();
+    auto add_range = [&](uint64_t off, uint64_t len) {
+        h.add_u64(off);
+        h.add_u64(len);
+        while (len) {
+            const size_t n = (size_t)std::min<uint64_t>(len, buf.size());
+            if (!d.read_at(off, buf.data(), n)) return false;
+            h.add(buf.data(), n);
+            off += n;
+            len -= n;
+        }
+        return true;
+    };
+    uint8_t head[0x2440 + 0x20];
+    if (!d.read_at(0, head, sizeof head)) { why = "it is too short for a disc"; return false; }
+    if (be32(head + 0x1C) != 0xC2339F3D) { why = "it is not a GameCube disc (no disc magic)"; return false; }
+    const uint32_t dol_off = be32(head + 0x420), fst_off = be32(head + 0x424), fst_size = be32(head + 0x428);
+    const uint32_t app_size = 0x20 + be32(head + 0x2440 + 0x14) + be32(head + 0x2440 + 0x18);
+    if (!add_range(0, 0x2440) || !add_range(0x2440, app_size)) { why = "its header or apploader is out of range"; return false; }
+    uint8_t dh[0x100];
+    if (!d.read_at(dol_off, dh, sizeof dh)) { why = "its main.dol is out of range"; return false; }
+    uint32_t dol_size = 0x100;
+    for (int i = 0; i < 18; i++) dol_size = std::max(dol_size, be32(dh + i * 4) + be32(dh + 0x90 + i * 4));
+    if (!add_range(dol_off, dol_size)) { why = "its main.dol is out of range"; return false; }
+    if (fst_size < 12 || fst_size > (64u << 20)) { why = "its file table is damaged"; return false; }
+    std::vector<uint8_t> fst(fst_size);
+    if (!d.read_at(fst_off, fst.data(), fst_size)) { why = "its file table is out of range"; return false; }
+    h.add_u64(fst_off);
+    h.add(fst.data(), fst.size());
+    const uint32_t entries = be32(fst.data() + 8);
+    if (entries == 0 || entries > fst_size / 12) { why = "its file table is damaged"; return false; }
+    for (uint32_t i = 1; i < entries; i++) {
+        const uint8_t* e = fst.data() + i * 12;
+        if (e[0] != 0) continue;  // a folder
+        if (!add_range(be32(e + 4), be32(e + 8))) { why = "a file in its file table is out of range"; return false; }
+    }
+    out = h.done();
     return true;
 }
 
-// The disc's digest, kept in saves/netplay/disc.txt by the image's path, size and time, since
-// reading a whole image takes seconds.
+// The disc's digest, kept in saves/netplay/disc-content.txt by the image's path, size and time,
+// since reading a whole image takes seconds.
 bool disc_digest(const char* iso, uint64_t& out) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -679,7 +1121,7 @@ bool disc_digest(const char* iso, uint64_t& out) {
     snprintf(key, sizeof key, "%llu %lld ", (unsigned long long)size, when);
     const std::u8string abs = fs::absolute(p, ec).u8string();
     const std::string id = key + std::string(abs.begin(), abs.end());
-    const std::string cache = "saves/netplay/disc.txt";
+    const std::string cache = "saves/netplay/disc-content.txt";
     if (FILE* f = fopen(cache.c_str(), "rb")) {
         char line[4096];
         while (fgets(line, sizeof line, f)) {
@@ -692,8 +1134,12 @@ bool disc_digest(const char* iso, uint64_t& out) {
         }
         fclose(f);
     }
-    fprintf(stderr, "[netplay] hashing the disc image once (kept in %s)\n", cache.c_str());
-    if (!digest_file(iso, out)) return false;
+    say("[netplay] reading the disc image once for its digest (kept in %s)\n", cache.c_str());
+    std::string why;
+    if (!disc_content_digest(iso, out, why)) {
+        say("[netplay] the disc image %s: %s\n", iso, why.c_str());
+        return false;
+    }
     if (FILE* f = fopen(cache.c_str(), "ab")) {
         fprintf(f, "%016llx %s\n", (unsigned long long)out, id.c_str());
         fclose(f);
@@ -701,28 +1147,119 @@ bool disc_digest(const char* iso, uint64_t& out) {
     return true;
 }
 
-uint64_t g_exe_digest, g_disc_digest;
+uint64_t g_disc_digest;
 
 std::string verify_hello(Reader& r) {
     const uint32_t proto = r.u32();
-    const uint64_t exe = r.u64(), disc = r.u64();
+    if (!r.ok) return "a damaged hello";
+    if (proto != kProtocol)
+        return "the two builds speak different netplay protocols (the host " + std::to_string(kProtocol) + ", the joiner " +
+               std::to_string(proto) + "): both players need the same version";
+    const std::string id = r.str(), label = r.str(), toolchain = r.str();
+    const uint64_t disc = r.u64();
     const std::string checks = r.str();
     if (!r.ok) return "a damaged hello";
-    if (proto != kProtocol) return "the two builds speak different netplay protocols (" + std::to_string(kProtocol) + " and " + std::to_string(proto) + ")";
-    if (exe != g_exe_digest) return "the two game builds differ (the executables are not the same file): both players need the same build";
-    if (disc != g_disc_digest) return "the two disc images differ: both players need the same disc, in the same format (.iso or .ciso)";
+    if (id != GCN_BUILD_ID || !strcmp(GCN_BUILD_ID, "unknown"))
+        return "the two game builds differ: the host has " + std::string(GCN_BUILD_LABEL) + " (build " + GCN_BUILD_ID +
+               "), the joiner " + printable(label, 200) + " (build " + printable(id, 20) +
+               "). Both players need the same version, built from the same source";
+    if (disc != g_disc_digest) return "the two discs differ (another game, revision or region): both players need the same disc";
     const std::string mine = checks_text();
     if (checks != mine) return "a setting both players must share differs: " + first_check_difference(mine, checks);
+    g_peer_toolchain = printable(toolchain, 200);
     return "";
 }
 
-void make_socket(int port) {
+// ---- the socket ----
+// What Windows asks, said before the socket that makes it ask is opened. In full the first
+// time (saves/netplay/firewall-notice.txt remembers), in a line after that.
+void firewall_notice(const char* bind_text, int port) {
+    const char* marker = "saves/netplay/firewall-notice.txt";
+    bool seen = false;
+    if (FILE* f = fopen(marker, "rb")) { seen = true; fclose(f); }
 #ifdef _WIN32
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    const char* asks = "Windows Defender Firewall may now show a \"Windows Security Alert\" window for this program";
+    const char* where = "Windows Security > Firewall & network protection > Allow an app through firewall";
+#else
+    const char* asks = "Your firewall may now ask to allow this program";
+    const char* where = "your firewall's settings";
 #endif
-    g_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (seen) {
+        say("[netplay] online: UDP port %d on %s. %s, as it did before.\n", port, bind_text, asks);
+        return;
+    }
+    say("\n[netplay] Online play opens UDP port %d on %s, so the other player's packets can reach this PC.\n"
+        "[netplay] %s. It asks because a program wants packets from the network.\n"
+        "[netplay] Allow it for Private networks (your home network). Without it the other player cannot reach you.\n"
+        "[netplay] The game asks only for online play: a session on one PC uses 127.0.0.1 and never asks.\n"
+        "[netplay] You can take the permission away later in %s.\n\n",
+        port, bind_text, asks, where);
+    if (FILE* f = fopen(marker, "wb")) {
+        fprintf(f, "The firewall notice for online play was shown once. Delete this file to see it in full again.\n");
+        fclose(f);
+    }
+}
+
+void net_start() {
+#ifdef _WIN32
+    static bool started = [] { WSADATA wsa; return WSAStartup(MAKEWORD(2, 2), &wsa) == 0; }();
+    (void)started;
+#endif
+}
+
+void make_socket(int port, int family) {
+    // The address to bind: loopback unless the network was asked for.
+    std::string bind_text = g_bind;
+    sockaddr_storage a{};
+    socklen_t alen = 0;
+    if (g_bind.empty() && g_online) {
+        if (family == AF_INET6) {
+            auto& s6 = (sockaddr_in6&)a;
+            s6.sin6_family = AF_INET6;
+            s6.sin6_addr = in6addr_any;
+            s6.sin6_port = htons((uint16_t)port);
+            alen = sizeof s6;
+            bind_text = "every address (IPv4 and IPv6)";
+        } else {
+            auto& s4 = (sockaddr_in&)a;
+            s4.sin_family = AF_INET;
+            s4.sin_addr.s_addr = htonl(INADDR_ANY);
+            s4.sin_port = htons((uint16_t)port);
+            alen = sizeof s4;
+            bind_text = "every address";
+        }
+    } else {
+        const std::string b = g_bind.empty() ? (family == AF_INET6 ? "::1" : "127.0.0.1") : g_bind;
+        auto& s4 = (sockaddr_in&)a;
+        auto& s6 = (sockaddr_in6&)a;
+        if (inet_pton(AF_INET, b.c_str(), &s4.sin_addr) == 1) {
+            s4.sin_family = AF_INET;
+            s4.sin_port = htons((uint16_t)port);
+            alen = sizeof s4;
+        } else if (inet_pton(AF_INET6, b.c_str(), &s6.sin6_addr) == 1) {
+            s6.sin6_family = AF_INET6;
+            s6.sin6_port = htons((uint16_t)port);
+            alen = sizeof s6;
+        } else {
+            fatal("netplay: --netplay-bind expects an IPv4 or IPv6 address, not %s", b.c_str());
+        }
+        bind_text = b;
+    }
+    Addr bound;
+    memcpy(&bound.ss, &a, sizeof a);
+    bound.len = alen;
+    if (!addr_is_loopback(bound)) firewall_notice(bind_text.c_str(), port);
+    g_sock = socket(a.ss_family, SOCK_DGRAM, 0);
+    if (g_sock == kNoSock && a.ss_family == AF_INET6 && g_bind.empty() && g_online) {
+        // No IPv6 on this PC: IPv4 alone.
+        make_socket(port, AF_INET);
+        return;
+    }
     if (g_sock == kNoSock) fatal("netplay: cannot make a UDP socket");
+    if (a.ss_family == AF_INET6 && g_bind.empty() && g_online) {
+        int off = 0;  // one socket for IPv4 and IPv6
+        setsockopt(g_sock, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&off, sizeof off);
+    }
     int big = 1 << 20;
     setsockopt(g_sock, SOL_SOCKET, SO_RCVBUF, (const char*)&big, sizeof big);
     setsockopt(g_sock, SOL_SOCKET, SO_SNDBUF, (const char*)&big, sizeof big);
@@ -737,13 +1274,58 @@ void make_socket(int port) {
 #else
     fcntl(g_sock, F_SETFL, fcntl(g_sock, F_GETFL, 0) | O_NONBLOCK);
 #endif
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    if (inet_pton(AF_INET, g_bind.c_str(), &a.sin_addr) != 1)
-        fatal("netplay: --netplay-bind expects an IPv4 address, not %s", g_bind.c_str());
-    a.sin_port = htons((uint16_t)port);
-    if (bind(g_sock, (const sockaddr*)&a, sizeof a) != 0)
+    if (bind(g_sock, (const sockaddr*)&a, alen) != 0)
         fatal("netplay: cannot listen on UDP port %d (another program has it?)", port);
+}
+
+// The join code for player 2, from --netplay-public or else the router's public address.
+void give_code(const std::string& router_ip, uint16_t port) {
+    const std::string ip = g_public.empty() ? router_ip : g_public;
+    in_addr a{};
+    if (ip.empty() || inet_pton(AF_INET, ip.c_str(), &a) != 1) {
+        say("[netplay] the code for player 2 needs your public address, and the router did not give it. Look it up "
+            "(the router's status page shows it) and start again with --netplay-public=<that address>. "
+            "Or give player 2 the address and port %u: --netplay-join=<address>:%u\n", port, port);
+        return;
+    }
+    if (portmap::is_private_ipv4(ip)) {
+        say("[netplay] your public address %s is itself a private one: your provider puts the router behind "
+            "another NAT (carrier-grade NAT), so player 2 probably cannot reach you. Let player 2 host, or ask "
+            "your provider for a public address.%s\n", ip.c_str(),
+            g_public.empty() ? " If the router's status page shows another address, give it to --netplay-public." : "");
+        return;
+    }
+    const std::string code = make_code(a, port);
+    say("[netplay] give player 2 this code:  %s\n"
+        "[netplay] they start with --netplay-join=%s (or --netplay-join=%s:%u --netplay-online)\n"
+        "[netplay] the code is your public address in another form: give it only to player 2\n",
+        code.c_str(), code.c_str(), ip.c_str(), port);
+}
+
+// The host on the internet: the router's port, and the code to give player 2.
+void open_router(int port) {
+    const std::string lan = portmap::local_address();
+    if (!g_portmap) {
+        say("[netplay] no router mapping (--netplay-no-portmap): UDP port %d must be forwarded to this PC (%s) by hand\n",
+            port, lan.empty() ? "its address on your network" : lan.c_str());
+        give_code(std::string(), (uint16_t)port);
+        if (!lan.empty()) say("[netplay] on the same network as this PC, player 2 joins %s:%d instead\n", lan.c_str(), port);
+        return;
+    }
+    say("[netplay] asking the router to forward UDP port %d to this PC (UPnP, then NAT-PMP)\n", port);
+    const portmap::Result r = portmap::add_udp((uint16_t)port, "GameCube netplay (gcn-recomp)");
+    const std::string local = r.local_ip.empty() ? lan : r.local_ip;
+    if (!r.mapped) {
+        say("[netplay] the router did not forward the port (%s).\n"
+            "[netplay] Forward UDP port %d on your router to this PC (%s) by hand, or player 2 cannot reach you.\n",
+            r.error.c_str(), port, local.empty() ? "its address on your network" : local.c_str());
+    } else {
+        say("[netplay] %s: the router forwards UDP port %u to this PC (%s); the mapping goes when the game closes\n",
+            r.method.c_str(), r.external_port, local.c_str());
+    }
+    give_code(r.mapped ? r.external_ip : std::string(), r.mapped ? r.external_port : (uint16_t)port);
+    if (!local.empty())
+        say("[netplay] on the same network as this PC, player 2 joins %s:%d instead\n", local.c_str(), port);
 }
 
 bool read_whole(const std::string& path, std::vector<uint8_t>& out) {
@@ -772,6 +1354,343 @@ void read_env() {
     if (const char* e = getenv("GCN_NETPLAY_HASH_EVERY")) g_hash_every = (uint32_t)std::max(1, atoi(e));
 }
 
+// The input delay for a measured round trip: enough ticks to cover the trip one way, plus
+// a margin for the frame's bursts and the network's jitter, and no more, since each tick is
+// 8.3 ms more input lag.
+int delay_for(std::vector<double> rtts) {
+    if (rtts.empty()) return 4;
+    std::sort(rtts.begin(), rtts.end());
+    const double median = rtts[rtts.size() / 2];
+    const double high = rtts[std::min(rtts.size() - 1, rtts.size() * 9 / 10)];
+    const double one_way = median / 2 + (high - median) / 2;  // the slow trips count, by half
+    const double ms = one_way + 6.0;
+    return std::clamp((int)std::ceil(ms * 120.0 / 1000.0), 1, kMaxDelay);
+}
+
+// The host's part of the handshake after the card: the round trip, the delay, START.
+bool host_measure_and_start(Clock::time_point deadline) {
+    std::unique_lock<std::mutex> lk(g_m);
+    g_rtts.clear();
+    const auto t0 = Clock::now();
+    int seq = 0;
+    while (seq < 64) {
+        // kPings pings 25 ms apart; more (up to 64, 3 s) while few answers have come.
+        if (seq >= kPings && (g_rtts.size() >= 3 || Clock::now() - t0 > std::chrono::seconds(3))) break;
+        g_ping_sent[seq] = Clock::now();
+        Writer w(PING);
+        w.u32((uint32_t)seq);
+        seq++;
+        lk.unlock();
+        send(w);
+        lk.lock();
+        g_cv.wait_for(lk, std::chrono::milliseconds(25));
+    }
+    g_cv.wait_for(lk, std::chrono::milliseconds(300), [&] { return (int)g_rtts.size() >= seq; });  // the last answers
+    if (g_rtts.empty()) {
+        say("[netplay] player 2 answered no ping in 3 s\n");
+        return false;
+    }
+    std::vector<double> sorted = g_rtts;
+    std::sort(sorted.begin(), sorted.end());
+    g_handshake_rtt_ms = sorted[sorted.size() / 2];
+    g_rtt_ms = g_handshake_rtt_ms;
+    if (!g_delay_given) g_delay = delay_for(g_rtts);
+    const int lost = seq - (int)g_rtts.size();
+    if (lost > seq / 4) say("[netplay] %d of %d pings got no answer: the connection loses packets\n", lost, seq);
+    while (!g_start_acked) {
+        if (Clock::now() > deadline) { say("[netplay] player 2 did not confirm the start\n"); return false; }
+        Writer w(START);
+        w.u8((uint8_t)g_delay);
+        w.u32((uint32_t)std::min(g_handshake_rtt_ms * 1000.0, 1e7));
+        lk.unlock();
+        send(w);
+        lk.lock();
+        g_cv.wait_for(lk, std::chrono::milliseconds(50));
+    }
+    return true;
+}
+
+void say_delay() {
+    say("[netplay] ping %.1f ms; input delay %d ticks (%.1f ms), %s\n", g_handshake_rtt_ms, g_delay, g_delay * 1000.0 / 120,
+        g_host ? (g_delay_given ? "set by --netplay-delay" : "chosen from the ping") : "chosen by the host");
+}
+
+bool connect_inner(const char* iso, const char* card, std::string& scratch_card, int timeout_s) {
+    read_env();
+    net_start();  // before any name is looked up
+    plat_make_dirs("saves/netplay");
+    if (!strcmp(GCN_BUILD_ID, "unknown")) {
+        say("[netplay] this build has no build ID (gcn_build_id.h was not made): rebuild with CMake\n");
+        return false;
+    }
+    if (!disc_digest(iso, g_disc_digest)) { say("[netplay] cannot read the disc image %s\n", iso); return false; }
+    scratch_card = std::string("saves/netplay/memcard_p") + (g_host ? "1" : "2") + ".raw";
+    const auto deadline = Clock::now() + std::chrono::seconds(timeout_s);
+    if (g_host) {
+        if (g_port <= 0 || g_port > 65535) { say("--netplay-host: expected a UDP port\n"); return false; }
+        // The host's card, on its scratch copy: opened once as the game will open it, so that a
+        // card that needs a fix (a zero serial) or does not exist yet (formatted) is fixed or
+        // formatted here, once, and both sides start from the same bytes.
+        std::vector<uint8_t> real;
+        remove(scratch_card.c_str());
+        if (card && read_whole(card, real) && !write_whole(scratch_card, real)) {
+            say("[netplay] cannot write %s\n", scratch_card.c_str());
+            return false;
+        }
+        { MemCard settle(scratch_card, 4); settle.flush(); }
+        if (!read_whole(scratch_card, g_card) || g_card.size() != kCardBytes) { say("[netplay] cannot read %s\n", scratch_card.c_str()); return false; }
+        g_card_size = (uint32_t)g_card.size();
+        Digest d;
+        d.add(g_card.data(), g_card.size());
+        g_card_digest = d.done();
+        g_epoch = (long long)time(nullptr);
+        g_host_settings = settings::guest_values();
+        make_socket(g_port, g_online && g_bind.empty() ? AF_INET6 : AF_INET);
+        if (g_online && g_bind.empty()) open_router(g_port);
+        g_net_run = true;
+        std::thread(net_thread).detach();
+        say("[netplay] hosting on UDP port %d (build %s, %s); waiting for player 2\n", g_port, GCN_BUILD_ID, GCN_BUILD_LABEL);
+        {
+            std::unique_lock<std::mutex> lk(g_m);
+            if (!g_cv.wait_until(lk, deadline, [] { return g_ready; })) {
+                say("[netplay] nobody joined in %d s\n", timeout_s);
+                return false;
+            }
+        }
+        if (!host_measure_and_start(deadline + std::chrono::seconds(10))) return false;
+    } else {
+        std::string why;
+        if (looks_like_code(g_join)) {
+            std::string hostport;
+            if (!read_code(g_join, hostport, why)) { say("--netplay-join=%s: %s\n", g_join.c_str(), why.c_str()); return false; }
+            say("[netplay] code %s: the host is at %s\n", g_join.c_str(), hostport.c_str());
+            g_join = hostport;
+            g_online = true;  // a code is always an address on the internet
+        }
+        if (!resolve(g_join, g_peer, why)) { say("--netplay-join=%s: %s\n", g_join.c_str(), why.c_str()); return false; }
+        Addr bound;
+        if (!g_bind.empty()) resolve((g_bind.find(':') != std::string::npos ? "[" + g_bind + "]" : g_bind) + ":1", bound, why);
+        const bool bind_local = g_bind.empty() ? !g_online : addr_is_loopback(bound);
+        if (!addr_is_loopback(g_peer) && bind_local) {
+            say("[netplay] %s is not on this PC. For a game over the network add --netplay-online (the firewall "
+                "may then ask to allow this program; it says why first).\n", g_join.c_str());
+            return false;
+        }
+        g_have_peer = true;
+        make_socket(0, g_peer.ss.ss_family);
+        g_net_run = true;
+        std::thread(net_thread).detach();
+        say("[netplay] joining %s (%s)\n", g_join.c_str(), addr_text(g_peer).c_str());
+        Writer hello(HELLO);
+        hello.u32(kProtocol);
+        hello.str(GCN_BUILD_ID);
+        hello.str(GCN_BUILD_LABEL);
+        hello.str(GCN_BUILD_TOOLCHAIN);
+        hello.u64(g_disc_digest);
+        hello.str(checks_text());
+        std::unique_lock<std::mutex> lk(g_m);
+        while (!g_welcomed && g_reject.empty()) {
+            if (Clock::now() > deadline) { say("[netplay] no answer from %s in %d s\n", g_join.c_str(), timeout_s); return false; }
+            lk.unlock();
+            send(hello);
+            lk.lock();
+            g_cv.wait_for(lk, std::chrono::milliseconds(100));
+        }
+        if (!g_reject.empty()) {
+            say("[netplay] the host refused: %s\n", g_reject.c_str());
+            lk.unlock();
+            stop(kExitRefused);
+        }
+        if (!g_peer_toolchain.empty() && g_peer_toolchain != GCN_BUILD_TOOLCHAIN)
+            say("[netplay] note: the host's build was made with %s, this one with %s. The source is the same, so the "
+                "games should agree; a desync check stops the match if they do not.\n",
+                g_peer_toolchain.c_str(), GCN_BUILD_TOOLCHAIN);
+        while (!g_card_done) {
+            if (Clock::now() > deadline) { say("[netplay] the memory card did not arrive\n"); return false; }
+            if (g_card_got == 0) {  // the welcome may come again with the card behind it
+                lk.unlock();
+                send(hello);
+                lk.lock();
+            }
+            g_cv.wait_for(lk, std::chrono::milliseconds(100));
+        }
+        while (!g_started) {
+            if (Clock::now() > deadline + std::chrono::seconds(10)) { say("[netplay] the host did not start the session\n"); return false; }
+            g_cv.wait_for(lk, std::chrono::milliseconds(100));
+        }
+        lk.unlock();
+        if (!write_whole(scratch_card, g_card)) { say("[netplay] cannot write %s\n", scratch_card.c_str()); return false; }
+        say("[netplay] joined: player 2, the host's memory card (%u bytes), the host's build %s\n", g_card_size,
+            g_peer_label.c_str());
+        if (g_delay_given) say("[netplay] --netplay-delay is the host's: the joiner takes the host's delay\n");
+    }
+    say_delay();
+    rtc_set_base((time_t)g_epoch);
+    // The clock's catch-up jumps depend on the host's speed; in lockstep they would part the two.
+    clock_set_catchup(false);
+    {
+        std::lock_guard<std::mutex> lk(g_m);
+        g_local_last = g_remote_contig = g_peer_ack = (uint32_t)g_delay;
+        g_lockstep = true;
+    }
+    for (int c = 0; c < 2; c++) g_latched[c].connected = true;  // the players' channels; the rest are empty
+    return true;
+}
+
+// ---- the tests (run_test) ----
+
+// The packet parser against random, mutated and truncated packets, on both sides and at
+// each step of a session. Checks after each packet that nothing went out of its bounds.
+int fuzz() {
+    g_fuzz = g_quiet = true;
+    std::mt19937_64 rng(g_fuzz_seed);
+    auto rnd = [&](uint64_t n) { return n ? rng() % n : 0; };
+    Addr peer, stranger;
+    {
+        auto& a = (sockaddr_in&)peer.ss;
+        a.sin_family = AF_INET;
+        a.sin_port = htons(7000);
+        a.sin_addr.s_addr = htonl(0x7F000001);
+        peer.len = sizeof a;
+        stranger = peer;
+        ((sockaddr_in&)stranger.ss).sin_port = htons(7001);
+    }
+    // Valid packets of every type, to mutate.
+    std::vector<std::vector<uint8_t>> templates;
+    auto keep = [&](const Writer& w) { templates.emplace_back(w.buf, w.buf + w.n); };
+    {
+        Writer w(HELLO); w.u32(kProtocol); w.str(GCN_BUILD_ID); w.str("label"); w.str(GCN_BUILD_TOOLCHAIN); w.u64(g_disc_digest); w.str(checks_text()); keep(w);
+    }
+    { Writer w(REJECT); w.str("no\x1b[31m red"); keep(w); }
+    {
+        Writer w(WELCOME); w.u32(kProtocol); w.u64(1700000000); w.u32(kCardBytes); w.u64(0); w.str("a.b=1\nc=2\n"); w.str("x"); w.str("y"); keep(w);
+    }
+    { Writer w(CARD); w.u32(0); w.u16(kCardChunk); std::vector<uint8_t> z(kCardChunk, 0x5A); w.bytes(z.data(), z.size()); keep(w); }
+    { Writer w(CARD_ACK); w.u32(kCardChunk * 3); keep(w); }
+    { Writer w(READY); keep(w); }
+    { Writer w(PING); w.u32(3); keep(w); }
+    { Writer w(PONG); w.u32(3); keep(w); }
+    { Writer w(START); w.u8(4); w.u32(30000); keep(w); }
+    { Writer w(START_ACK); keep(w); }
+    { Writer w(BOOT); w.u64(1); w.u64(2); w.u8(0); keep(w); }
+    for (int withhash = 0; withhash < 2; withhash++) {
+        Writer w(INPUT); w.u32(3); w.u8(20);
+        for (int i = 0; i < 20; i++) { PadState s; s.buttons = 0xFFFF; w.pad(s); w.u8(250); }
+        w.u32(2); w.u8(withhash ? 3 : 1); w.u32(1234); w.u32(1000); w.u16(5);
+        if (withhash) { w.u32(60); w.u64(9); w.u64(8); for (int i = 0; i < kBlocks; i++) w.u32((uint32_t)i); }
+        keep(w);
+    }
+    { Writer w(DESYNC); w.u32(60); keep(w); }
+    { Writer w(BYE); keep(w); }
+
+    // A fresh session at step `stage`: 0 nothing yet, 1 welcomed, 2 card in, 3 lockstep.
+    auto reset = [&](bool host, int stage) {
+        g_host = host;
+        g_have_peer = !host || stage > 0;
+        g_peer = peer;
+        g_reject.clear();
+        g_welcomed = stage >= 1;
+        g_welcome_pkt.clear();
+        if (host && stage >= 1) g_welcome_pkt.assign(8, 0);
+        g_card.assign(kCardBytes, 0);
+        g_card_size = stage >= 1 ? kCardBytes : 0;
+        g_card_got = 0;
+        g_card_done = g_ready = stage >= 2;
+        g_started = g_start_acked = false;
+        g_rtts.clear();
+        for (auto& s : g_ping_sent) s = Clock::now();
+        for (bool& a : g_ping_answered) a = false;
+        g_lockstep = stage >= 3;
+        g_have_peer_boot = false;
+        g_have_own_boot = stage >= 3;
+        g_delay = 2;
+        g_local_last = g_remote_contig = g_peer_ack = stage >= 3 ? 2 : 0;
+        for (auto& s : g_remote) s = Slot{};
+        for (auto& h : g_own) h = HashReport{};
+        for (auto& h : g_theirs) h = HashReport{};
+        g_peer_ms = 0;
+        g_last_reject = Clock::time_point{};
+        g_welcome_resent = Clock::time_point{};
+    };
+    auto check = [&](const char* what) {
+        const char* bad = nullptr;
+        if (g_card_got > g_card_size) bad = "card bytes past the card";
+        else if (g_welcomed && !g_host && g_card.size() != g_card_size) bad = "card buffer size";
+        else if (g_delay < 1 || g_delay > kMaxDelay) bad = "delay out of range";
+        else if (g_peer_ack > g_local_last) bad = "an acknowledgement past the last input";
+        else if (g_host_settings.size() > kMaxText) bad = "settings text too long";
+        else if (g_reject.size() > 610) bad = "refusal text too long";
+        else if (g_lockstep && g_remote_contig > g_tick.load() + (uint32_t)kRing) bad = "remote inputs past the window";
+        else if (g_rtt_ms > 5000) bad = "round trip out of range";
+        else if (g_epoch && (g_epoch < kEpochMin || g_epoch > kEpochMax)) bad = "start time out of range";
+        for (char c : g_reject) if (c < 0x20 || c >= 0x7F) bad = "unprintable refusal text";
+        for (uint32_t t = 1; t <= 4 && g_lockstep; t++) {
+            const Slot& s = g_remote[(g_remote_contig + t) % kRing];
+            if (s.tick && (s.pad.buttons & ~kPadButtons)) bad = "a button that does not exist";
+            if (s.tick && s.lag_ms > kMaxLagMs) bad = "a clock lag out of range";
+        }
+        if (bad) fprintf(stderr, "[netplay fuzz] FAILED after %s: %s\n", what, bad);
+        return bad == nullptr;
+    };
+
+    uint64_t stops = 0, done = 0;
+    std::vector<uint8_t> pkt;
+    for (; done < g_fuzz_packets;) {
+        reset(rnd(2) == 0, (int)rnd(4));
+        g_epoch = 0;
+        for (int k = 0; k < 64 && done < g_fuzz_packets; k++, done++) {
+            const int kind = (int)rnd(4);
+            if (kind == 0) {  // random bytes, sometimes behind the magic
+                pkt.resize(rnd(1600));
+                for (auto& b : pkt) b = (uint8_t)rng();
+                if (pkt.size() >= 5 && rnd(2)) { const uint32_t m = kMagic; memcpy(pkt.data(), &m, 4); pkt[4] = (uint8_t)(1 + rnd(15)); }
+            } else {
+                pkt = templates[rnd(templates.size())];
+                if (kind == 1) pkt.resize(rnd(pkt.size() + 1));  // truncated
+                else if (kind == 2) {                             // a few bytes changed
+                    const int flips = 1 + (int)rnd(8);
+                    for (int f = 0; f < flips; f++) {
+                        const size_t at = 4 + rnd(pkt.size() > 4 ? pkt.size() - 4 : 1);
+                        if (at < pkt.size()) pkt[at] = rnd(3) == 0 ? 0xFF : (uint8_t)rng();
+                    }
+                } else {                                          // grown with junk
+                    const size_t more = rnd(200);
+                    for (size_t i = 0; i < more; i++) pkt.push_back((uint8_t)rng());
+                }
+            }
+            try {
+                on_packet(pkt.data(), pkt.size(), rnd(8) == 0 ? stranger : peer);
+            } catch (const FuzzStop&) {
+                stops++;
+                reset(rnd(2) == 0, (int)rnd(4));
+            }
+            if (!check("a packet")) {
+                fprintf(stderr, "[netplay fuzz] the packet (%zu bytes):", pkt.size());
+                for (size_t i = 0; i < std::min<size_t>(pkt.size(), 64); i++) fprintf(stderr, " %02x", pkt[i]);
+                fprintf(stderr, "\n");
+                return 1;
+            }
+        }
+    }
+    fprintf(stderr, "[netplay fuzz] %llu packets (seed %u): no crash, every bound held; %llu stops (a desync or a "
+                    "goodbye from the other side), %llu ignored as damaged\n",
+            (unsigned long long)done, g_fuzz_seed, (unsigned long long)stops, (unsigned long long)g_bad.load());
+    return 0;
+}
+
+int portmap_test() {
+    const portmap::Result r = portmap::add_udp((uint16_t)g_portmap_test, "gcn-recomp portmap test");
+    if (!r.mapped) {
+        fprintf(stderr, "[portmap test] not mapped: %s (this PC: %s)\n", r.error.c_str(), r.local_ip.c_str());
+        return 2;
+    }
+    fprintf(stderr, "[portmap test] mapped by %s: external %s:%u -> %s:%d\n", r.method.c_str(), r.external_ip.c_str(),
+            r.external_port, r.local_ip.c_str(), g_portmap_test);
+    portmap::remove();
+    fprintf(stderr, "[portmap test] removed\n");
+    return 0;
+}
+
 }  // namespace
 
 // ---- the public side ----
@@ -779,9 +1698,20 @@ void read_env() {
 bool parse_arg(const char* a) {
     if (!strncmp(a, "--netplay-host=", 15)) { g_wanted = g_host = true; g_port = atoi(a + 15); return true; }
     if (!strncmp(a, "--netplay-join=", 15)) { g_wanted = true; g_host = false; g_join = a + 15; return true; }
-    if (!strncmp(a, "--netplay-delay=", 16)) { g_delay = std::clamp(atoi(a + 16), 1, kMaxDelay); return true; }
+    if (!strncmp(a, "--netplay-delay=", 16)) { g_delay = std::clamp(atoi(a + 16), 1, kMaxDelay); g_delay_given = true; return true; }
     if (!strncmp(a, "--netplay-bind=", 15)) { g_bind = a + 15; return true; }
+    if (!strcmp(a, "--netplay-online")) { g_online = true; return true; }
+    if (!strncmp(a, "--netplay-public=", 17)) { g_public = a + 17; return true; }
+    if (!strcmp(a, "--netplay-code-test")) { g_code_test = true; return true; }
+    if (!strcmp(a, "--netplay-no-portmap")) { g_portmap = false; return true; }
     if (!strncmp(a, "--netplay-pad=", 14)) { g_local_port = std::clamp(atoi(a + 14), 1, 4) - 1; return true; }
+    if (!strncmp(a, "--netplay-fuzz=", 15)) {
+        g_fuzz_packets = strtoull(a + 15, nullptr, 10);
+        if (const char* c = strchr(a + 15, ':')) g_fuzz_seed = (uint32_t)strtoul(c + 1, nullptr, 10);
+        return true;
+    }
+    if (!strncmp(a, "--netplay-portmap-test=", 23)) { g_portmap_test = std::clamp(atoi(a + 23), 1, 65535); return true; }
+    if (!strncmp(a, "--netplay-disc-digest=", 22)) { g_digest_image = a + 22; return true; }
     return false;
 }
 bool wanted() { return g_wanted; }
@@ -793,96 +1723,83 @@ const std::string& host_settings() { return g_host_settings; }
 
 void add_check(const char* name, std::string (*value)()) { checks().push_back({name, value}); }
 
-bool connect(const char* iso, const char* card, std::string& scratch_card, int timeout_s) {
-    read_env();
-    plat_make_dirs("saves/netplay");
-    if (!digest_file(exe_path(), g_exe_digest)) { fprintf(stderr, "[netplay] cannot read this program's own file\n"); return false; }
-    if (!disc_digest(iso, g_disc_digest)) { fprintf(stderr, "[netplay] cannot read the disc image %s\n", iso); return false; }
-    scratch_card = std::string("saves/netplay/memcard_p") + (g_host ? "1" : "2") + ".raw";
-    const auto deadline = Clock::now() + std::chrono::seconds(timeout_s);
-    if (g_host) {
-        if (g_port <= 0 || g_port > 65535) { fprintf(stderr, "--netplay-host: expected a UDP port\n"); return false; }
-        // The host's card, on its scratch copy: opened once as the game will open it, so that a
-        // card that needs a fix (a zero serial) or does not exist yet (formatted) is fixed or
-        // formatted here, once, and both sides start from the same bytes.
-        std::vector<uint8_t> real;
-        remove(scratch_card.c_str());
-        if (card && read_whole(card, real) && !write_whole(scratch_card, real)) {
-            fprintf(stderr, "[netplay] cannot write %s\n", scratch_card.c_str());
-            return false;
+// --netplay-code-test: codes go there and back, and every one-character typo and every swap
+// of two neighbours is refused.
+int code_test() {
+    uint32_t seed = 12345, fails = 0, checked = 0;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return seed; };
+    const uint32_t fixed[] = {0x00000000u, 0xFFFFFFFFu, 0xCB007105u, 0x7F000001u};
+    for (int i = 0; i < 20000; i++) {
+        in_addr a{};
+        const uint32_t ip = i < 4 ? fixed[i] : rnd();
+        a.s_addr = htonl(ip);
+        const uint16_t port = (i & 1) ? kCodePort : (uint16_t)(1 + rnd() % 65535);
+        const std::string code = make_code(a, port);
+        std::string hp, why;
+        char want[32];
+        snprintf(want, sizeof want, "%u.%u.%u.%u:%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255, port);
+        std::string lower = code;
+        for (char& ch : lower) ch = (char)tolower((unsigned char)ch);
+        if (!read_code(code, hp, why) || hp != want || !read_code(lower, hp, why) || hp != want ||
+            !read_code(code.substr(strlen(GCN_NETPLAY_CODE_PREFIX)), hp, why) || hp != want) {
+            fprintf(stderr, "[netplay code test] %s did not read back as %s\n", code.c_str(), want);
+            fails++;
+            continue;
         }
-        { MemCard settle(scratch_card, 4); settle.flush(); }
-        if (!read_whole(scratch_card, g_card) || g_card.empty()) { fprintf(stderr, "[netplay] cannot read %s\n", scratch_card.c_str()); return false; }
-        g_card_size = (uint32_t)g_card.size();
-        Digest d;
-        d.add(g_card.data(), g_card.size());
-        g_card_digest = d.done();
-        g_epoch = (long long)time(nullptr);
-        g_host_settings = settings::guest_values();
-        make_socket(g_port);
-        g_net_run = true;
-        std::thread(net_thread).detach();
-        fprintf(stderr, "[netplay] hosting on UDP port %d, input delay %d ticks (%.1f ms); waiting for player 2\n", g_port,
-                g_delay, g_delay * 1000.0 / 120);
-        std::unique_lock<std::mutex> lk(g_m);
-        if (!g_cv.wait_until(lk, deadline, [] { return g_ready; })) {
-            fprintf(stderr, "[netplay] nobody joined in %d s\n", timeout_s);
-            return false;
-        }
-    } else {
-        if (!host_addr(g_join, g_peer)) { fprintf(stderr, "--netplay-join: expected <address>:<port>, not %s\n", g_join.c_str()); return false; }
-        const bool peer_local = (ntohl(g_peer.sin_addr.s_addr) >> 24) == 127;
-        in_addr bound{};
-        const bool bind_local = inet_pton(AF_INET, g_bind.c_str(), &bound) == 1 && (ntohl(bound.s_addr) >> 24) == 127;
-        if (!peer_local && bind_local) {
-            fprintf(stderr, "[netplay] %s is not on this PC. Netplay binds to 127.0.0.1 unless --netplay-bind=0.0.0.0 "
-                            "asks for the network (the OS firewall may then ask to allow this program).\n", g_join.c_str());
-            return false;
-        }
-        g_have_peer = true;
-        make_socket(0);
-        g_net_run = true;
-        std::thread(net_thread).detach();
-        fprintf(stderr, "[netplay] joining %s\n", g_join.c_str());
-        Writer hello(HELLO);
-        hello.u32(kProtocol);
-        hello.u64(g_exe_digest);
-        hello.u64(g_disc_digest);
-        hello.str(checks_text());
-        std::unique_lock<std::mutex> lk(g_m);
-        while (!g_welcomed && g_reject.empty()) {
-            if (Clock::now() > deadline) { fprintf(stderr, "[netplay] no answer from %s in %d s\n", g_join.c_str(), timeout_s); return false; }
-            lk.unlock();
-            send(hello);
-            lk.lock();
-            g_cv.wait_for(lk, std::chrono::milliseconds(100));
-        }
-        if (!g_reject.empty()) {
-            fprintf(stderr, "[netplay] the host refused: %s\n", g_reject.c_str());
-            lk.unlock();
-            stop(kExitRefused);
-        }
-        while (!g_card_done) {
-            if (Clock::now() > deadline) { fprintf(stderr, "[netplay] the memory card did not arrive\n"); return false; }
-            lk.unlock();
-            lk.lock();
-            if (g_card_got == 0) {  // the welcome may come again with the card behind it
-                lk.unlock();
-                send(hello);
-                lk.lock();
+        const size_t from = strlen(GCN_NETPLAY_CODE_PREFIX);
+        for (size_t k = from; k < code.size(); k++) {
+            if (code[k] == '-') continue;
+            for (const char* d = kCodeDigits; *d; d++) {
+                if (*d == code[k]) continue;
+                std::string typo = code;
+                typo[k] = *d;
+                checked++;
+                if (read_code(typo, hp, why)) { fprintf(stderr, "[netplay code test] typo %s read as %s\n", typo.c_str(), hp.c_str()); fails++; }
             }
-            g_cv.wait_for(lk, std::chrono::milliseconds(100));
+            size_t next = k + 1;
+            if (next < code.size() && code[next] == '-') next++;
+            if (next < code.size() && code[next] != code[k]) {
+                std::string swap = code;
+                std::swap(swap[k], swap[next]);
+                checked++;
+                if (read_code(swap, hp, why)) { fprintf(stderr, "[netplay code test] swap %s read as %s\n", swap.c_str(), hp.c_str()); fails++; }
+            }
         }
-        if (!write_whole(scratch_card, g_card)) { fprintf(stderr, "[netplay] cannot write %s\n", scratch_card.c_str()); return false; }
-        fprintf(stderr, "[netplay] joined: player 2, input delay %d ticks (%.1f ms), the host's memory card (%u bytes)\n",
-                g_delay, g_delay * 1000.0 / 120, g_card_size);
     }
-    rtc_set_base((time_t)g_epoch);
-    // The clock's catch-up jumps depend on the host's speed; in lockstep they would part the two.
-    clock_set_catchup(false);
-    g_local_last = g_remote_contig = g_peer_ack = (uint32_t)g_delay;
-    for (int c = 0; c < 2; c++) g_latched[c].connected = true;  // the players' channels; the rest are empty
-    return true;
+    std::string hp, why;
+    for (const char* bad : {"GC-0BCD-EFGH", "GC-ABCD-EFG", "GC-ABCD-EFGH-JKMN", "", "?"}) {
+        checked++;
+        if (read_code(bad, hp, why)) { fprintf(stderr, "[netplay code test] %s was taken\n", bad); fails++; }
+    }
+    in_addr ex{};
+    inet_pton(AF_INET, "203.0.113.5", &ex);
+    fprintf(stderr, "[netplay code test] e.g. 203.0.113.5:%u is %s, port 7001 %s\n", kCodePort,
+            make_code(ex, kCodePort).c_str(), make_code(ex, 7001).c_str());
+    fprintf(stderr, "[netplay code test] %s: 20000 codes, %u typos and bad codes, %u taken\n",
+            fails ? "FAILED" : "passed", checked, fails);
+    return fails ? 1 : 0;
+}
+
+int run_test() {
+    if (g_fuzz_packets) return fuzz();
+    if (g_portmap_test) return portmap_test();
+    if (g_code_test) return code_test();
+    if (!g_digest_image.empty()) {
+        uint64_t d;
+        std::string why;
+        if (!disc_content_digest(g_digest_image, d, why)) { fprintf(stderr, "%s: %s\n", g_digest_image.c_str(), why.c_str()); return 1; }
+        printf("%016llx %s\n", (unsigned long long)d, g_digest_image.c_str());
+        return 0;
+    }
+    return -1;
+}
+
+bool connect(const char* iso, const char* card, std::string& scratch_card, int timeout_s) {
+    static bool once = [] { atexit([] { release_router(); }); return true; }();
+    (void)once;
+    if (connect_inner(iso, card, scratch_card, timeout_s)) return true;
+    release_router();
+    return false;
 }
 
 bool check_boot() {
@@ -892,7 +1809,7 @@ bool check_boot() {
     g_have_own_boot = true;
     const auto deadline = Clock::now() + std::chrono::seconds(30);
     while (!g_have_peer_boot) {
-        if (Clock::now() > deadline) { fprintf(stderr, "[netplay] the other side did not finish loading\n"); return false; }
+        if (Clock::now() > deadline) { say("[netplay] the other side did not finish loading\n"); release_router(); return false; }
         lk.unlock();
         send_boot(false);
         lk.lock();
@@ -901,21 +1818,49 @@ bool check_boot() {
     lk.unlock();
     send_boot(true);
     if (g_peer_boot[1] != g_own_boot[1]) {
-        fprintf(stderr, "[netplay] the system fonts differ between the two players: both need the same Graphics > Text > "
-                        "System font (Console uses an IPL dump when there is one), and no GCN_FONT_DIR\n");
+        say("[netplay] the system fonts differ between the two players: both need the same Graphics > Text > "
+            "System font (Console uses an IPL dump when there is one), and no GCN_FONT_DIR\n");
+        release_router();
         return false;
     }
     if (g_peer_boot[0] != g_own_boot[0]) {
-        fprintf(stderr, "[netplay] guest memory differs between the two players after loading the game\n");
+        say("[netplay] guest memory differs between the two players after loading the game\n");
+        release_router();
         return false;
     }
     lk.lock();
     g_last_heard = Clock::now();
+    g_active_since = Clock::now();
     lk.unlock();
     g_active = true;
-    fprintf(stderr, "[netplay] both loaded the same state; playing as player %d of 2 on local port %d's controller\n",
-            player() + 1, g_local_port + 1);
+    say("[netplay] both loaded the same state; playing as player %d of 2 on local port %d's controller\n",
+        player() + 1, g_local_port + 1);
     return true;
+}
+
+// Shared catch-up jumps. Netplay turns the pacer's own jumps off: when they come depends on
+// each PC's speed, and one side's jump would change its guest alone. Without them a PC too
+// slow for a heavy scene drops behind real time and, past 100 ms, gives that time up.
+// Instead each side sends, with its input for tick T, how far its guest clock is behind its
+// host clock. At tick T both sides have both numbers, so both make the same choice: jump by
+// the smaller lag, less the jumps made since the numbers were measured (they already made
+// up that much), when at least kMinJumpMs is left. The smaller lag, since only a jump both
+// sides need is made: a side that is behind alone (it waited for a late packet) runs
+// unpaced until level, as before. In lockstep a slow side holds the other back within the
+// input delay, so a slow PC soon makes both lags grow. The jump is made at the next
+// clock_pace (clock_shared_jump) and recorded in the input log.
+constexpr uint32_t kMinJumpMs = 4;
+uint8_t g_jumped_ms[kRing];  // the shared jump made at each tick, by tick % kRing
+void shared_jump(uint32_t n, uint8_t lag_a, uint8_t lag_b) {
+    uint32_t since = 0;
+    for (uint32_t t = n - (uint32_t)g_delay; t != n; t++) since += g_jumped_ms[t % kRing];
+    const uint32_t lag = std::min(lag_a, lag_b);
+    const uint32_t ms = lag > since ? lag - since : 0;
+    g_jumped_ms[n % kRing] = ms >= kMinJumpMs ? (uint8_t)ms : 0;
+    if (ms < kMinJumpMs) return;
+    clock_shared_jump(ms);
+    g_shared_jumps++;
+    g_shared_jump_ms_total += ms;
 }
 
 void si_tick() {
@@ -923,32 +1868,42 @@ void si_tick() {
     const uint32_t n = ++g_tick;
     PadState mine = pad_live(g_local_port);
     mine.connected = true;  // the player's channel is plugged in whatever the local port says
+    mine.buttons &= kPadButtons;  // as the other side keeps it
     {
         std::lock_guard<std::mutex> lk(g_m);
         const uint32_t t = n + (uint32_t)g_delay;
-        g_local[t % kRing] = Slot{t, mine};
+        const int64_t behind = clock_behind_ns() / 1000000;
+        g_local[t % kRing] = Slot{t, mine, (uint8_t)std::clamp<int64_t>(behind, 0, kMaxLagMs)};
         g_local_last = t;
     }
     send_input();
     std::unique_lock<std::mutex> lk(g_m);
     if (g_remote_contig < n) {
         const auto t0 = Clock::now();
+        g_wait_since = t0;
+        g_waiting = true;
         auto next_say = t0 + std::chrono::seconds(2);
+        bool said_pause = false;
         while (g_remote_contig < n) {
             g_cv.wait_for(lk, std::chrono::milliseconds(2));
+            if (g_remote_paused && !said_pause) {
+                say("[netplay] player %d paused the game; waiting for them to resume\n", 2 - player());
+                said_pause = true;
+            }
             if (Clock::now() > next_say) {
-                fprintf(stderr, "[netplay] waiting for the other player (tick %u)\n", n);
+                if (!g_remote_paused) say("[netplay] waiting for the other player (tick %u)\n", n);
                 next_say += std::chrono::seconds(2);
             }
         }
+        g_waiting = false;
         const uint64_t us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count();
         g_waits++;
         g_wait_us += us;
         if (us > g_max_wait_us) g_max_wait_us = us;
         // Guest time stood still. A short wait is made up by the pacer running ahead until it
         // is level with the host's clock again, which the guest cannot see; after a long one
-        // (a load on the other side, a stall) it starts again from here instead of running
-        // the game fast for as long.
+        // (a load on the other side, a stall, a pause) it starts again from here instead of
+        // running the game fast for as long.
         if (us > 50000) clock_reanchor();
     }
     PadState neutral;
@@ -957,12 +1912,60 @@ void si_tick() {
     const PadState remote = n <= (uint32_t)g_delay ? neutral : g_remote[n % kRing].pad;
     g_latched[player()] = local;
     g_latched[1 - player()] = remote;
+    if (n > (uint32_t)g_delay) shared_jump(n, g_local[n % kRing].lag_ms, g_remote[n % kRing].lag_ms);
 }
 
 bool pad(int chan, PadState& out) {
     if (!g_active) return false;
     out = g_latched[chan & 3];
     return true;
+}
+
+void say_local_pause(bool was) {
+    const bool now = local_paused();
+    if (now != was && g_active) say(now ? "[netplay] you paused the game for both players\n" : "[netplay] you resumed the game\n");
+}
+void set_local_pause(bool on) {
+    const bool was = local_paused();
+    g_menu_paused = on;
+    say_local_pause(was);
+}
+bool remote_paused() { return g_active && g_remote_paused; }
+bool holding() {
+    if (!g_active) return false;
+    if (g_remote_paused) return true;
+    std::lock_guard<std::mutex> lk(g_m);
+    return g_waiting && Clock::now() - g_wait_since > std::chrono::milliseconds(200);
+}
+
+std::string banner(bool menu_open) {
+    if (!g_active) return "";
+    char b[256];
+    const int me = player() + 1, them = 2 - player();
+    std::lock_guard<std::mutex> lk(g_m);
+    const double silent_s = std::chrono::duration<double>(Clock::now() - g_last_heard).count();
+    std::string s;
+    if (g_remote_paused) {
+        snprintf(b, sizeof b, "Player %d paused the game. Only player %d can resume it.", them, them);
+        s = b;
+    } else if (local_paused()) {
+        snprintf(b, sizeof b, "You (player %d) paused the game for both players. Close the menu to resume.", me);
+        s = b;
+    } else if (g_waiting && Clock::now() - g_wait_since > std::chrono::milliseconds(1000)) {
+        snprintf(b, sizeof b, "Waiting for player %d...", them);
+        s = b;
+    }
+    if (silent_s > 3) {
+        snprintf(b, sizeof b, "%sNo packets from player %d for %.0f s.", s.empty() ? "" : "\n", them, silent_s);
+        s += b;
+    }
+    const bool fresh = Clock::now() - g_active_since < std::chrono::seconds(8);
+    if (menu_open || fresh || !s.empty()) {
+        snprintf(b, sizeof b, "%sOnline: player %d of 2, ping %.0f ms, input delay %d (%.0f ms)", s.empty() ? "" : "\n", me,
+                 g_rtt_ms < 0 ? g_handshake_rtt_ms : g_rtt_ms, g_delay, g_delay * 1000.0 / 120);
+        s += b;
+    }
+    return s;
 }
 
 void frame_end(uint32_t frame) {
@@ -976,9 +1979,26 @@ void frame_end(uint32_t frame) {
         const char* e = getenv("GCN_NETPLAY_DESYNC_AT");
         return e ? (uint32_t)strtoul(e, nullptr, 10) : 0u;
     }();
+    // GCN_NETPLAY_PAUSE_AT=<frame>:<seconds>: a test of the shared pause. This side pauses at
+    // the end of that frame for that long, as the menu would, and the other side must wait.
+    static const std::pair<uint32_t, double> pause_at = [] {
+        const char* e = getenv("GCN_NETPLAY_PAUSE_AT");
+        const char* c = e ? strchr(e, ':') : nullptr;
+        return std::make_pair(e ? (uint32_t)strtoul(e, nullptr, 10) : 0u, c ? atof(c + 1) : 0.0);
+    }();
+    if (g_active && pause_at.first && frame == pause_at.first) {
+        bool was = local_paused();
+        g_test_paused = true;
+        say_local_pause(was);
+        std::this_thread::sleep_for(std::chrono::duration<double>(std::clamp(pause_at.second, 0.0, 600.0)));
+        was = local_paused();
+        g_test_paused = false;
+        say_local_pause(was);
+        clock_reanchor();
+    }
     if (g_active && desync_at && frame == desync_at) {
         g_mem[RAM_SIZE / 2] ^= 0x5A;
-        fprintf(stderr, "[netplay] GCN_NETPLAY_DESYNC_AT: changed a byte of RAM at frame %u\n", frame);
+        say("[netplay] GCN_NETPLAY_DESYNC_AT: changed a byte of RAM at frame %u\n", frame);
     }
     if (g_active && frame % g_hash_every == 0) {
         std::vector<uint64_t> rb, ab;
@@ -996,7 +2016,7 @@ void frame_end(uint32_t frame) {
         compare_hashes();
     }
     if (exit_at && frame >= exit_at) {
-        fprintf(stderr, "[netplay] GCN_EXIT_AT_FRAME: stopping at the end of frame %u\n", frame);
+        say("[netplay] GCN_EXIT_AT_FRAME: stopping at the end of frame %u\n", frame);
         // Both sides stop at the same frame; the other may still want this side's last hash.
         if (g_active) send_input();
         shutdown();
@@ -1010,6 +2030,7 @@ void shutdown() {
     for (int i = 0; i < 3; i++) raw_send(w.buf, w.n);
     if (g_active) say_summary();
     g_active = false;
+    release_router();
 }
 
 }  // namespace netplay

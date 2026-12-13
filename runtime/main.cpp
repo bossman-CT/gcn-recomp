@@ -302,7 +302,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--list-controls")) return input_map_probe();
         else if (!strcmp(argv[i], "--list-settings")) return settings::list(stdout);
         else if (settings::parse_arg(argv[i])) {}  // --set=<key>=<value>, --settings=<path>
-        else if (netplay::parse_arg(argv[i])) {}   // --netplay-host/join/delay/pad (netplay.h)
+        else if (netplay::parse_arg(argv[i])) {}   // --netplay-host/join/online/delay/pad (netplay.h)
         else if (!strcmp(argv[i], "--test-ffb")) test_ffb = true;
         else if (!strncmp(argv[i], "--controls=", 11)) controls = argv[i] + 11;
         else if (!strcmp(argv[i], "--telemetry")) telemetry_to = "";
@@ -329,6 +329,7 @@ int main(int argc, char** argv) {
         else if (argv[i][0] != '-') iso = argv[i];
     }
     if (test_ffb) return input_map_test_ffb(controls);
+    if (const int rc = netplay::run_test(); rc >= 0) return rc;  // --netplay-fuzz, --netplay-portmap-test
     if (aspect && *aspect) {
         float w = 0.0f, h = 0.0f;
         const int n = sscanf(aspect, "%f:%f", &w, &h);

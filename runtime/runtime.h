@@ -94,6 +94,14 @@ void clock_set_catchup(bool on);
 // Starts pacing again from the present, as after a pause: guest time stood still while the
 // host's ran on, and the pacer would otherwise run the guest unpaced until level again.
 void clock_reanchor();
+// How far virtual time is behind the host's clock, in ns (negative when ahead); 0 off the
+// virtual clock. The pacer's own measure: what a catch-up jump would make up.
+int64_t clock_behind_ns();
+// A catch-up jump that two netplay sides chose together from the same inputs: `ms` of
+// virtual time skipped at the first clock_pace after the current back-edge count, which is
+// the same point in the guest on both sides. It goes into the input log like any jump, so a
+// replay makes it at the same count. Guest thread only.
+void clock_shared_jump(uint32_t ms);
 // Uncounted guest code (virtual clock only). Between begin and end, the guest's work costs
 // no virtual time and takes no interrupt: time reads see the moment the region began, no
 // event or interrupt is polled inside it, and at the end the back-edge count is put back to

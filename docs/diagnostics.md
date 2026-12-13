@@ -229,55 +229,123 @@ wants it, such as a desync check.
 Two players, each on their own instance, in delay-based lockstep (`runtime/netplay.h` has
 the design). Only pad inputs cross the network; both instances compute the same game.
 
-    host:   game --netplay-host=<port> [--netplay-delay=<ticks>] [--netplay-pad=<n>] [--netplay-bind=<address>]
-    joiner: game --netplay-join=<address>:<port> [--netplay-pad=<n>] [--netplay-bind=<address>]
+    host:   game --netplay-host=<port> [--netplay-online] [--netplay-public=<IPv4>] [--netplay-delay=<ticks>] [--netplay-pad=<n>]
+    joiner: game --netplay-join=<address>:<port> [--netplay-online] [--netplay-pad=<n>]
+            game --netplay-join=<code> [--netplay-pad=<n>]
 
 The host's player is player 1, the joiner's player 2. `--netplay-pad=<n>` (1 to 4, default
 1) is the local controller port the instance sends: on one PC with two controllers, the host
-takes port 1 and the joiner port 2, and each ignores the other's. `--netplay-delay` is the
-input delay in ticks of the SI's 120 Hz poll timer (default 2, 16.7 ms; 1 is enough on one
-PC). The host decides it; the joiner keeps it in the same range, 1 to 30.
+takes port 1 and the joiner port 2, and each ignores the other's. `<address>` is an IPv4
+address, a host name, or an IPv6 address in brackets (`[2001:db8::1]:7000`).
 
-Both sides bind their UDP socket to 127.0.0.1, so by default netplay works only between two
-instances on one PC. A socket bound to every address is a listening program to the OS
-firewall: on Windows it shows a "Windows Security Alert" window once for each new program
-path, and the user's answer stays as a firewall rule. `--netplay-bind=0.0.0.0` (or one local
-address) asks for the network on purpose, on both sides. A joiner given an address that is
-not on this PC, without `--netplay-bind`, stops with a message that says so.
+**The join code.** An online host that knows its public IPv4 address prints a code,
+`<PREFIX>-XXXX-XXXX` (the prefix is `gcn_add_game`'s `CODE_PREFIX`, default `GC`). It is that
+address with port 7000; another port makes it `<PREFIX>-XXXX-XXXX-XXX`. The characters are
+base-31 digits with no look-alikes (no 0, O, 1, I or L) and a check character: one wrong
+character, two neighbours swapped or a wrong length is refused before anything is sent, with
+a message that says to check the code with the host. Case, dashes and the prefix do not
+matter. The code is made and read on the two PCs alone; no server is asked. It is not
+secret: it is the host's address. A code implies `--netplay-online`. The public address comes
+from the router's UPnP or NAT-PMP answer, or from `--netplay-public=<IPv4>`; without either,
+the host is told to look it up (the router's status page) and give it to `--netplay-public`.
+There is no IPv6 code. `--netplay-code-test` checks 20,000 codes, every one-character typo
+and every swap of neighbours, and exits 0 when all pass.
 
-The handshake refuses, with a message naming what differs: another protocol version, another
-executable (the build must be the same file), another disc image (compared by a digest of
-the whole file, kept in `saves/netplay/disc.txt`, so also the same format), or a check a
-game added with `netplay::add_check` (a host setting its hooks let the guest see). The host
-then sends its start time for the RTC, the input delay, its `AffectsGuest` settings and its
-memory card. Both play on a scratch copy of that card (`saves/netplay/memcard_p1.raw` and
-`_p2.raw`): saves made during a session are thrown away. After loading, both compare a hash
-of guest memory and of the system fonts. During a session the guest's settings stay as they
-started (a change waits for the session's end), and the clock's catch-up jumps are off.
+**The input delay.** After the card, the host sends 20 pings, 25 ms apart, and picks the
+delay in ticks of the SI's 120 Hz poll timer from the round trips: half the median trip,
+plus half the gap from the median to the slowest tenth, plus 6 ms, rounded up to whole
+ticks and kept from 1 to 30. On one PC that is 1 tick. `--netplay-delay=<ticks>` on the host
+sets it instead. Both sides print `ping <ms>; input delay <n> ticks`, and the window shows
+it for the first seconds and whenever the menu is open.
 
-At each SI tick the instance sends its pad for the tick `delay` ahead and waits for the
-other's for this tick; the pad registers then return the latched pads until the next tick.
-A wait stops guest time; after one longer than 50 ms the pacer starts again from the present
-(`clock_reanchor`) instead of running ahead to make it up. Every 60 submitted frames
+**The network.** Both sides bind their UDP socket to 127.0.0.1 by default, so a session on
+one PC opens nothing to the network. A socket bound to every address is a listening program
+to the OS firewall: on Windows it shows a "Windows Security Alert" window once for each new
+program path, and the answer stays as a firewall rule. `--netplay-online` asks for the
+network on purpose: the instance first prints what the firewall will ask and why (in full the
+first time, `saves/netplay/firewall-notice.txt` remembers), then binds to every address (one
+socket for IPv4 and IPv6 where the PC has IPv6). On the host it also asks the router to
+forward the UDP port (`runtime/portmap.h`: UPnP IGD, then NAT-PMP) and prints the join
+code to give the joiner, or, when the router does not answer, which UDP port to forward
+by hand and to which address on the local network. The mapping is removed when the game
+closes, and its lease is 2 hours, so one left by a crash expires. `--netplay-no-portmap`
+skips the router. `--netplay-bind=<address>` binds to that one local address instead, with
+no router mapping. A joiner given an address that is not on this PC without
+`--netplay-online` stops with a message that says so.
+
+**The handshake** refuses, with a message naming what differs: another protocol version,
+another build ID (both versions named), another disc, or a check a game added with
+`netplay::add_check` (a host setting its hooks let the guest see).
+
+- The build ID is made at build time by `tools/build_id.py`: a hash of the runtime, the
+  recompiler, `CMakeLists.txt` and the game's tables, symbols, sources and top
+  `CMakeLists.txt`, with the architecture, line ends made LF. The same source gives the same
+  ID with any compiler, from a clone or a release ZIP. The handshake says when the two
+  compilers or systems differ, and does not refuse. `netplay.h` says why that is safe.
+- The disc digest covers what the game can read: the header, the apploader, `main.dol`, the
+  file table and every file in it, at their places. A `.iso`, a `.ciso` and a trimmed image
+  of one disc match. It is kept in `saves/netplay/disc-content.txt` by the image's path, size
+  and time, so only the first session reads the whole image.
+
+The host then sends its start time for the RTC, its `AffectsGuest` settings and its memory
+card. Both play on a scratch copy of that card (`saves/netplay/memcard_p1.raw` and `_p2.raw`):
+saves made during a session are thrown away. After loading, both compare a hash of guest
+memory and of the system fonts. During a session the guest's settings stay as they started
+(a change waits for the session's end), and the clock's own catch-up jumps are off: when
+they come depends on each PC's speed. Shared jumps take their place. With its input for
+tick T, each side sends how far its guest clock is behind its host clock (`clock_behind_ns`,
+0 to 100 ms). At tick T both sides have both numbers and make the same choice: a jump by the
+smaller lag, less the shared jumps made since the numbers were measured, when 4 ms or more
+is left (`shared_jump` in `netplay.cpp`). The jump is made at the first `clock_pace` after
+that tick (`clock_shared_jump`), the same back-edge count on both sides, and goes into the
+input log like any jump. The summary line counts them.
+
+**The other player is not trusted.** Every field of every packet is checked: a packet over
+1400 bytes, a string over 1000, a card of the wrong size, a start time outside 2000 to 2100,
+a delay outside 1 to 30 or an input count over 100 is dropped or refused; buttons a pad does
+not have are cleared; text is printed as printable ASCII only; inputs are taken only within
+the ring of ticks still to play. From the host's settings the joiner takes only the keys its
+own build marks `AffectsGuest`, each clamped to its range. Hellos from strangers are answered
+at most five times a second, and a repeated hello at most every 100 ms.
+`--netplay-fuzz=<packets>[:<seed>]` tests the parser: it feeds random, mutated and truncated
+packets as both sides and at each step of a session, checks every bound after each, and
+exits 0 when all held. It needs no disc and opens no socket.
+
+**In play.** At each SI tick the instance sends its pad for the tick `delay` ahead and waits
+for the other's for this tick; the pad registers then return the latched pads until the next
+tick. A wait stops guest time; after one longer than 50 ms the pacer starts again from the
+present (`clock_reanchor`) instead of running ahead to make it up. Every 60 submitted frames
 (`GCN_NETPLAY_HASH_EVERY`) both hash guest state and compare: on a difference both stop
 with `desync at frame N` and the 1 MB blocks that differ. Each side's input log holds every
 channel and replays the match exactly, so a desync is found offline with the state hash and
 `GCN_RAM_DUMP_AT`. Input logs default to `saves/inputs/<stamp>-p1` and `-p2`.
 
-Exit codes: 0 normal (also when the other player leaves), 3 desync, 4 the other player
-stopped answering for 20 s, 5 the host refused.
+**The pause.** The menu's pause (while it holds the game) goes to the other side in every
+input packet. Both guests stay paused while either player's pause is on, each side can end
+only its own, and both windows say who paused. While a pause is on, no one is timed out.
 
-To test a bad network on one PC:
+Exit codes: 0 normal (also when the other player leaves), 3 desync, 4 the other player
+stopped answering for 20 s (not while paused), 5 the host refused.
+
+To test without a network or a second PC:
 
 | Variable | Effect |
 |---|---|
 | `GCN_NETPLAY_DROP=<percent>` | drops that share of this side's outgoing packets, handshake included |
 | `GCN_NETPLAY_LAG=<ms>[:<jitter>]` | holds each outgoing packet that long, plus up to `<jitter>` ms at random, so packets can overtake each other |
 | `GCN_NETPLAY_DESYNC_AT=<frame>` | changes one byte of main RAM on this side at that frame: a test of the desync check |
+| `GCN_NETPLAY_PAUSE_AT=<frame>:<seconds>` | pauses this side at the end of that frame for that long, as the menu would: a test of the shared pause |
 | `GCN_EXIT_AT_FRAME=<n>` | stops cleanly at the end of submitted frame n, netplay or not: give both sides the same n |
+| `GCN_PORTMAP_SSDP=<ip>:<port>`, `GCN_PORTMAP_GATEWAY=<ip>[:<port>]`, `GCN_PORTMAP_ONLY=upnp\|natpmp` | send the router's UPnP search and NAT-PMP requests elsewhere, and try only one: a fake router on 127.0.0.1 |
+
+`python tools/fake_router.py <game>` runs `--netplay-portmap-test=<port>` against a fake router
+on 127.0.0.1 (UPnP with plain and chunked answers and with permanent leases only, NAT-PMP,
+NAT-PMP with another external port, and no router), and checks that each mapping was made
+and then removed. No real router is asked anything.
 
 The summary line at the end says how many ticks ran, how many hashes were compared, the
-packets sent and dropped, and how often and how long the instance waited for the other.
+packets sent, dropped and ignored as damaged, how often and how long the instance waited for
+the other, and the round trip.
 
 ## Frame dumps
 
@@ -574,7 +642,7 @@ back-edge count it was made at, and a replay makes exactly the recorded jumps at
 those counts and none of its own, so a replay stays exact; a log with none replays as
 before. A host more than 100 ms behind is re-anchored rather than caught up (a load, a
 shader build). `GCN_CATCHUP=0` keeps the slow-motion behaviour; `GCN_CLOCKLOG` counts the
-jumps and their total.
+jumps and the re-anchors, each with the time it made up or gave up.
 
 **A jump is not a dropped frame.** The guest waits in real time at the end of a frame for
 the stages after it (`kFeMaxFrames`), and virtual time does not move while it waits, so a

@@ -4,11 +4,27 @@
 // fed the same inputs at the same instants of guest time, so both compute the same game (the
 // virtual clock in runtime.h makes the guest's timeline a function of its own execution).
 //
-//   host:   --netplay-host=<port> [--netplay-delay=<ticks>] [--netplay-pad=<n>] [--netplay-bind=<a>]
-//   joiner: --netplay-join=<address>:<port> [--netplay-pad=<n>] [--netplay-bind=<a>]
+//   host:   --netplay-host=<port> [--netplay-online] [--netplay-public=<IPv4>] [--netplay-delay=<ticks>]
+//           [--netplay-pad=<n>]
+//   joiner: --netplay-join=<address>:<port> [--netplay-online] [--netplay-pad=<n>]
+//           --netplay-join=<code> [--netplay-pad=<n>]
 //
-// The socket binds to 127.0.0.1 unless --netplay-bind names another local address
-// (0.0.0.0 for every one): only a socket open to the network makes the OS firewall ask.
+// <address> is an IPv4 address, a host name, or an IPv6 address in brackets ([2001:db8::1]:7000).
+// <code> is a join code (PREFIX-XXXX-XXXX, the prefix from gcn_add_game's CODE_PREFIX): the
+// host's public IPv4 address and port, in base 31 with no look-alike characters and with a
+// check character, so a typo is refused before anything is sent. The host prints it when it
+// knows its public address: from the router (UPnP or NAT-PMP) or from --netplay-public. The
+// code is made and read here alone; no server is asked. It is not secret: it is the host's
+// address. A code always means the internet, so it implies --netplay-online.
+//
+// The socket binds to 127.0.0.1, so a session on one PC opens nothing to the network. Only
+// --netplay-online binds to every address (IPv4 and IPv6 on one socket where the PC has
+// IPv6), since only a socket open to the network makes the OS firewall ask; the player is
+// told what the firewall will ask, and why, before the socket opens. On the host,
+// --netplay-online also asks the router to forward the port (portmap.h: UPnP, then NAT-PMP;
+// --netplay-no-portmap skips it), prints the join code to give the joiner, or which port to
+// forward by hand, and takes the mapping away on the way out. --netplay-bind=<a>
+// binds to one local address instead (for a LAN, with no router mapping).
 //
 // The host's player is player 1 (the game's first channel), the joiner's player 2. Each
 // instance sends only the pad of its own local port <n> (1 to 4, default 1): with several
@@ -17,12 +33,28 @@
 // The steps, in order:
 //
 //   1. connect(), before the boot loader: the joiner says hello with the protocol version,
-//      a digest of its executable, a digest of its disc image and its checks (add_check);
-//      the host compares them and refuses with a message naming the first that differs,
-//      or answers with the session: its start time (for the RTC), the input delay, the
-//      values of its settings the guest reads (settings.h, AffectsGuest) and its memory
-//      card. Both play on a scratch copy of the host's card (saves/netplay/), so what the
-//      game saves during a session is thrown away and the real card is never touched.
+//      the build ID, a digest of its disc's content and its checks (add_check); the host
+//      compares them and refuses with a message naming the first that differs, or answers
+//      with the session: its start time (for the RTC), the values of its settings the guest
+//      reads (settings.h, AffectsGuest) and its memory card. Both play on a scratch copy of
+//      the host's card (saves/netplay/), so what the game saves during a session is thrown
+//      away and the real card is never touched. Then the host measures the round trip
+//      (20 pings) and picks the input delay from it, unless --netplay-delay gave one, and
+//      tells the joiner (START).
+//
+//      The build ID (tools/build_id.py, made at build time) is a hash of the source: the
+//      runtime, the recompiler, and the game's tables, symbols and sources. Two players
+//      build from their own discs, so their executables differ, but the same source gives
+//      the same ID with any compiler. A different compiler is safe because the generated
+//      code is built with -ffp-contract=off and no fast-math, so every floating-point
+//      operation is one IEEE operation that rounds the same on any x86-64 compiler; the
+//      handshake still says when the two compilers or systems differ, since a host C
+//      library's maths (pow) can differ, and the state hashes stop a match that parts.
+//      The ID includes the architecture: x86-64 and ARM64 never play each other.
+//
+//      The disc digest covers what the game can read: the header, the apploader, main.dol,
+//      the file table and every file in it, at their places. So a .iso, a .ciso and a trimmed
+//      image of one disc match, and another revision does not.
 //   2. check_boot(), after the boot loader, before the guest's first instruction: both
 //      compare a hash of guest memory and of the system fonts, which the loader read.
 //   3. Then the guest runs. The SI's 120 Hz poll timer is the input clock. At its tick T
@@ -37,8 +69,13 @@
 //      different hashes for one frame stop both instances with "desync at frame N" and the
 //      blocks that differ. The input log of either side then replays the match exactly.
 //
-// Packets are UDP, one per tick and again while waiting, each carrying every input the
-// other side has not acknowledged, so a lost packet is covered by the next. Two variables
+// Packets are UDP, one per tick and again every 4 ms, each carrying every input the other
+// side has not acknowledged, so a lost packet is covered by the next. Each also carries the
+// sender's pause (the menu) and clock, for the live round trip. The other player may be
+// anyone on the internet, so every field of every packet is checked before use: lengths,
+// ranges, the card's size, the delay, the start time; buttons that do not exist are cleared,
+// text is printed only as printable ASCII, and from the host's settings the joiner takes only
+// its own AffectsGuest keys, each clamped to its range (settings.cpp). Two variables
 // test a bad network: GCN_NETPLAY_DROP=<percent> drops that share of outgoing packets, and
 // GCN_NETPLAY_LAG=<ms>[:<jitter ms>] holds each one back that long. See docs/diagnostics.md.
 #pragma once
@@ -50,6 +87,18 @@ namespace netplay {
 
 // The command line's netplay switches. Returns whether `arg` was one.
 bool parse_arg(const char* arg);
+// Test switches, run instead of the game (main.cpp), with no disc and no network:
+//   --netplay-fuzz=<packets>[:<seed>]  feeds random, mutated and truncated packets to the
+//       packet parser, as both sides and at each step of a session, and checks every bound
+//       after each one. Exit code 0 when all held.
+//   --netplay-portmap-test=<port>  maps the UDP port on the router and removes it again
+//       (portmap.h; with GCN_PORTMAP_SSDP / GCN_PORTMAP_GATEWAY a fake router on 127.0.0.1,
+//       as tools/fake_router.py runs it). Exit code 0 when mapped and removed.
+//   --netplay-code-test            checks that join codes read back and that typos are refused
+//   --netplay-disc-digest=<image>  prints the digest of the disc's content that the handshake
+//       compares, so two players can check their images match before a session.
+// Returns the exit code, or -1 when none was asked for.
+int run_test();
 // Whether a session was asked for on the command line, or is under way.
 bool wanted();
 bool active();
@@ -81,8 +130,23 @@ bool pad(int chan, PadState& out);
 // The guest's frame boundary (gx/fifo.cpp, gx/xf.cpp): the state hashes. Also
 // GCN_EXIT_AT_FRAME=<n>, netplay or not: a clean exit at the end of submitted frame n.
 void frame_end(uint32_t frame);
-// The frontend is closing: tells the other side, which then stops too.
+// The frontend is closing: tells the other side, which then stops too, and takes the
+// router's mapping away.
 void shutdown();
+
+// The pause. The frontend's own (the menu, while it holds the game) goes to the other side
+// in every packet. The guest pauses while either side's is on; each side can end only its
+// own. While a pause is on, no one is timed out.
+void set_local_pause(bool on);
+// Whether the other player has paused: the frontend then holds the guest too.
+bool remote_paused();
+// Whether the guest is held for the other player now (their pause, or a wait of more than
+// 200 ms): the frontend then shows its last frame again, with the banner, as no new one comes.
+bool holding();
+// Text for the frontend to show over the game, empty when there is nothing to say: who
+// paused, a wait for the other player, a silent network, and (for the first seconds of a
+// session, and always with the menu open) the player, the round trip and the input delay.
+std::string banner(bool menu_open);
 
 // The values of the guest's settings the host sent, as "key=value" lines. Empty on the
 // host, which uses its own. settings.cpp applies them at start_guest.

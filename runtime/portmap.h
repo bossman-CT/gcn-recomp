@@ -1,0 +1,50 @@
+// Port mapping on the home router, for a netplay host on the internet (netplay.h).
+//
+// A host behind a router's NAT can only be reached when the router forwards the host's UDP
+// port to it. Many routers let a program ask for that: UPnP IGD (an SSDP search on the
+// local network, then SOAP over HTTP to the router's WANIPConnection or WANPPPConnection
+// service) and NAT-PMP (RFC 6886, UDP to the default gateway's port 5351; PCP routers
+// mostly answer it too). add_udp() tries UPnP, then NAT-PMP. On success the router also
+// says the public address, which the host gives the joiner.
+//
+// Only a session that asked for online play calls this. remove() takes the mapping away
+// again; netplay calls it on every way out. The lease is limited too (kLeaseS), so a
+// mapping left by a crash expires on a router that honours leases.
+//
+// Test switches, so the code can run against a fake router on 127.0.0.1 (tools/fake_router.py)
+// and never touch a real one:
+//   GCN_PORTMAP_SSDP=<ip>:<port>     send the SSDP search there, not to 239.255.255.250:1900
+//   GCN_PORTMAP_GATEWAY=<ip>[:<port>] NAT-PMP's gateway, not the default route's (port 5351)
+//   GCN_PORTMAP_ONLY=upnp|natpmp     try only one of the two
+// With a 127.x target the sockets bind to 127.0.0.1, so a test opens nothing to the network.
+#pragma once
+#include <cstdint>
+#include <string>
+
+namespace portmap {
+
+constexpr int kLeaseS = 7200;
+
+struct Result {
+    bool mapped = false;
+    std::string method;        // "UPnP" or "NAT-PMP"
+    std::string external_ip;   // the router's public address, when it said
+    uint16_t external_port = 0;
+    std::string local_ip;      // this PC's address on the router's network, when known
+    std::string error;         // why nothing was mapped, for the host's message
+};
+
+// Asks the router to forward UDP `port` (the same port outside) to this PC. Blocks for a
+// few seconds at most.
+Result add_udp(uint16_t port, const char* description);
+// Takes away the mapping add_udp made. Safe to call more than once, from any thread.
+void remove();
+
+// This PC's address on the way to the internet (a UDP socket's address after connect(),
+// which sends nothing). Empty when it has none.
+std::string local_address();
+// Whether an IPv4 address is private, shared (carrier-grade NAT, 100.64/10) or loopback:
+// a router whose public address is one of these is itself behind another NAT.
+bool is_private_ipv4(const std::string& ip);
+
+}  // namespace portmap

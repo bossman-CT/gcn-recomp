@@ -7,6 +7,7 @@
 #include "platform.h"
 #include "input_log.h"
 #include "input_ports.h"
+#include "netplay.h"
 #include "update.h"
 #include "gx/gl.h"
 #include "gx/render_gl.h"
@@ -85,9 +86,13 @@ void request_quit() { g_quit = true; }
 // A question always holds the game's pad, whatever the menu's own setting.
 static bool captures_input() { return g_open && (!s_keep_input || g_asking); }
 
-// The guest and its sound paused exactly while the menu is open with pausing on.
+// The guest and its sound paused exactly while the menu is open with pausing on, or, in
+// netplay, while the other player has paused: the menu's pause goes to the other side too,
+// and each side can end only its own (netplay.h).
 static void sync_pause() {
-    const bool want = captures_input() && s_pause;
+    const bool mine = captures_input() && s_pause;
+    if (netplay::active()) netplay::set_local_pause(mine);
+    const bool want = mine || netplay::remote_paused();
     if (want == g_paused) return;
     g_paused = want;
     guest_pause(want);
@@ -613,6 +618,24 @@ void toast(const char* text, uint32_t ms) {
     g_toast_until = SDL_GetTicks() + ms;
 }
 static bool toast_showing() { return !g_toast.empty() && (int32_t)(g_toast_until - SDL_GetTicks()) > 0; }
+
+// Netplay's line at the bottom of the screen: who paused, the ping and the delay (netplay.h).
+static std::string g_netplay_banner;
+static bool netplay_banner_showing() {
+    g_netplay_banner = netplay::banner(g_open);
+    return !g_netplay_banner.empty();
+}
+static void draw_netplay_banner() {
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    const float pad = ImGui::GetStyle().WindowPadding.y;
+    ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y - pad * 2), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.8f);
+    ImGui::Begin("##netplay", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextUnformatted(g_netplay_banner.c_str());
+    ImGui::End();
+}
 static void draw_toast() {
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     const float pad = ImGui::GetStyle().WindowPadding.y;
@@ -717,7 +740,8 @@ static void render(int w, int h) {
     if (!g_open)
         for (auto text : menu::hints())
             if ((game_hint = text())) break;
-    if (!g_open && !hint_showing() && !game_hint && !toast_showing() && !notice_showing()) return;
+    const bool banner = netplay_banner_showing();
+    if (!g_open && !hint_showing() && !game_hint && !toast_showing() && !notice_showing() && !banner) return;
     // The backend makes its GL objects in its first NewFrame; the font atlas is rebuilt
     // after that, so there is one texture for it.
     ImGui_ImplOpenGL3_NewFrame();
@@ -738,6 +762,7 @@ static void render(int w, int h) {
         if (game_hint) draw_game_hint(game_hint);
     }
     if (toast_showing()) draw_toast();
+    if (banner) draw_netplay_banner();
     ImGui::Render();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -788,19 +813,24 @@ static void frame_common() {
 void draw(int w, int h) {
     if (!g_ready) return;
     frame_common();
-    if (g_open) capture_frozen(w, h);
+    // In netplay every frame is kept: the other player's pause holds the game here without
+    // the menu, and the frame is shown again under the banner.
+    if (g_open || netplay::active()) capture_frozen(w, h);
     render(w, h);
     g_last_redraw = SDL_GetTicks();
 }
 
 bool redraw(int w, int h) {
-    if (!g_ready || !g_open) return false;
+    // In netplay the pause can end with the menu closed (the other player's), and no frame
+    // comes while it holds the game: frame_common() below must still run to end it.
+    if (!g_ready || (!g_open && !netplay::active())) return false;
     // A paused game sends no frames; about 60 a second is plenty for the menu.
     const uint32_t now = SDL_GetTicks();
     if (now - g_last_redraw < 16) return false;
     g_last_redraw = now;
     frame_common();
-    if (!g_open) return false;
+    // Not while the game runs: a frame shown again between the game's own would judder.
+    if (!g_open && !netplay::holding()) return false;
     show_frozen(0, w, h);
     render(w, h);
     return true;

@@ -682,6 +682,8 @@ void irq_request() { g_vlimit = 0; }
 // nothing but clock. On the host clock, give the CPU up for a moment instead of spinning.
 static uint64_t g_vskipped;
 static uint64_t g_jumps, g_jump_edges;   // the clock's catch-up jumps; see clock_pace
+static uint64_t g_forgives;                // clock_pace's re-anchors after falling too far behind
+static int64_t g_forgiven_ns;              // and the time they dropped
 extern "C" void idle_hint(CPU* c) {
     if (g_virtual_clock) {
         uint64_t limit = g_vlimit, cur = g_vcount;
@@ -722,11 +724,12 @@ static void clock_log() {
     next_at = vt + TB_FREQ;
     const uint64_t audio = g_aid_frames_delivered;
     uint64_t edges = g_vcount - g_vskipped, frames = gx_frames_submitted(), host = host_ns();
-    fprintf(stderr, "[clock] virtual %6.1fs host %6.1fs  frames %u (+%u)  work edges/frame %.0fk (%.0f%% of a field)  jumps %u (%.0f ms)\n",
+    fprintf(stderr, "[clock] virtual %6.1fs host %7.2fs  frames %u (+%u)  work edges/frame %.0fk (%.0f%% of a field)  jumps %u (%.0f ms)  re-anchors %u (%.0f ms)\n",
             (double)vt / TB_FREQ, (double)host / 1e9, (unsigned)frames, (unsigned)(frames - last_frames),
             frames > last_frames ? (double)(edges - last_edges) / (frames - last_frames) / 1000.0 : 0.0,
             frames > last_frames ? (double)(edges - last_edges) / (frames - last_frames) * g_ticks_per_edge * 100.0 / (TB_FREQ / 59.94) : 0.0,
-            (unsigned)g_jumps, (double)g_jump_edges * g_ticks_per_edge * 1000.0 / TB_FREQ);
+            (unsigned)g_jumps, (double)g_jump_edges * g_ticks_per_edge * 1000.0 / TB_FREQ, (unsigned)g_forgives,
+            g_forgiven_ns / 1e6);
     // The sound the AI DMA delivered in that second, which should be its sample rate.
     fprintf(stderr, "[clock] audio %llu frames\n", (unsigned long long)(audio - last_audio));
     last_edges = edges; last_frames = frames; last_audio = audio;
@@ -750,6 +753,21 @@ static bool g_catchup = !(getenv("GCN_CATCHUP") && atoi(getenv("GCN_CATCHUP")) =
 void clock_set_catchup(bool on) { g_catchup = on; }
 static constexpr int64_t kCatchupNs = 4000000;
 static constexpr int64_t kForgiveNs = 100000000;
+
+// A shared jump (clock_shared_jump), waiting for the next clock_pace past this count.
+static uint32_t g_shared_jump_ms;
+static uint64_t g_shared_jump_after;
+void clock_shared_jump(uint32_t ms) {
+    if (!g_virtual_clock || !ms) return;
+    g_shared_jump_ms += ms;
+    g_shared_jump_after = g_vcount;
+}
+
+int64_t clock_behind_ns() {
+    if (!g_virtual_clock || g_time_scale <= 0) return 0;
+    const int64_t virt_ns = (int64_t)((double)now_ticks() * (1e9 / TB_FREQ) / g_time_scale);
+    return (int64_t)host_ns() + g_pace_offset_ns - virt_ns;
+}
 
 static void clock_jump(uint64_t edges) {
     g_vcount += edges;
@@ -776,6 +794,15 @@ void clock_pace() {
     clock_log();
     if (!g_virtual_clock) return;
     if (const uint64_t edges = input_replay_take_jump(g_vcount)) clock_jump(edges);
+    if (g_shared_jump_ms && g_vcount > g_shared_jump_after) {
+        // A jump both netplay sides chose (clock_shared_jump). Integer arithmetic, so both
+        // turn the same milliseconds into the same back-edge count.
+        const uint64_t ticks = (uint64_t)g_shared_jump_ms * (TB_FREQ / 1000);
+        const uint64_t edges = (ticks + g_ticks_per_edge - 1) / g_ticks_per_edge;
+        g_shared_jump_ms = 0;
+        input_log_jump(g_vcount, edges);
+        clock_jump(edges);
+    }
     if (g_fast_until_ticks && now_ticks() >= g_fast_until_ticks) {
         g_fast_until_ticks = 0;
         clock_set_scale(1.0);
@@ -795,6 +822,8 @@ void clock_pace() {
         std::this_thread::sleep_for(std::chrono::nanoseconds(ahead));
     } else if (ahead < -kForgiveNs) {
         g_pace_offset_ns += ahead;  // too far behind: re-anchor
+        g_forgives++;
+        g_forgiven_ns -= ahead;
     } else if (ahead < -kCatchupNs && g_catchup && !input_replay_active()) {
         const double ticks = (double)-ahead * (TB_FREQ / 1e9) * g_time_scale;
         const uint64_t edges = (uint64_t)((ticks + g_ticks_per_edge - 1) / g_ticks_per_edge);

@@ -218,15 +218,23 @@ endmacro()
 #                              headset app (lib<target>.so, a NativeActivity that
 #                              tools/package-apk.ps1 packages) and <target>_egl, the
 #                              renderer headless on a device; see android/
+#   [CODE_PREFIX <letters>]    what a netplay join code starts with (default GC), as in
+#                              GC-XXXX-XXXX; 2 to 5 capital letters (runtime/netplay.h)
 #   [VISIONOS_BUNDLE_ID <id>]  On a visionOS build, the Vision Pro app <target>.app under
 #                              that bundle identifier; see visionos/. Signed for the team
 #                              in GCN_APPLE_TEAM.
 # )
 # The user's image may also be given as -DGAME_ISO=<path>.
 function(gcn_add_game)
-  cmake_parse_arguments(G "" "NAME;TITLE;LABEL;DISC_ID;DOL_SHA1;SYMBOLS;TABLES;FPS;IMAGE_DIR;ANDROID_PACKAGE;VISIONOS_BUNDLE_ID;DOL_FIXUP;REL_SYMBOLS;SHADER_KEYS" "SOURCES;RELS;REL_RUNTIME" ${ARGN})
+  cmake_parse_arguments(G "" "NAME;TITLE;LABEL;DISC_ID;DOL_SHA1;SYMBOLS;TABLES;FPS;IMAGE_DIR;ANDROID_PACKAGE;VISIONOS_BUNDLE_ID;DOL_FIXUP;REL_SYMBOLS;SHADER_KEYS;CODE_PREFIX" "SOURCES;RELS;REL_RUNTIME" ${ARGN})
   if(NOT G_LABEL)
     set(G_LABEL "${G_TITLE}")
+  endif()
+  if(NOT G_CODE_PREFIX)
+    set(G_CODE_PREFIX "GC")
+  endif()
+  if(NOT G_CODE_PREFIX MATCHES "^[A-Z][A-Z]([A-Z]?[A-Z]?[A-Z]?)$")
+    message(FATAL_ERROR "gcn_add_game: CODE_PREFIX must be 2 to 5 capital letters")
   endif()
   foreach(req NAME TITLE DISC_ID DOL_SHA1 SYMBOLS TABLES FPS)
     if(NOT G_${req})
@@ -390,6 +398,49 @@ function(gcn_add_game)
     endif()
   endif()
 
+  # ---- Build ID (netplay) ----
+  # An ID that is the same for the same source: netplay's handshake compares it, since two
+  # players build from their own discs, maybe with other compilers, so their executables
+  # differ. It covers everything that changes the generated code or what the guest does:
+  # the recompiler, the runtime, this file, and the game's tables, symbols, sources and
+  # top CMakeLists.txt, with the architecture. Asked again at every build
+  # (tools/build_id.py), written only when it changes. runtime/netplay.h says why a
+  # different compiler is safe.
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x64)$")
+    set(_gcn_arch x86_64)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|ARM64|aarch64)$")
+    set(_gcn_arch arm64)
+  else()
+    set(_gcn_arch ${CMAKE_SYSTEM_PROCESSOR})
+  endif()
+  set(_gcn_id_args --tree ${GCN_RECOMP_DIR}/runtime --tree ${GCN_RECOMP_DIR}/recomp
+      --file ${GCN_RECOMP_DIR}/CMakeLists.txt --file ${CMAKE_SOURCE_DIR}/CMakeLists.txt
+      --tree ${G_TABLES} --file ${G_SYMBOLS} --text dol=${G_DOL_SHA1} --text arch=${_gcn_arch})
+  if(G_REL_SYMBOLS)
+    list(APPEND _gcn_id_args --tree ${G_REL_SYMBOLS})
+  endif()
+  if(G_DOL_FIXUP)
+    list(APPEND _gcn_id_args --file ${G_DOL_FIXUP})
+  endif()
+  set(_gcn_src_dirs "")
+  foreach(_src ${G_SOURCES})
+    get_filename_component(_dir ${_src} DIRECTORY)
+    list(APPEND _gcn_src_dirs ${_dir})
+  endforeach()
+  list(REMOVE_DUPLICATES _gcn_src_dirs)
+  foreach(_dir ${_gcn_src_dirs})
+    list(APPEND _gcn_id_args --tree ${_dir})
+  endforeach()
+  set(_gcn_id_dir ${CMAKE_BINARY_DIR}/build_id)
+  add_custom_target(${G_NAME}_build_id
+    BYPRODUCTS ${_gcn_id_dir}/gcn_build_id.h
+    COMMAND ${Python3_EXECUTABLE} ${GCN_RECOMP_DIR}/tools/build_id.py --out ${_gcn_id_dir}/gcn_build_id.h
+            ${_gcn_id_args} --label ${G_LABEL}=${CMAKE_SOURCE_DIR} --label gcn-recomp=${GCN_RECOMP_DIR}
+            "--toolchain=${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}, ${CMAKE_SYSTEM_NAME} ${_gcn_arch}"
+            --code-prefix ${G_CODE_PREFIX}
+    VERBATIM)
+  include_directories(${_gcn_id_dir})
+
   # ---- Runtime ----
   file(GLOB_RECURSE RUNTIME_SOURCES CONFIGURE_DEPENDS ${RT}/*.cpp)
 
@@ -496,8 +547,9 @@ function(gcn_add_game)
     list(APPEND GCN_PLATFORM_LIBS "-framework OpenGL")
   elseif(WIN32)
     # opengl32 for the GL entry points, dbghelp to symbolize crash backtraces, ws2_32 for
-    # telemetry's socket, winhttp for the update check (update.cpp).
-    list(APPEND GCN_PLATFORM_LIBS opengl32 dbghelp ws2_32 winhttp winmm psapi)
+    # telemetry's and netplay's sockets, winhttp for the update check (update.cpp), iphlpapi for
+    # netplay's router (runtime/portmap.cpp).
+    list(APPEND GCN_PLATFORM_LIBS opengl32 dbghelp ws2_32 winhttp winmm psapi iphlpapi)
   else()
     find_package(OpenGL REQUIRED)
     list(APPEND GCN_PLATFORM_LIBS OpenGL::GL)
@@ -552,7 +604,7 @@ function(gcn_add_game)
     target_compile_options(${G_NAME}_bench PRIVATE ${GCN_RUNTIME_WARNINGS})
     target_compile_definitions(${G_NAME}_bench PRIVATE ${GCN_GAME_DEFS} ${GCN_ENTRY_DEFS})
     if(WIN32)
-      target_link_libraries(${G_NAME}_bench PRIVATE dbghelp ws2_32 winhttp winmm psapi)
+      target_link_libraries(${G_NAME}_bench PRIVATE dbghelp ws2_32 winhttp winmm psapi iphlpapi)
     endif()
   endif()
 
@@ -739,4 +791,11 @@ function(gcn_add_game)
   set(GCN_RUNTIME_WARNINGS ${GCN_RUNTIME_WARNINGS} PARENT_SCOPE)
   set(GCN_GAME_DEFS ${GCN_GAME_DEFS} ${GCN_ENTRY_DEFS} PARENT_SCOPE)
   set(GCN_GL_DEFS ${GCN_GL_DEFS} PARENT_SCOPE)
+
+  # Every target that compiles runtime/netplay.cpp needs the build ID first.
+  foreach(_t gcn_core ${G_NAME} ${G_NAME}_bench runtime_check ${G_NAME}_android ${G_NAME}_egl)
+    if(TARGET ${_t})
+      add_dependencies(${_t} ${G_NAME}_build_id)
+    endif()
+  endforeach()
 endfunction()
