@@ -268,7 +268,8 @@ socket for IPv4 and IPv6 where the PC has IPv6). On the host it also asks the ro
 forward the UDP port (`runtime/portmap.h`: UPnP IGD, then NAT-PMP) and prints the join
 code to give the joiner, or, when the router does not answer, which UDP port to forward
 by hand and to which address on the local network. The mapping is removed when the game
-closes, and its lease is 2 hours, so one left by a crash expires. `--netplay-no-portmap`
+closes, and its lease is 2 hours, so one left by a crash expires. The wait for player 2
+starts after the router has answered. `--netplay-no-portmap`
 skips the router. `--netplay-bind=<address>` binds to that one local address instead, with
 no router mapping. A joiner given an address that is not on this PC without
 `--netplay-online` stops with a message that says so.
@@ -306,10 +307,47 @@ a delay outside 1 to 30 or an input count over 100 is dropped or refused; button
 not have are cleared; text is printed as printable ASCII only; inputs are taken only within
 the ring of ticks still to play. From the host's settings the joiner takes only the keys its
 own build marks `AffectsGuest`, each clamped to its range. Hellos from strangers are answered
-at most five times a second, and a repeated hello at most every 100 ms.
+at most five times a second, and a repeated hello at most every 100 ms. A packet too large
+to send whole (a text over 1000 bytes) stops the instance with a message; nothing goes out
+cut.
+
+**Forged hellos.** A UDP sender address can be forged, so a hello alone gets little:
+
+- A hello is padded to 1400 bytes, and a shorter one gets no answer. The welcome is no
+  larger, and no card data goes before the joiner's first acknowledgement, which needs the
+  welcome. So a forged hello cannot make the host send more to that address than it got.
+- A joiner that sends no acknowledgement for 3 s is dropped, its address is ignored for
+  10 s, and the host waits for player 2 again. The joiner says hello again when the card
+  stops coming.
+- A card that arrives damaged starts again from 0 (the acknowledgement carries an attempt
+  count), 3 times at most.
+- Anyone who reaches the port with the same build and disc can still join first, since
+  nothing in the hello is secret. The host prints the address of each player who joins.
+
 `--netplay-fuzz=<packets>[:<seed>]` tests the parser: it feeds random, mutated and truncated
 packets as both sides and at each step of a session, checks every bound after each, and
-exits 0 when all held. It needs no disc and opens no socket.
+exits 0 when all held. `--netplay-squat-test` sends a hello with no acknowledgement, then the
+real joiner's, and checks that the first is dropped, gets no more bytes back than it sent,
+and that the second gets the card, again from 0 after a damaged one. Neither test needs a
+disc or opens a socket.
+
+**The router is not trusted either.** Any device on the network can answer the SSDP search,
+and a router's description can name any address. So only the gateway (the default route's
+next hop, which must be a private address) is asked anything:
+
+- An SSDP answer counts only from the gateway, and its LOCATION, the description's URLBase
+  and its control address must all be on the gateway. With no gateway known, a private
+  address whose answers name only itself is taken.
+- A path goes into a request only without spaces or control characters.
+- Responses are read to 256 KB at most, chunk sizes are checked before use, at most 4
+  descriptions are tried, and the UPnP part stops after 8 s.
+- NAT-PMP answers count only from the gateway's address and port.
+- The public address comes from the gateway alone, and a join code is made only from a
+  public address. A private, loopback or invalid one makes no code: the host is told to
+  check its public address and give it to `--netplay-public`.
+
+`--netplay-portmap-fuzz=<count>[:<seed>]` feeds random and damaged HTTP responses, SSDP
+answers and descriptions to these parsers and checks the rules after each.
 
 **In play.** At each SI tick the instance sends its pad for the tick `delay` ahead and waits
 for the other's for this tick; the pad registers then return the latched pads until the next
@@ -322,10 +360,11 @@ channel and replays the match exactly, so a desync is found offline with the sta
 
 **The pause.** The menu's pause (while it holds the game) goes to the other side in every
 input packet. Both guests stay paused while either player's pause is on, each side can end
-only its own, and both windows say who paused. While a pause is on, no one is timed out.
+only its own, and both windows say who paused. Both sides keep sending packets while paused,
+so the 20 s timeout still finds a player who is gone.
 
 Exit codes: 0 normal (also when the other player leaves), 3 desync, 4 the other player
-stopped answering for 20 s (not while paused), 5 the host refused.
+stopped answering for 20 s (paused or not), 5 the host refused.
 
 To test without a network or a second PC:
 
@@ -341,7 +380,12 @@ To test without a network or a second PC:
 `python tools/fake_router.py <game>` runs `--netplay-portmap-test=<port>` against a fake router
 on 127.0.0.1 (UPnP with plain and chunked answers and with permanent leases only, NAT-PMP,
 NAT-PMP with another external port, and no router), and checks that each mapping was made
-and then removed. No real router is asked anything.
+and then removed. Other cases make the router lie: chunk sizes that do not fit, 50
+LOCATIONs, a LOCATION, URLBase or control address on another host, a CR/LF or a space in
+the control path, an answer from a device that is not the gateway, NAT-PMP answers from
+another port, private, invalid and loopback public addresses, a description full of near
+misses, and 25 damaged descriptions (`FAKE_ROUTER_FUZZ=<n>` for more). Each must be refused
+in a few seconds with no request off the gateway. No real router is asked anything.
 
 The summary line at the end says how many ticks ran, how many hashes were compared, the
 packets sent, dropped and ignored as damaged, how often and how long the instance waited for

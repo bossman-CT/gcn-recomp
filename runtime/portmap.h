@@ -17,6 +17,16 @@
 //   GCN_PORTMAP_GATEWAY=<ip>[:<port>] NAT-PMP's gateway, not the default route's (port 5351)
 //   GCN_PORTMAP_ONLY=upnp|natpmp     try only one of the two
 // With a 127.x target the sockets bind to 127.0.0.1, so a test opens nothing to the network.
+//
+// What the router says is not trusted blindly. Any device on the network can answer an SSDP
+// search, and a description can name any address. So only the gateway (the default route's
+// next hop, which must be a private address; GCN_PORTMAP_GATEWAY in a test) is asked anything:
+// an SSDP answer counts only from it, and its LOCATION, URLBase and control address must all
+// be on it. With no gateway known, a private address whose answers name only itself is taken.
+// A path goes into a request only without spaces or control characters. Responses are read to
+// 256 KB at most, chunk sizes are checked before use, at most 4 descriptions are tried, and
+// the UPnP part stops after 8 s. The public address comes from that gateway alone, and
+// netplay makes a join code only from a public one (is_public_ipv4).
 #pragma once
 #include <cstdint>
 #include <string>
@@ -46,5 +56,13 @@ std::string local_address();
 // Whether an IPv4 address is private, shared (carrier-grade NAT, 100.64/10) or loopback:
 // a router whose public address is one of these is itself behind another NAT.
 bool is_private_ipv4(const std::string& ip);
+// Whether an IPv4 address can be a public one: not private, shared, loopback, 0/8, multicast
+// or reserved.
+bool is_public_ipv4(const std::string& ip);
+
+// The parser test: `count` random and damaged responses, SSDP answers and descriptions
+// through the parsers, which must never take a control address off the gateway, an unsafe
+// path or a chunk larger than what came. Returns the exit code.
+int fuzz(uint64_t count, uint32_t seed);
 
 }  // namespace portmap

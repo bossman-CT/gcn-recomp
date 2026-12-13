@@ -320,8 +320,18 @@ void on_guest_frame(void (*fn)(uint32_t frame)) {
     guest_fns().push_back(fn);
 }
 
-// A setting a replay's log gives the guest. Replays keep going whatever they hold: a key
-// this build lacks, or a value it cannot take, is said once and skipped.
+// Text from a log or from the netplay host, made safe to print: printable ASCII only, cut short.
+static std::string printable_text(const char* s, size_t max = 80) {
+    std::string o;
+    for (; *s; s++) {
+        if (o.size() >= max) { o += "..."; break; }
+        o += (*s >= 0x20 && *s < 0x7F) ? *s : '?';
+    }
+    return o;
+}
+
+// A setting a replay's log (or the netplay host) gives the guest. Replays keep going whatever
+// they hold: a key this build lacks, or a value it cannot take, is said once and skipped.
 static void apply_logged(const char* key, const char* text) {
     Setting* s = find(key);
     double v;
@@ -332,7 +342,8 @@ static void apply_logged(const char* key, const char* text) {
     static bool said;
     if (!said) {
         said = true;
-        fprintf(stderr, "[settings] the replay sets %s = %s, which this build's guest does not read; skipped\n", key, text);
+        fprintf(stderr, "[settings] the replay or the host sets %s = %s, which this build's guest does not read; skipped\n",
+                printable_text(key).c_str(), printable_text(text).c_str());
     }
 }
 

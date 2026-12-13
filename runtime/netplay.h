@@ -75,7 +75,15 @@
 // anyone on the internet, so every field of every packet is checked before use: lengths,
 // ranges, the card's size, the delay, the start time; buttons that do not exist are cleared,
 // text is printed only as printable ASCII, and from the host's settings the joiner takes only
-// its own AffectsGuest keys, each clamped to its range (settings.cpp). Two variables
+// its own AffectsGuest keys, each clamped to its range (settings.cpp).
+//
+// A hello's sender address can be forged, so a hello alone gets the host little: it is
+// padded to kHelloBytes and a shorter one gets no answer, the welcome is no larger, and the
+// card goes only after the joiner's first acknowledgement, which needs the welcome. A joiner
+// that sends no acknowledgement for 3 s is dropped, its address ignored for 10 s, and the host
+// waits for player 2 again. A damaged card starts again from 0 (the acknowledgement's attempt
+// count), 3 times at most. The 20 s peer-gone timeout holds while either side is paused, since
+// both keep sending. Two variables
 // test a bad network: GCN_NETPLAY_DROP=<percent> drops that share of outgoing packets, and
 // GCN_NETPLAY_LAG=<ms>[:<jitter ms>] holds each one back that long. See docs/diagnostics.md.
 #pragma once
@@ -94,6 +102,10 @@ bool parse_arg(const char* arg);
 //   --netplay-portmap-test=<port>  maps the UDP port on the router and removes it again
 //       (portmap.h; with GCN_PORTMAP_SSDP / GCN_PORTMAP_GATEWAY a fake router on 127.0.0.1,
 //       as tools/fake_router.py runs it). Exit code 0 when mapped and removed.
+//   --netplay-portmap-fuzz=<count>[:<seed>]  feeds random and damaged HTTP responses, SSDP
+//       answers and router descriptions to the port mapping's parsers (portmap::fuzz)
+//   --netplay-squat-test           a hello with no acknowledgement, then the real joiner: the
+//       first is dropped and gets no more bytes than it sent, the second gets the card
 //   --netplay-code-test            checks that join codes read back and that typos are refused
 //   --netplay-disc-digest=<image>  prints the digest of the disc's content that the handshake
 //       compares, so two players can check their images match before a session.

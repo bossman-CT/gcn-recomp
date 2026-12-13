@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -103,8 +104,62 @@ void bind_loopback(sock_t s) {
     bind(s, (const sockaddr*)&a, sizeof a);
 }
 
+// ---- addresses ----
+// A private address on a home network (RFC 1918): where a router is.
+bool is_lan_ipv4(const std::string& ip) {
+    in_addr a;
+    if (!parse_ipv4(ip, a)) return false;
+    const uint32_t v = ntohl(a.s_addr);
+    return (v >> 24) == 10 || (v >> 20) == (172u << 4 | 1) || (v >> 16) == (192u << 8 | 168);
+}
+
+// The gateway: the default route's next hop, or GCN_PORTMAP_GATEWAY's address in a test. Only
+// this address is asked anything, and only its answers count: another device on the network
+// may answer an SSDP search too, and it must not make this PC send requests elsewhere or give
+// the address that goes into the join code.
+struct Gateway {
+    std::string ip;          // empty: not known (then a private address that answers SSDP is taken)
+    uint16_t pmp_port = 5351;
+    std::string error;
+};
+std::string default_gateway();
+Gateway find_gateway() {
+    Gateway g;
+    if (const char* e = getenv("GCN_PORTMAP_GATEWAY")) {
+        if (!parse_target(e, g.ip, g.pmp_port, 5351)) g.error = "GCN_PORTMAP_GATEWAY is not <ip>[:<port>]";
+        else if (!is_loopback(g.ip) && !is_lan_ipv4(g.ip)) g.error = "GCN_PORTMAP_GATEWAY is not a loopback or private address";
+        if (!g.error.empty()) g.ip.clear();
+        return g;
+    }
+    g.ip = default_gateway();
+    if (!g.ip.empty() && !is_lan_ipv4(g.ip)) {
+        g.error = "the default gateway " + g.ip + " is not a private address, so it is not a home router";
+        g.ip.clear();
+    }
+    return g;
+}
+// Whether `ip` may be the router: the gateway, or with no gateway known, a private address.
+bool may_be_router(const Gateway& g, const std::string& ip) {
+    if (!g.ip.empty()) return ip == g.ip;
+    return g.error.empty() && is_lan_ipv4(ip);
+}
+
 // ---- HTTP, just enough for a router ----
+constexpr size_t kMaxResponse = 256u << 10;  // a router's description is a few KB
+constexpr size_t kMaxPath = 512;
+constexpr size_t kMaxLocations = 4;          // gateways whose description is tried
+constexpr int kUpnpSeconds = 8;              // all of the UPnP part, the search included
+
 struct Url { std::string host; uint16_t port = 80; std::string path = "/"; };
+
+// A path that can go into a request line: it starts with '/', is not too long, and holds no
+// space or control character (a CR or LF would start another header or request).
+bool safe_path(const std::string& p) {
+    if (p.empty() || p[0] != '/' || p.size() > kMaxPath) return false;
+    for (char c : p)
+        if ((unsigned char)c <= 0x20 || (unsigned char)c >= 0x7F) return false;
+    return true;
+}
 
 bool parse_url(const std::string& url, Url& out) {
     if (url.compare(0, 7, "http://") != 0) return false;
@@ -112,10 +167,13 @@ bool parse_url(const std::string& url, Url& out) {
     const size_t slash = url.find('/', start);
     std::string hostport = url.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
     out.path = slash == std::string::npos ? "/" : url.substr(slash);
+    if (!safe_path(out.path)) return false;
     const size_t colon = hostport.find(':');
     out.port = 80;
     if (colon != std::string::npos) {
-        const int p = atoi(hostport.c_str() + colon + 1);
+        const std::string ps = hostport.substr(colon + 1);
+        if (ps.empty() || ps.size() > 5 || ps.find_first_not_of("0123456789") != std::string::npos) return false;
+        const int p = atoi(ps.c_str());
         if (p <= 0 || p > 65535) return false;
         out.port = (uint16_t)p;
         hostport.resize(colon);
@@ -131,12 +189,63 @@ std::string lower(std::string s) {
     return s;
 }
 
-// The body of a response, de-chunked. `status` is the HTTP status, 0 when none came.
-bool http(const Url& u, const std::string& request, int& status, std::string& body) {
+int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    c = (char)tolower((unsigned char)c);
+    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+// A whole response: the HTTP status and the body, de-chunked. False for a response that is
+// not HTTP or whose chunks do not add up. A body cut short (the router closed early) is kept.
+bool parse_response(const std::string& resp, int& status, std::string& body) {
     status = 0;
     body.clear();
+    const size_t head_end = resp.find("\r\n\r\n");
+    if (head_end == std::string::npos || resp.compare(0, 5, "HTTP/") != 0) return false;
+    const size_t sp = resp.find(' ');
+    if (sp == std::string::npos || sp > head_end) return false;
+    status = atoi(resp.c_str() + sp + 1);
+    const std::string head = lower(resp.substr(0, head_end));
+    const size_t start = head_end + 4;
+    if (head.find("transfer-encoding: chunked") == std::string::npos) {
+        body = resp.substr(start);
+        return true;
+    }
+    size_t i = start;
+    while (i < resp.size()) {
+        const size_t eol = resp.find("\r\n", i);
+        if (eol == std::string::npos) return true;  // cut short
+        // The chunk's size in hex, perhaps with an extension after ';'. At most 7 digits: no
+        // chunk is larger than a whole response may be, and the sum below cannot wrap.
+        size_t k = i;
+        uint64_t n = 0;
+        while (k < eol && hex_digit(resp[k]) >= 0) {
+            if (k - i >= 7) return false;
+            n = n * 16 + (uint64_t)hex_digit(resp[k]);
+            k++;
+        }
+        if (k == i || (k < eol && resp[k] != ';' && resp[k] != ' ' && resp[k] != '\t')) return false;
+        if (n == 0) return true;  // the last chunk
+        const size_t data = eol + 2;
+        if (n > resp.size() - data) return false;  // larger than what came
+        body.append(resp, data, (size_t)n);
+        i = data + (size_t)n;
+        if (resp.size() - i >= 2 && resp.compare(i, 2, "\r\n") != 0) return false;
+        i += std::min<size_t>(2, resp.size() - i);
+    }
+    return true;
+}
+
+// One request and its answer. Stops at `until`, and never takes more than 3 s.
+bool http(const Url& u, const std::string& request, int& status, std::string& body, Clock::time_point until) {
+    status = 0;
+    body.clear();
+    const auto deadline = std::min(until, Clock::now() + std::chrono::seconds(3));
+    auto ms_left = [&] {
+        return (int)std::max<long long>(0, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
+    };
     Sock s(SOCK_STREAM);
-    if (!s.ok()) return false;
+    if (!s.ok() || ms_left() == 0) return false;
     if (is_loopback(u.host)) bind_loopback(s.s);
     set_nonblocking(s.s);
     const sockaddr_in a = make_addr(u.host, u.port);
@@ -145,7 +254,8 @@ bool http(const Url& u, const std::string& request, int& status, std::string& bo
         fd_set wr;
         FD_ZERO(&wr);
         FD_SET(s.s, &wr);
-        timeval tv{2, 0};
+        const int ms = std::min(2000, ms_left());
+        timeval tv{ms / 1000, (ms % 1000) * 1000};
         if (select((int)s.s + 1, nullptr, &wr, nullptr, &tv) <= 0) return false;
         int err = 0;
         socklen_t len = sizeof err;
@@ -153,7 +263,6 @@ bool http(const Url& u, const std::string& request, int& status, std::string& bo
         if (err) return false;
     }
     size_t sent = 0;
-    const auto deadline = Clock::now() + std::chrono::seconds(3);
     while (sent < request.size()) {
         const int n = (int)::send(s.s, request.data() + sent, (int)(request.size() - sent), 0);
         if (n > 0) { sent += (size_t)n; continue; }
@@ -166,59 +275,41 @@ bool http(const Url& u, const std::string& request, int& status, std::string& bo
     }
     std::string resp;
     char buf[4096];
-    while (Clock::now() < deadline && resp.size() < (256u << 10)) {
-        if (!wait_readable(s.s, 200)) continue;
-        const int n = (int)recv(s.s, buf, sizeof buf, 0);
+    while (Clock::now() < deadline && resp.size() < kMaxResponse) {
+        if (!wait_readable(s.s, std::min(200, std::max(1, ms_left())))) continue;
+        const int n = (int)recv(s.s, buf, (int)std::min(sizeof buf, kMaxResponse - resp.size()), 0);
         if (n <= 0) break;
         resp.append(buf, (size_t)n);
     }
-    const size_t head_end = resp.find("\r\n\r\n");
-    if (head_end == std::string::npos || resp.compare(0, 5, "HTTP/") != 0) return false;
-    const size_t sp = resp.find(' ');
-    if (sp == std::string::npos || sp > head_end) return false;
-    status = atoi(resp.c_str() + sp + 1);
-    const std::string head = lower(resp.substr(0, head_end));
-    std::string raw = resp.substr(head_end + 4);
-    if (head.find("transfer-encoding: chunked") != std::string::npos) {
-        size_t i = 0;
-        while (i < raw.size()) {
-            const size_t eol = raw.find("\r\n", i);
-            if (eol == std::string::npos) break;
-            const unsigned long n = strtoul(raw.substr(i, eol - i).c_str(), nullptr, 16);
-            if (n == 0 || eol + 2 + n > raw.size()) break;
-            body.append(raw, eol + 2, n);
-            i = eol + 2 + n + 2;
-        }
-    } else {
-        body = std::move(raw);
-    }
-    return true;
+    return parse_response(resp, status, body);
 }
 
 std::string host_header(const Url& u) { return u.host + ":" + std::to_string(u.port); }
 
 // The text between <tag> and </tag> (any namespace prefix, case ignored) at or after `from`.
-std::string xml_value(const std::string& xml, const std::string& tag, size_t from = 0, size_t* end = nullptr) {
+// Linear in the text: each candidate looks back at most 32 characters for its '<'.
+std::string xml_value(const std::string& xml, const std::string& tag, size_t from = 0) {
     const std::string lx = lower(xml), lt = lower(tag);
-    size_t i = from;
-    for (;;) {
-        i = lx.find(lt, i);
-        if (i == std::string::npos) return "";
-        // `tag` must end a start tag's name: "<tag>" or "<p:tag>".
-        const size_t open = lx.rfind('<', i);
-        const bool start_tag = open != std::string::npos && lx.find('>', open) >= i &&
-                               (open + 1 == i || lx[i - 1] == ':') && lx.compare(i + lt.size(), 1, ">") == 0;
-        if (!start_tag) { i += lt.size(); continue; }
+    auto name_char = [](char c) { return isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.'; };
+    for (size_t i = lx.find(lt, from); i != std::string::npos; i = lx.find(lt, i + 1)) {
+        // `tag` must be a start tag's whole name: "<tag>" or "<p:tag>".
+        if (i == 0 || i + lt.size() >= lx.size() || lx[i + lt.size()] != '>') continue;
+        size_t k = i;
+        if (lx[k - 1] == ':') {
+            k--;
+            for (int steps = 0; k > 0 && steps < 32 && name_char(lx[k - 1]); steps++) k--;
+        }
+        if (k == 0 || lx[k - 1] != '<') continue;
         const size_t v = i + lt.size() + 1;
         const size_t close = lx.find("</", v);
         if (close == std::string::npos) return "";
-        if (end) *end = close;
         std::string s = xml.substr(v, close - v);
         while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
-        size_t k = 0;
-        while (k < s.size() && isspace((unsigned char)s[k])) k++;
-        return s.substr(k);
+        size_t j = 0;
+        while (j < s.size() && isspace((unsigned char)s[j])) j++;
+        return s.substr(j);
     }
+    return "";
 }
 
 // ---- what add_udp made, for remove() ----
@@ -240,8 +331,25 @@ const char* kServices[] = {
     "urn:schemas-upnp-org:service:WANPPPConnection:1",
 };
 
-// The SSDP search: the LOCATION of each gateway that answers, and who answered.
-std::vector<std::pair<std::string, std::string>> ssdp_search(std::string& error) {
+// One SSDP answer: its LOCATION, when it comes from the router and names the router itself.
+bool ssdp_answer(const std::string& text, const std::string& responder, const Gateway& g, std::string& url) {
+    if (!may_be_router(g, responder)) return false;
+    const std::string lt = lower(text);
+    const size_t loc = lt.find("\nlocation:");
+    if (loc == std::string::npos) return false;
+    size_t v = loc + 10;
+    while (v < text.size() && (text[v] == ' ' || text[v] == '\t')) v++;
+    const size_t eol = text.find_first_of("\r\n", v);
+    url = text.substr(v, eol == std::string::npos ? std::string::npos : eol - v);
+    while (!url.empty() && (url.back() == ' ' || url.back() == '\t')) url.pop_back();
+    Url u;
+    return parse_url(url, u) && u.host == responder;
+}
+
+// The SSDP search: the LOCATION of each gateway that answers (at most kMaxLocations), and who
+// answered. Answers from anyone but the router, or naming another host, are ignored.
+std::vector<std::pair<std::string, std::string>> ssdp_search(const Gateway& g, Clock::time_point until,
+                                                             std::string& error) {
     std::vector<std::pair<std::string, std::string>> found;
     std::string ip = "239.255.255.250";
     uint16_t port = 1900;
@@ -267,9 +375,10 @@ std::vector<std::pair<std::string, std::string>> ssdp_search(std::string& error)
     };
     send_all();
     const auto start = Clock::now();
-    auto deadline = start + std::chrono::milliseconds(2000);
+    auto deadline = std::min(until, start + std::chrono::milliseconds(2000));
     bool resent = false;
-    while (Clock::now() < deadline) {
+    int ignored = 0;
+    while (Clock::now() < deadline && found.size() < kMaxLocations) {
         if (!resent && Clock::now() - start > std::chrono::milliseconds(700)) { send_all(); resent = true; }
         if (!wait_readable(s.s, 100)) continue;
         char buf[2048];
@@ -277,50 +386,66 @@ std::vector<std::pair<std::string, std::string>> ssdp_search(std::string& error)
         socklen_t fl = sizeof from;
         const int n = (int)recvfrom(s.s, buf, sizeof buf - 1, 0, (sockaddr*)&from, &fl);
         if (n <= 0) continue;
-        buf[n] = 0;
-        const std::string text(buf, (size_t)n), lt = lower(text);
-        const size_t loc = lt.find("\nlocation:");
-        if (loc == std::string::npos) continue;
-        size_t v = loc + 10;
-        while (v < text.size() && text[v] == ' ') v++;
-        const size_t eol = text.find_first_of("\r\n", v);
-        const std::string url = text.substr(v, eol == std::string::npos ? std::string::npos : eol - v);
+        std::string url;
+        if (!ssdp_answer(std::string(buf, (size_t)n), ipv4_text(from.sin_addr), g, url)) { ignored++; continue; }
         bool known = false;
         for (auto& f : found) known |= f.first == url;
         if (!known) found.push_back({url, ipv4_text(from.sin_addr)});
-        // Others on the network may answer too; a little longer for them, then stop.
+        // The router may answer more than once; a little longer for that, then stop.
         deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(300));
     }
-    if (found.empty()) error = "no UPnP gateway answered";
+    if (found.empty())
+        error = ignored ? "no UPnP answer from the router (" + std::to_string(ignored) +
+                              " answers from other devices or naming another host were ignored)"
+                        : "no UPnP gateway answered";
     return found;
 }
 
-bool igd_from(const std::string& location, Igd& out, std::string& error) {
-    Url u;
-    if (!parse_url(location, u)) { error = "the gateway's description address is not plain http://<ip>"; return false; }
-    int status;
-    std::string xml;
-    const std::string req = "GET " + u.path + " HTTP/1.1\r\nHost: " + host_header(u) + "\r\nConnection: close\r\n\r\n";
-    if (!http(u, req, status, xml) || status != 200) { error = "the gateway's description did not load"; return false; }
+// The router's description: its control address, which must be on the router (`host`) too.
+bool igd_parse(const std::string& xml, const Url& desc, const std::string& host, Igd& out, std::string& error) {
     std::string base = xml_value(xml, "URLBase");
-    if (base.empty()) base = "http://" + host_header(u);
+    if (!base.empty()) {
+        Url b;
+        if (!parse_url(base, b) || b.host != host) {
+            error = "the router's description points to another host (URLBase)";
+            return false;
+        }
+    } else {
+        base = "http://" + host_header(desc);
+    }
     while (!base.empty() && base.back() == '/') base.pop_back();
+    const std::string lx = lower(xml);
     for (const char* svc : kServices) {
-        const size_t at = lower(xml).find(lower(svc));
+        const size_t at = lx.find(lower(svc));
         if (at == std::string::npos) continue;
         std::string ctl = xml_value(xml, "controlURL", at);
         if (ctl.empty()) continue;
         if (ctl.compare(0, 7, "http://") != 0) ctl = base + (ctl[0] == '/' ? "" : "/") + ctl;
-        if (!parse_url(ctl, out.control)) continue;
+        Url c;
+        if (!parse_url(ctl, c)) { error = "the router's control address is not a plain http://<ip>/<path>"; continue; }
+        if (c.host != host) { error = "the router's control address points to another host"; continue; }
+        out.control = c;
         out.service = svc;
         return true;
     }
-    error = "the gateway offers no WANIPConnection or WANPPPConnection service";
+    if (error.empty()) error = "the gateway offers no WANIPConnection or WANPPPConnection service";
     return false;
 }
 
+bool igd_from(const std::string& location, const std::string& host, Clock::time_point until, Igd& out,
+              std::string& error) {
+    Url u;
+    if (!parse_url(location, u) || u.host != host) { error = "the gateway's description address is not on the gateway"; return false; }
+    int status;
+    std::string xml;
+    const std::string req = "GET " + u.path + " HTTP/1.1\r\nHost: " + host_header(u) + "\r\nConnection: close\r\n\r\n";
+    if (!http(u, req, status, xml, until) || status != 200) { error = "the gateway's description did not load"; return false; }
+    return igd_parse(xml, u, host, out, error);
+}
+
 // A SOAP call. Returns the HTTP status; `body` is the answer, `upnp_error` its errorCode.
-int soap(const Igd& g, const char* action, const std::string& args, std::string& body, int& upnp_error) {
+int soap(const Igd& g, const char* action, const std::string& args, std::string& body, int& upnp_error,
+         Clock::time_point until) {
     const std::string env = "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
                             "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:" + std::string(action) +
                             " xmlns:u=\"" + g.service + "\">" + args + "</u:" + action + "></s:Body></s:Envelope>\r\n";
@@ -329,7 +454,7 @@ int soap(const Igd& g, const char* action, const std::string& args, std::string&
                             "\"\r\nContent-Length: " + std::to_string(env.size()) + "\r\nConnection: close\r\n\r\n" + env;
     int status = 0;
     upnp_error = 0;
-    if (!http(g.control, req, status, body)) return 0;
+    if (!http(g.control, req, status, body, until)) return 0;
     const std::string code = xml_value(body, "errorCode");
     if (!code.empty()) upnp_error = atoi(code.c_str());
     return status;
@@ -370,21 +495,23 @@ std::string local_address_to(const std::string& ip) {
     return t == "0.0.0.0" ? "" : t;
 }
 
-bool try_upnp(uint16_t port, const char* description, Result& r, std::string& responder) {
+bool try_upnp(uint16_t port, const char* description, const Gateway& gw, Result& r, std::string& responder) {
     std::string error;
-    const auto found = ssdp_search(error);
+    const auto until = Clock::now() + std::chrono::seconds(kUpnpSeconds);
+    const auto found = ssdp_search(gw, until, error);
     for (const auto& f : found) {
-        responder = f.second;
+        if (Clock::now() >= until) { error = "the router took too long to answer"; break; }
         Igd g;
-        if (!igd_from(f.first, g, error)) continue;
+        if (!igd_from(f.first, f.second, until, g, error)) continue;
+        responder = f.second;
         const std::string client = local_address_to(g.control.host);
         if (client.empty()) { error = "no address of this PC on the gateway's network"; continue; }
         r.local_ip = client;
         std::string body;
         int uerr = 0;
-        int status = soap(g, "AddPortMapping", mapping_args(port, true, port, client, description, kLeaseS), body, uerr);
+        int status = soap(g, "AddPortMapping", mapping_args(port, true, port, client, description, kLeaseS), body, uerr, until);
         if (status != 200 && uerr == 725)  // OnlyPermanentLeasesSupported
-            status = soap(g, "AddPortMapping", mapping_args(port, true, port, client, description, 0), body, uerr);
+            status = soap(g, "AddPortMapping", mapping_args(port, true, port, client, description, 0), body, uerr, until);
         if (status != 200) {
             if (uerr == 718) error = "the router already forwards UDP port " + std::to_string(port) + " to another device";
             else if (uerr) error = "the router refused the mapping (UPnP error " + std::to_string(uerr) + ")";
@@ -394,7 +521,8 @@ bool try_upnp(uint16_t port, const char* description, Result& r, std::string& re
         r.mapped = true;
         r.method = "UPnP";
         r.external_port = port;
-        if (soap(g, "GetExternalIPAddress", "", body, uerr) == 200) {
+        // The public address, from the router alone (its control address is on the gateway).
+        if (soap(g, "GetExternalIPAddress", "", body, uerr, Clock::now() + std::chrono::seconds(3)) == 200) {
             const std::string ip = xml_value(body, "NewExternalIPAddress");
             in_addr a;
             if (parse_ipv4(ip, a)) r.external_ip = ip;
@@ -485,15 +613,11 @@ bool natpmp_map(const std::string& gw, uint16_t gw_port, uint16_t internal, uint
     return true;
 }
 
-bool try_natpmp(uint16_t port, Result& r, const std::string& responder) {
-    std::string gw;
-    uint16_t gw_port = 5351;
-    if (const char* e = getenv("GCN_PORTMAP_GATEWAY")) {
-        if (!parse_target(e, gw, gw_port, 5351)) { r.error = "GCN_PORTMAP_GATEWAY is not <ip>[:<port>]"; return false; }
-    } else {
-        gw = default_gateway();
-        if (gw.empty()) gw = responder;
-    }
+bool try_natpmp(uint16_t port, const Gateway& g, Result& r, const std::string& responder) {
+    // The gateway alone; with none known, the private address whose UPnP answer passed the checks.
+    if (!g.error.empty()) { r.error = g.error; return false; }
+    const std::string gw = g.ip.empty() ? responder : g.ip;
+    const uint16_t gw_port = g.pmp_port;
     if (gw.empty()) { r.error = "no default gateway found for NAT-PMP"; return false; }
     if (r.local_ip.empty()) r.local_ip = is_loopback(gw) ? "127.0.0.1" : local_address_to(gw);
     uint16_t mapped = 0;
@@ -508,6 +632,7 @@ bool try_natpmp(uint16_t port, Result& r, const std::string& responder) {
     r.external_port = mapped;
     const uint8_t req[2] = {0, 0};
     uint8_t resp[12];
+    // The public address, from the gateway alone (natpmp_call takes no other answer).
     if (natpmp_call(gw, gw_port, req, sizeof req, 128, resp, sizeof resp) && be16(resp + 2) == 0) {
         in_addr a;
         memcpy(&a.s_addr, resp + 8, 4);
@@ -528,12 +653,14 @@ Result add_udp(uint16_t port, const char* description) {
     Result r;
     const char* only = getenv("GCN_PORTMAP_ONLY");
     const bool upnp = !only || !strcmp(only, "upnp"), natpmp = !only || !strcmp(only, "natpmp");
+    const Gateway gw = find_gateway();
     std::string responder, upnp_error;
     if (upnp) {
-        if (try_upnp(port, description, r, responder)) return r;
+        if (!gw.error.empty()) r.error = gw.error;
+        else if (try_upnp(port, description, gw, r, responder)) return r;
         upnp_error = r.error;
     }
-    if (natpmp && try_natpmp(port, r, responder)) return r;
+    if (natpmp && try_natpmp(port, gw, r, responder)) return r;
     if (!upnp_error.empty()) r.error = "UPnP: " + upnp_error + (natpmp ? "; NAT-PMP: " + r.error : "");
     else r.error = "NAT-PMP: " + r.error;
     if (r.local_ip.empty()) r.local_ip = local_address();
@@ -546,7 +673,8 @@ void remove() {
         Igd g{g_control, g_service};
         std::string body;
         int uerr = 0;
-        soap(g, "DeletePortMapping", mapping_args(g_port, false, 0, "", "", 0), body, uerr);
+        soap(g, "DeletePortMapping", mapping_args(g_port, false, 0, "", "", 0), body, uerr,
+             Clock::now() + std::chrono::seconds(3));
     } else if (g_method == "NAT-PMP") {
         uint16_t mapped;
         int result;
@@ -563,6 +691,98 @@ bool is_private_ipv4(const std::string& ip) {
     const uint32_t v = ntohl(a.s_addr);
     return (v >> 24) == 10 || (v >> 24) == 127 || (v >> 20) == (172u << 4 | 1) || (v >> 16) == (192u << 8 | 168) ||
            (v >> 22) == (100u << 2 | 1) || (v >> 16) == (169u << 8 | 254) || v == 0;
+}
+
+bool is_public_ipv4(const std::string& ip) {
+    in_addr a;
+    if (!parse_ipv4(ip, a)) return false;
+    const uint32_t v = ntohl(a.s_addr);
+    return !is_private_ipv4(ip) && (v >> 24) != 0 && (v >> 28) < 14;  // not 0/8, multicast or reserved
+}
+
+// ---- the parser test (--netplay-portmap-fuzz) ----
+int fuzz(uint64_t count, uint32_t seed) {
+    std::mt19937_64 rng(seed);
+    auto rnd = [&](uint64_t n) { return n ? rng() % n : 0; };
+    const std::string host = "192.168.1.1";
+    Gateway gw;
+    gw.ip = host;
+    int fails = 0;
+    auto fail = [&](const char* what, const std::string& input) {
+        if (fails++ < 5) {
+            std::string shown;
+            for (char c : input.substr(0, 120)) shown += (c >= 0x20 && c < 0x7F) ? c : '.';
+            fprintf(stderr, "[portmap fuzz] FAILED: %s; input: %s\n", what, shown.c_str());
+        }
+    };
+    const std::string desc =
+        "<?xml version=\"1.0\"?><root><URLBase>http://192.168.1.1:5000/</URLBase><device><serviceList><service>"
+        "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>"
+        "<controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>";
+    const std::string templates[] = {
+        "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n" + desc,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n5;x=y\r\nhello\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFE\r\nabc\r\n",
+        "HTTP/1.1 200 OK\r\n\r\n<URLBase>http://10.0.0.9/</URLBase><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1"
+        "</serviceType><controlURL>/ctl</controlURL>",
+        "HTTP/1.1 200 OK\r\n\r\n<serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType>"
+        "<controlURL>/ctl\r\nHost: 10.0.0.9\r\n\r\nGET /x</controlURL>",
+        "HTTP/1.1 200 OK\r\n\r\n<serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>"
+        "<a:controlURL>http://127.0.0.1:80/ctl</a:controlURL><controlURL>/c t l</controlURL>",
+        "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nLOCATION: http://192.168.1.1:5000/rootDesc.xml\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLOCATION: http://8.8.8.8:80/x\r\nlocation: http://192.168.1.1:1/\r\n\r\n",
+    };
+    const char* pieces[] = {"\r\n", "<", ">", "</", ":", "controlURL", "URLBase", "http://", "192.168.1.1", "10.0.0.9",
+                            "/", " ", "\n", "0\r\n", "ffffffff\r\n", ";", "LOCATION: ", "<p:controlURL>", "%0d%0a"};
+    // The worst case for the tag search: a description full of near misses, as large as a
+    // response may be. It must stay fast.
+    {
+        std::string big;
+        while (big.size() < kMaxResponse) big += "<a:controlurl:controlurl x>controlURL<";
+        const auto t0 = Clock::now();
+        for (int k = 0; k < 4; k++) (void)xml_value(big, "controlURL");
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (ms > 2000) fail("the tag search is slow on a large description", "(near misses)");
+    }
+    uint64_t taken = 0;
+    for (uint64_t done = 0; done < count; done++) {
+        std::string in = templates[rnd(sizeof templates / sizeof templates[0])];
+        const int kind = (int)rnd(4);
+        if (kind == 0) {
+            in.resize(rnd(in.size() + 1));
+        } else if (kind == 1) {
+            const int flips = 1 + (int)rnd(8);
+            for (int f = 0; f < flips && !in.empty(); f++) in[rnd(in.size())] = (char)rng();
+        } else if (kind == 2) {
+            const int adds = 1 + (int)rnd(6);
+            for (int f = 0; f < adds; f++) in.insert(rnd(in.size() + 1), pieces[rnd(sizeof pieces / sizeof pieces[0])]);
+        } else {
+            in.resize(rnd(600));
+            for (char& c : in) c = (char)rng();
+        }
+        int status = 0;
+        std::string body;
+        if (parse_response(in, status, body) && body.size() > in.size()) fail("a body larger than the response", in);
+        std::string url;
+        if (ssdp_answer(in, host, gw, url)) {
+            Url u;
+            if (!parse_url(url, u) || u.host != host || !safe_path(u.path)) fail("an SSDP answer naming another host", in);
+        }
+        if (ssdp_answer(in, "192.168.1.2", gw, url)) fail("an SSDP answer from a device that is not the gateway", in);
+        Url d;
+        parse_url("http://192.168.1.1:5000/rootDesc.xml", d);
+        Igd g;
+        std::string error;
+        for (const std::string* x : {&in, &body}) {
+            if (!igd_parse(*x, d, host, g, error)) continue;
+            taken++;
+            if (g.control.host != host || !safe_path(g.control.path)) fail("a control address off the gateway or unsafe", *x);
+        }
+    }
+    fprintf(stderr, "[portmap fuzz] %llu inputs (seed %u): %s; %llu descriptions taken, every one on the gateway\n",
+            (unsigned long long)count, seed, fails ? "FAILED" : "no crash, every rule held", (unsigned long long)taken);
+    return fails ? 1 : 0;
 }
 
 }  // namespace portmap
