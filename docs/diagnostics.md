@@ -941,7 +941,8 @@ use, which every lookup prolonged.
   without knowing the frame.
 - `GCN_DRAWLOG_COPY=WxH` logs, like `GCN_DRAWLOG`, every batch holding a copy of that
   size, and `GCN_PIXEL` probes it too. Both forms of the log list the copies between the
-  draws (`[copy] after draw n`, with the copy's texture id and format), give each draw's
+  draws (`[copy] after draw n`, with the copy's texture id and format, and `clear` for a
+  copy that clears the rect it takes), give each draw's
   whole projection (the last two figures are the z scale and offset), mark a draw made
   with clipping off `noclip`, and print the q of the first texture coordinate.
 - `GCN_COPYLOG=1` also says how many draw commands the batch holds since its last copy

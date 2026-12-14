@@ -3890,7 +3890,8 @@ static void mark_offscreen_passes(const Batch& b, std::vector<uint8_t>& skip) {
 //    HUD), keeps its proportions: centred, or kept at its distance from the side its box
 //    lies on (render_set_wide_anchor). One lying on a centred 2D shape drawn before it (a
 //    panel) stays centred with it;
-//  - the off-screen passes are left alone: what they draw is a texture, not the frame.
+//  - the off-screen passes are left alone: what they draw is a texture, not the frame. So
+//    are the draws just before a clearing copy of part of the frame that lie inside its rect.
 // With split views on (render_set_wide_split_views), a perspective viewport from one side of
 // the frame to its middle is a player's view in split screen. Each such view keeps its place
 // in the EFB and shows a wider scene in it: its content is narrowed about the view's centre,
@@ -3914,6 +3915,28 @@ static void wide_plan(const Batch& b) {
     (void)env_read;
     std::vector<uint8_t> skip;
     mark_offscreen_passes(b, skip);
+    // A texture made in a corner of the EFB: the draws just before a clearing copy of part of
+    // the frame, all lying inside the rect it copies, are what the copy takes, and the frame
+    // never shows them. A game that draws such a texture (a portrait, an icon) after its
+    // frame's first draws, with no copy between, has no off-screen pass by
+    // mark_offscreen_passes' test, since the pass starts with the frame. Mapped like a 2D
+    // draw, its picture was narrowed in the copied rect, the rest of the rect left empty.
+    // So these draws are left as drawn, like an off-screen pass's.
+    {
+        uint32_t dw, dh;
+        display_size(b, dw, dh);
+        for (size_t i = 0; i < b.cmds.size(); i++) {
+            if (b.cmds[i].type != CmdType::EfbCopy) continue;
+            const EfbCopyCmd& c = b.cmds[i].copy;
+            if (c.to_xfb || !c.clear || is_fullscreen_copy(c, dw, dh)) continue;
+            for (size_t j = i; j-- > 0;) {
+                if (b.cmds[j].type == CmdType::EfbCopy) break;
+                if (b.cmds[j].type != CmdType::Draw) continue;
+                if (!draw_inside_rect(b.states[b.cmds[j].state], c)) break;
+                skip[j] = 1;
+            }
+        }
+    }
     // The frame: the display copy's rect of the EFB.
     float fx0 = 0.0f, fx1 = (float)EFB_W;
     for (auto& c : b.cmds)
@@ -5334,8 +5357,9 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
             // and the driver's share of that lands here, on the CPU.
             const auto t_copy = frametime_on() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (log_copies)
-                fprintf(stderr, "[copy] after draw %d: %ux%u from %u,%u to %08X tex %u fmt %X%s\n", draw_index - 1, c.copy.dst_w, c.copy.dst_h,
-                        c.copy.src_x, c.copy.src_y, c.copy.dest, c.copy.tex_id, c.copy.format, c.copy.to_xfb ? " (display)" : "");
+                fprintf(stderr, "[copy] after draw %d: %ux%u from %u,%u to %08X tex %u fmt %X%s%s\n", draw_index - 1, c.copy.dst_w, c.copy.dst_h,
+                        c.copy.src_x, c.copy.src_y, c.copy.dest, c.copy.tex_id, c.copy.format, c.copy.to_xfb ? " (display)" : "",
+                        c.copy.clear ? " clear" : "");
             do_efb_copy(c.copy);
             if (frametime_on()) ms_copy += ms_since(t_copy);
             glViewport(0, 0, sc(EFB_W), sc(EFB_H));

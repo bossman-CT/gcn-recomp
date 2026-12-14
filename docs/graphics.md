@@ -1161,7 +1161,12 @@ presented. So:
   it spans at least `span` of the frame, so the wider scene fills the window. It is off by
   default; `GCN_WIDE_SCENE_SCISSOR` overrides it;
 - the off-screen passes (`mark_offscreen_passes`) are left alone, since what they draw is a
-  texture;
+  texture. So is a texture made in a corner of the EFB after the frame's first draws, with
+  no copy between: the draws just before a clearing copy of part of the frame (not the
+  display copy, not one the frame's size), all lying inside the rect it copies. The pass
+  test misses these, since their pass starts with the frame's first draws, which lie outside
+  the rect. Mapped like 2D draws, their picture was narrowed inside the copied rect and the
+  rest of the rect stayed empty, a dark strip down one side of the texture;
 - a batch with no 3D scene across it (a menu, a movie, a still) is shown 4:3 as it was made, so
   a game switches between 16:9 and 4:3 frames as it goes between the two.
 
