@@ -2845,6 +2845,96 @@ static EfbRect output_viewport(bool wide) {
 // the output: the picture, as the display copy or XFB made it.
 static uint32_t g_shown_w = 640, g_shown_h = 480;
 static bool g_last_dumped = false;  // the last present was dumped (render_last_dumped)
+
+// The fade at a change of the shown aspect (render_set_aspect_fade). Each present draws the
+// guest picture, without the fade, into a small probe; at a change, the probes of the frame
+// before and of the new frame are read back. When both are lit, the change is shown as black
+// and the new picture fades in. A change next to a black frame needs nothing, as the black
+// hides it. Only the output changes: the guest, its timing and the frame dumps do not.
+static float g_aspect_fade = 0.0f;   // seconds; 0 is off
+static int g_fade_last_wide = -1;    // the aspect last shown; -1 before the first frame
+static bool g_fade_on = false;
+static uint64_t g_fade_start = 0;    // guest time of the change
+static constexpr int kProbeSize = 32;
+static GLuint g_probe_tex[2], g_probe_fbo[2];
+static int g_probe_cur = 0;          // the probe of this frame; the other is the last frame's
+
+static void probe_picture(GLuint src_tex, const float rect[4]) {
+    if (!g_probe_fbo[0]) {
+        glGenTextures(2, g_probe_tex);
+        glGenFramebuffers(2, g_probe_fbo);
+        for (int i = 0; i < 2; i++) {
+            glBindTexture(GL_TEXTURE_2D, g_probe_tex[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kProbeSize, kProbeSize, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glBindFramebuffer(GL_FRAMEBUFFER, g_probe_fbo[i]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_probe_tex[i], 0);
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, g_probe_fbo[g_probe_cur]);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    set_logic_op_off();
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    g_gl_cull = 0;
+    glColorMask(1, 1, 1, 1);
+    glViewport(0, 0, kProbeSize, kProbeSize);
+    glUseProgram(g_blit_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, src_tex);
+    glBindSampler(0, 0);
+    glUniform1i(g_blit_u_src, 0);
+    glUniform4fv(g_blit_u_rect, 1, rect);
+    glBindVertexArray(g_copy_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(g_vao);
+}
+
+// Whether a probe shows anything: a sample brighter than about 6% in any channel. A read
+// back waits for the GPU, but only at a change of aspect.
+static bool probe_lit(int i) {
+    uint8_t px[kProbeSize * kProbeSize * 4];
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_probe_fbo[i]);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, kProbeSize, kProbeSize, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    for (size_t k = 0; k < sizeof px; k += 4)
+        if (px[k] > 16 || px[k + 1] > 16 || px[k + 2] > 16) return true;
+    return false;
+}
+
+// The brightness of this frame's picture in the output: 1, or less while it fades in.
+static float aspect_fade_step(GLuint src_tex, const float rect[4]) {
+    static const bool env_read = [] {
+        if (const char* e = getenv("GCN_ASPECT_FADE")) g_aspect_fade = (float)atof(e);
+        return true;
+    }();
+    (void)env_read;
+    // At 4:3, or in VR, no frame is shown wide, so there is nothing to probe.
+    if (g_aspect_fade <= 0.0f || g_wide_s >= 1.0f || g_vr_active) {
+        g_fade_last_wide = -1;
+        g_fade_on = false;
+        return 1.0f;
+    }
+    probe_picture(src_tex, rect);
+    const int wide = g_present_wide ? 1 : 0;
+    const uint64_t now = now_ticks();
+    if (g_fade_last_wide >= 0 && wide != g_fade_last_wide) {
+        const bool before = probe_lit(g_probe_cur ^ 1), after = probe_lit(g_probe_cur);
+        g_fade_on = before && after;
+        g_fade_start = now;
+        fprintf(stderr, "[aspect] frame %u: to %s, from a %s frame to a %s one%s\n", g_present_count,
+                wide ? "wide" : "4:3", before ? "lit" : "black", after ? "lit" : "black", g_fade_on ? ": fade" : "");
+    }
+    g_fade_last_wide = wide;
+    g_probe_cur ^= 1;
+    if (!g_fade_on) return 1.0f;
+    const float t = (float)((double)(now - g_fade_start) / TB_FREQ) / g_aspect_fade;
+    if (t >= 1.0f) { g_fade_on = false; return 1.0f; }
+    return t;
+}
+
 static void blit_to_output(const EfbCopyCmd& c, GLuint src_tex) {
     blit_rect_to_output(src_tex, EFB_W, EFB_H, c.src_x, c.src_y, c.src_w, c.src_h);
 }
@@ -2944,6 +3034,8 @@ static void fsr_easu(GLuint src_tex, float x0, float y0, float x1, float y1, int
 static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh) {
     upscale_timing(true);
     const EfbRect vp = output_viewport(g_present_wide);
+    float rect[4] = {(float)rx / tex_w, (float)(ry + rh) / tex_h, (float)(rx + rw) / tex_w, (float)ry / tex_h};
+    const float fade = aspect_fade_step(src_tex, rect);
     // The rect in texels of src_tex, which is the guest's tex_w x tex_h at the internal
     // scale, rows counted up from the bottom.
     const float in_x0 = rx * g_scale, in_x1 = (rx + rw) * g_scale;
@@ -2978,6 +3070,13 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
     glViewport(vp.x, vp.y, vp.w, vp.h);
     g_shown_w = rw;
     g_shown_h = rh;
+    // A picture fading in (aspect_fade_step) is drawn darkened over the cleared output.
+    if (fade < 1.0f) {
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFunc(GL_CONSTANT_ALPHA, GL_ZERO);
+        glBlendColor(0, 0, 0, std::max(fade, 0.0f));
+    }
     if (fsr) {
         glUseProgram(g_rcas_prog);
         glActiveTexture(GL_TEXTURE0);
@@ -2986,6 +3085,7 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
         glUniform2f(g_rcas_u_origin, (float)vp.x, (float)vp.y);
         glUniform1f(g_rcas_u_sharp, exp2f(-g_fsr_stops));
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisable(GL_BLEND);
         glBindVertexArray(g_vao);
         upscale_timing(false);
         return;
@@ -2995,10 +3095,10 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
     glBindTexture(GL_TEXTURE_2D, src_tex);
     glBindSampler(0, 0);
     glUniform1i(g_blit_u_src, 0);
-    float rect[4] = {(float)rx / tex_w, (float)(ry + rh) / tex_h, (float)(rx + rw) / tex_w, (float)ry / tex_h};
     glUniform4fv(g_blit_u_rect, 1, rect);
     glBindVertexArray(g_copy_vao);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_BLEND);
     glBindVertexArray(g_vao);
     upscale_timing(false);
 }
@@ -4179,6 +4279,9 @@ void render_set_wide_anchor(float split) { g_wide_split = split; }
 void render_set_wide_full(float full) { g_wide_full = full; }
 void render_set_wide_split_views(bool on) { g_wide_split_views = on; }
 void render_set_wide_scene_scissor(float span) { g_wide_scene_scissor = span; }
+void render_set_aspect_fade(float seconds) {
+    if (!getenv("GCN_ASPECT_FADE")) g_aspect_fade = std::max(seconds, 0.0f);
+}
 void render_set_wide_centred_textures(const uint64_t* hashes, unsigned count) {
     g_wide_centred_tex.assign(hashes, hashes + count);
 }

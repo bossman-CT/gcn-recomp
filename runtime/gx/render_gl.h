@@ -137,6 +137,12 @@ void render_set_wide_scene_scissor(float span);
 // bracket, a label over a target), which crosses the split as the point does and would
 // otherwise jump, or tear from the rest of its pieces, as it passes. Replaces the list.
 void render_set_wide_centred_textures(const uint64_t* hashes, unsigned count);
+// When the shown aspect changes (a frame shown 4:3 after one shown wide, or the other way)
+// and both frames show a picture, the change is shown as black and the new picture fades in
+// over `seconds` of guest time. A change next to a black frame shows as it is. Only the
+// output changes, not the frame dumps. Off by default (0). GCN_ASPECT_FADE=<seconds>
+// overrides it.
+void render_set_aspect_fade(float seconds);
 
 // Redirect the finished frame somewhere other than the window framebuffer, e.g. a VR
 // swapchain image. 0 restores the default.

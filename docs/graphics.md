@@ -1168,7 +1168,17 @@ presented. So:
   the rect. Mapped like 2D draws, their picture was narrowed inside the copied rect and the
   rest of the rect stayed empty, a dark strip down one side of the texture;
 - a batch with no 3D scene across it (a menu, a movie, a still) is shown 4:3 as it was made, so
-  a game switches between 16:9 and 4:3 frames as it goes between the two.
+  a game switches between 16:9 and 4:3 frames as it goes between the two;
+- a change between the two on lit frames makes the picture jump in width while it is on
+  screen. `render_set_aspect_fade(seconds)` (off by default; `GCN_ASPECT_FADE` overrides it)
+  hides it: each present also draws the picture into a 32x32 probe, and at a change the
+  probes of the frame before and of the new frame are read back. When both have a sample
+  brighter than 16 of 255, the new frame is shown black and the picture fades in over that
+  many seconds of guest time. A change next to a black frame shows as it is. The read back
+  waits for the GPU, but only at a change. Only the output is darkened: the guest, its
+  timing and the frame dumps are as before, though a `GCN_DUMP_OUTPUT` or `GCN_DUMP_WINDOW`
+  dump shows the fade. With the fade on, stderr logs each change as `[aspect] frame <n>: to
+  wide|4:3, from a lit|black frame to a lit|black one`, with `: fade` when it fades.
 
 `wide_plan` makes these decisions for each batch before it is drawn, from the draws' viewports,
 scissors and the boxes their vertices cover. The VR paths never use any of it. A dumped frame
