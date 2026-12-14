@@ -16,6 +16,7 @@
 #include "backends/imgui_impl_opengl3.h"
 #include "backends/imgui_impl_sdl2.h"
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -780,6 +781,59 @@ static void shot_step(int w, int h) {
     else g_menu = *(it + 1);
 }
 
+// Labels a game places over its picture (menu::labels), gathered each frame drawn.
+static std::vector<menu::Label> g_labels;
+static bool labels_showing() {
+    g_labels.clear();
+    if (g_open) return false;
+    for (auto fn : menu::label_sources()) fn(g_labels);
+    return !g_labels.empty();
+}
+static ImU32 im_color(uint32_t argb) {
+    return IM_COL32((argb >> 16) & 255, (argb >> 8) & 255, argb & 255, argb >> 24);
+}
+// Behind every window, so that the menu's hints and toasts stay on top. Placed on the
+// picture as gx::render_shown_picture says a centred 2D draw is; the text's height follows
+// the picture's, so a label keeps its size against what the game drew at any window size.
+static void draw_labels() {
+    const gx::ShownPicture s = gx::render_shown_picture();
+    if (s.w <= 0 || s.h <= 0 || s.guest_w <= 0 || s.guest_h <= 0) return;
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    const float k = (float)s.h / (float)s.guest_h;  // window pixels per guest line
+    for (const menu::Label& l : g_labels) {
+        const float cx = (float)s.x + (float)s.w * (0.5f + (l.x / (float)s.guest_w - 0.5f) * s.narrow);
+        const float cy = (float)s.y + l.y * k;
+        const float size = std::max(1.0f, l.size * k);
+        const ImVec2 t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, l.text.c_str());
+        const float px = size * 0.4f, py = size * 0.12f, round = size * 0.2f;
+        const ImVec2 a(std::floor(cx - t.x * 0.5f - px), std::floor(cy - t.y * 0.5f - py));
+        const ImVec2 b(std::ceil(cx + t.x * 0.5f + px), std::ceil(cy + t.y * 0.5f + py));
+        if (l.back >> 24) dl->AddRectFilled(a, b, im_color(l.back), round);
+        if (l.edge >> 24) dl->AddRect(a, b, im_color(l.edge), round, 0, std::max(1.0f, size * 0.08f));
+        dl->AddText(font, size, ImVec2(std::round(cx - t.x * 0.5f), std::round(cy - t.y * 0.5f)), im_color(l.color),
+                    l.text.c_str());
+    }
+}
+
+// GCN_DUMP_WINDOW=1: beside each frame dump (--dump-dir), the window as it shows that frame,
+// with the overlay over it (the labels, hints and toasts), as window_<n>.png. The frame dumps
+// are taken before the overlay is drawn.
+static void dump_window(int w, int h) {
+    static const bool on = [] { const char* v = getenv("GCN_DUMP_WINDOW"); return v && atoi(v); }();
+    if (!on || !gx::g_dump_dir || !gx::render_last_dumped() || w <= 0 || h <= 0) return;
+    std::vector<uint8_t> px((size_t)w * h * 4), flip(px.size());
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    const size_t stride = (size_t)w * 4;
+    for (int y = 0; y < h; y++) memcpy(&flip[(size_t)y * stride], &px[(size_t)(h - 1 - y) * stride], stride);
+    for (size_t i = 3; i < flip.size(); i += 4) flip[i] = 255;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/window_%05u.png", gx::g_dump_dir, gx::present_count());
+    write_png(path, flip.data(), w, h);
+}
+
 // One ImGui frame into framebuffer 0, if anything is to be shown.
 static void render(int w, int h) {
     const char* game_hint = nullptr;
@@ -787,7 +841,8 @@ static void render(int w, int h) {
         for (auto text : menu::hints())
             if ((game_hint = text())) break;
     const bool banner = netplay_banner_showing();
-    if (!g_open && !hint_showing() && !game_hint && !toast_showing() && !notice_showing() && !banner) return;
+    const bool labels = labels_showing();
+    if (!g_open && !hint_showing() && !game_hint && !toast_showing() && !notice_showing() && !banner && !labels) return;
     // The backend makes its GL objects in its first NewFrame; the font atlas is rebuilt
     // after that, so there is one texture for it.
     ImGui_ImplOpenGL3_NewFrame();
@@ -801,6 +856,7 @@ static void render(int w, int h) {
     else io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
+    if (labels) draw_labels();
     if (g_open) draw_menu(scale);
     else {
         if (hint_showing()) draw_hint();
@@ -863,6 +919,7 @@ void draw(int w, int h) {
     // the menu, and the frame is shown again under the banner.
     if (g_open || netplay::active()) capture_frozen(w, h);
     render(w, h);
+    dump_window(w, h);
     g_last_redraw = SDL_GetTicks();
 }
 

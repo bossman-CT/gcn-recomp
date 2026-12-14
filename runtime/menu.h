@@ -39,6 +39,22 @@ void set_open(bool open);
 // returns one (null for none): a button a game offers on one of its screens, say. Called on
 // the main thread each frame drawn. Register from a static initializer.
 void hint(const char* (*text)());
+// Labels the frontend draws over the game's picture while the menu is closed: a tag on a
+// player's panel, say. `fn` fills `out` with the labels to show now; it is called on the
+// main thread each frame drawn. A label is placed by its centre in the guest picture's
+// pixels (the XFB: 640 across), and its text height is in those pixels too, so it keeps its
+// place and size on the picture at any window size; in a frame shown wide
+// (render_set_aspect) it is narrowed toward the middle as the game's centred 2D draws are.
+// Register from a static initializer.
+struct Label {
+    float x = 0, y = 0;     // the centre, in guest picture pixels from the top left
+    float size = 14;        // the text's height, in guest picture pixels
+    std::string text;
+    uint32_t color = 0xFFFFFFFFu;  // the text, 0xAARRGGBB
+    uint32_t back = 0xC0000000u;   // the box behind it, 0xAARRGGBB; 0 for none
+    uint32_t edge = 0;             // the box's outline, 0xAARRGGBB; 0 for none
+};
+void labels(void (*fn)(std::vector<Label>& out));
 // Asks the player a yes/no question in the menu's place: the game paused and its pad at rest,
 // as with the menu open (even with "Let the game keep the controller"). Yes (A, Enter or a
 // click) calls `yes` on the main thread; No, B or Esc just closes it. Main thread: a game's
@@ -64,6 +80,7 @@ const std::vector<Note>& notes();
 void sort_children(const std::string& path, std::vector<std::string>& children);
 // The hints registered, in order; and a question asked since the last call, if any.
 const std::vector<const char* (*)()>& hints();
+const std::vector<void (*)(std::vector<Label>&)>& label_sources();
 struct Question {
     const char* text;
     void (*yes)();

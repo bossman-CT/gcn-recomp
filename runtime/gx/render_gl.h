@@ -55,6 +55,21 @@ void render_set_internal_scale(float scale);
 float render_internal_scale();  // the scale the EFB has now
 // The last presented picture's size in pixels as drawn: its guest size at that scale.
 void render_picture_size(int* w, int* h);
+// Where the last presented picture lies in the window: its rect in window pixels from the
+// top left (at the window size the renderer has, render_set_window_size), the guest rect
+// shown in it (the XFB's or the display copy's width and lines), and how much the frame's
+// centred 2D draws were narrowed (render_set_aspect: 1 for a frame shown 4:3). A point
+// (gx, gy) of a centred 2D draw shows at x + w * (0.5 + (gx / guest_w - 0.5) * narrow),
+// y + h * gy / guest_h. For a frontend's labels over the picture (menu::labels).
+struct ShownPicture {
+    int x = 0, y = 0, w = 0, h = 0;
+    int guest_w = 640, guest_h = 480;
+    float narrow = 1.0f;
+};
+ShownPicture render_shown_picture();
+// Whether the last presented frame was written as a frame dump (--dump-dir, with its
+// range, every and picks): for a frontend that dumps the window with it.
+bool render_last_dumped();
 
 void render_set_window_size(int w, int h);
 

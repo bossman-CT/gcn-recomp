@@ -2844,6 +2844,7 @@ static EfbRect output_viewport(bool wide) {
 // The guest rect last presented (blit_rect_to_output), which match-output scales to fill
 // the output: the picture, as the display copy or XFB made it.
 static uint32_t g_shown_w = 640, g_shown_h = 480;
+static bool g_last_dumped = false;  // the last present was dumped (render_last_dumped)
 static void blit_to_output(const EfbCopyCmd& c, GLuint src_tex) {
     blit_rect_to_output(src_tex, EFB_W, EFB_H, c.src_x, c.src_y, c.src_w, c.src_h);
 }
@@ -3189,6 +3190,7 @@ static void present(const EfbCopyCmd& c) {
         blit_to_output(c, g_efb_color);
     }
     if (dump && dump_output) dump_output_rect();
+    g_last_dumped = dump;
 }
 
 void render_set_output_fbo(unsigned fbo) { g_output_fbo = (GLuint)fbo; }
@@ -5445,6 +5447,21 @@ void render_picture_size(int* w, int* h) {
     *w = sc((int)g_shown_w);
     *h = sc((int)g_shown_h);
 }
+
+ShownPicture render_shown_picture() {
+    ShownPicture s;
+    const EfbRect vp = output_viewport(g_present_wide);
+    s.x = vp.x;
+    s.y = g_win_h - vp.y - vp.h;
+    s.w = vp.w;
+    s.h = vp.h;
+    s.guest_w = (int)g_shown_w;
+    s.guest_h = (int)g_shown_h;
+    s.narrow = g_present_wide ? g_wide_s : 1.0f;
+    return s;
+}
+
+bool render_last_dumped() { return g_last_dumped; }
 
 bool render_execute(Batch& b) {
     match_output_step();

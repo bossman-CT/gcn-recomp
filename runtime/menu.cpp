@@ -35,6 +35,12 @@ void set_open(bool open) { g_open = open; }
 
 void hint(const char* (*text)()) { hint_list().push_back(text); }
 const std::vector<const char* (*)()>& hints() { return hint_list(); }
+static std::vector<void (*)(std::vector<Label>&)>& label_list() {
+    static auto* v = new std::vector<void (*)(std::vector<Label>&)>;
+    return *v;
+}
+void labels(void (*fn)(std::vector<Label>& out)) { label_list().push_back(fn); }
+const std::vector<void (*)(std::vector<Label>&)>& label_sources() { return label_list(); }
 
 void ask(const char* question, void (*yes)()) {
     g_question = Question{question, yes};

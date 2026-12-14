@@ -152,9 +152,14 @@ updater and quits. With the two switches above, the picture shows the page or th
 A run with `GCN_MENU_OPEN` leaves the default `settings.txt` alone; with `--settings=<path>`
 it saves to that file as a player's run would, which tests the round trip.
 
-A game can put two things over the picture itself (`runtime/menu.h`): a hint, one line at
+A game can put three things over the picture itself (`runtime/menu.h`): a hint, one line at
 the bottom right while the menu is closed, whenever a function it registers returns one
-(`menu::hint`); and a yes/no question (`menu::ask`), which opens the menu window in its
+(`menu::hint`); labels, while the menu is closed, which a function it registers fills each
+frame (`menu::labels`): each is a line of text in a box, placed by its centre in the guest
+picture's pixels, with its text height in those pixels too, so that it stays on what the
+game drew there at any window size and aspect (`gx::render_shown_picture` says where the
+picture is; a frame shown wide narrows a label toward the middle as it does the game's
+centred 2D draws); and a yes/no question (`menu::ask`), which opens the menu window in its
 place with the game paused and its pad at rest, as the menu does, even with "Let the game
 keep the controller" on. Yes (A, Enter, a click) runs the game's function; No, B, Esc,
 Start and Back close it. `menu::quit` ends the run as the menu's Quit does. A question
@@ -422,6 +427,10 @@ dumped stretched to its aspect. `GCN_WIDE_LOG=N` reports, every Nth frame, how f
 presented in, at the window's size, after any upscaling (graphics.md, "Upscaling"). With
 `--hidden`, `--window=WxH` sets that size. `GCN_UPSCALE_TIMING=1` prints the GPU time the
 present takes, averaged over 300 presents.
+`GCN_DUMP_WINDOW=1` writes, beside each frame dump, the window as it shows that frame:
+`window_<n>.png`, at the window's size, with the overlay over the picture (a game's labels
+and hint, a toast). The frame dumps are taken before the overlay is drawn, so they never
+show it. With `--hidden`, `--window=WxH` sets the size.
 
 ## Recording a movie
 

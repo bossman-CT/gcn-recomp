@@ -17,6 +17,10 @@ struct PadState {
 };
 
 void pad_set_state(int chan, const PadState& s);
+// The state the guest last read on `chan`: the live pad, or the replay's or the netplay
+// session's in its place (input_pad_poll), as the input log records it. For a game's code
+// that must act on the input the guest saw, so that a replay acts the same.
+PadState pad_polled(int chan);
 // Whether the game has the pad's rumble motor running: the low bits of the poll command
 // in the channel's output buffer (PADControlMotor).
 bool pad_motor(int chan);

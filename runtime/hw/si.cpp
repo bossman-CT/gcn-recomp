@@ -17,6 +17,11 @@ PadState pad_live(int chan) {
     std::lock_guard<std::mutex> lk(g_pad_mutex);
     return g_pads[chan & 3];
 }
+static PadState g_polled[4];
+PadState pad_polled(int chan) {
+    std::lock_guard<std::mutex> lk(g_pad_mutex);
+    return g_polled[chan & 3];
+}
 static PadState pad_get(int chan) {
     // Replay substitutes the logged state for the live one, and netplay the state it latched
     // at the last SI tick for both players; recording sees what the guest actually read,
@@ -24,6 +29,10 @@ static PadState pad_get(int chan) {
     PadState p;
     if (!netplay::pad(chan, p)) p = pad_live(chan);
     input_pad_poll(chan, p);
+    {
+        std::lock_guard<std::mutex> lk(g_pad_mutex);
+        g_polled[chan & 3] = p;
+    }
     return p;
 }
 
