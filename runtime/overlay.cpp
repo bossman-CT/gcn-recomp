@@ -514,6 +514,34 @@ static void draw_game_hint(const char* text) {
     ImGui::End();
 }
 
+static const char* default_status() {
+    return captures_input() ? "F1, Esc or the controller's Back closes the menu." : "F1 or Esc closes the menu.";
+}
+
+// The height of the help line under the pages: enough for the longest text any entry of the
+// tree can put there at `wrap` wide, so that the layout stays still as the cursor moves.
+static float status_height(const std::map<std::string, Menu>& tree, float wrap) {
+    float h = 0.0f;
+    auto fit = [&](const std::string& text) { h = std::max(h, ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap).y); };
+    fit(default_status());
+    fit("Back to the default.");
+    for (const auto& [m, menu] : tree)
+        for (const auto& [p, page] : menu)
+            for (const auto& [s, section] : page)
+                for (const Entry& e : section) {
+                    if (e.button && e.button->help) fit(e.button->help);
+                    if (!e.setting) continue;
+                    // The longest it can be: the help and every note draw_setting may add to it.
+                    std::string text = e.setting->help_text() ? e.setting->help_text() : "";
+                    auto add = [&](const char* more) { text += (text.empty() ? "" : " ") + std::string(more); };
+                    if (e.setting->disabled_why()) add(e.setting->disabled_why());
+                    if (e.setting->flag_bits() & settings::Restart) add("Takes effect after a restart.");
+                    if (e.setting->overridden()) add("Set from the command line for this run.");
+                    fit(text);
+                }
+    return h;
+}
+
 static void draw_menu(float scale) {
     if (g_asking) {
         draw_question();
@@ -528,11 +556,23 @@ static void draw_menu(float scale) {
                              ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.94f);
     if (g_focus) ImGui::SetNextWindowFocus();
+    // The window itself never scrolls: its parts have fixed sizes, and the pages and the help
+    // line scroll on their own.
     ImGui::Begin(GCN_APP_LABEL "###menu", nullptr,
                  ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
-                     ImGuiWindowFlags_NoSavedSettings);
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+                     ImGuiWindowFlags_NoScrollWithMouse);
     g_status.clear();
-    const float footer = ImGui::GetTextLineHeightWithSpacing() * 2.6f;
+    // The help line's height comes from every text it can show, not from the one shown now
+    // (a long one used to push the window into scrolling, and the pages with it). It takes
+    // at least two lines and at most 40% of the window; past that it scrolls.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float line = ImGui::GetTextLineHeight();
+    const float status_lo = line * 2.0f + style.ItemSpacing.y;
+    const float status_h = std::clamp(status_height(tree, avail.x), status_lo, std::max(status_lo, avail.y * 0.4f));
+    // Under the pages: the item spacing, the separator and its spacing, then the help line.
+    const float footer = status_h + style.ItemSpacing.y * 2.0f + 1.0f;
     ImGui::BeginChild("##menus", ImVec2(130.0f * scale, -footer), ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened);
     for (const std::string& m : order) {
         const bool sel = m == g_menu;
@@ -563,9 +603,15 @@ static void draw_menu(float scale) {
     }
     ImGui::EndChild();
     ImGui::Separator();
-    if (g_status.empty())
-        g_status = captures_input() ? "F1, Esc or the controller's Back closes the menu." : "F1 or Esc closes the menu.";
+    if (g_status.empty()) g_status = default_status();
+    // Its scroll goes back to the top when the text changes.
+    static std::string shown;
+    const bool changed = shown != g_status;
+    shown = g_status;
+    ImGui::BeginChild("##status", ImVec2(0, status_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoNav);
+    if (changed) ImGui::SetScrollY(0.0f);
     ImGui::TextWrapped("%s", g_status.c_str());
+    ImGui::EndChild();
     ImGui::End();
     g_focus = false;
 }
