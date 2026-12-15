@@ -793,7 +793,15 @@ void clock_fast_until_replay_end() {
 void clock_pace() {
     clock_log();
     if (!g_virtual_clock) return;
-    if (const uint64_t edges = input_replay_take_jump(g_vcount)) clock_jump(edges);
+    if (const uint64_t edges = input_replay_take_jump(g_vcount)) {
+        clock_jump(edges);
+        // GCN_REPLAY_FREE_JUMPS=1: a paced replay makes the recorded jump (the guest sees
+        // the same time) but moves the pacer's anchor with it, so it does not sleep out the
+        // time the recording lost. Its frame rate is then the build's, not the recording's.
+        static const bool free_jumps = getenv("GCN_REPLAY_FREE_JUMPS") != nullptr;
+        if (free_jumps && g_time_scale > 0)
+            g_pace_offset_ns += (int64_t)((double)edges * g_ticks_per_edge * (1e9 / TB_FREQ) / g_time_scale);
+    }
     if (g_shared_jump_ms && g_vcount > g_shared_jump_after) {
         // A jump both netplay sides chose (clock_shared_jump). Integer arithmetic, so both
         // turn the same milliseconds into the same back-edge count.

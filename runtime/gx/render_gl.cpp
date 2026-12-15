@@ -23,6 +23,8 @@ bool write_png(const char* path, const uint8_t* rgba, int w, int h);
 
 namespace gx {
 
+bool stalls_on();  // gx.h: GCN_STALLS
+
 static const int EFB_W = 640, EFB_H = 528;
 
 // The renderer's half of GCN_FRAMETIME (see xf.cpp): one line per batch with the time
@@ -4891,11 +4893,11 @@ static void upload_textures(const Batch& b) {
 // `again` draws a batch this function has just drawn: the textures and vertices are
 // already up, and it is the same frame to the texture cache.
 // ---------------------------------------------------------------------------
-// Depth peeks (PeekSnapshot in render.h). At a CmdType::PeekZ the EFB's depth is drawn into a
-// 640x528 colour target as 24-bit Z in three bytes -- the sample in the middle of each hardware
-// pixel's block, so the scale does not matter to the reader -- and read back into a pixel
-// buffer, which costs the GPU a small pass and the CPU nothing; the fence says when the bytes
-// are there. They are taken off by the end of the next batch, which the GPU has long finished:
+// Depth peeks (PeekSnapshot in render.h). At a CmdType::PeekZ the EFB's depth is turned into
+// 640x528 values of 24-bit Z -- the sample in the middle of each hardware pixel's block, so the
+// scale does not matter to the reader -- written into a pixel buffer by a transform-feedback
+// pass (kPeekFeedbackVS), which costs the GPU a small pass and the CPU nothing; the fence says
+// when the values are there. They are taken off by the end of the next batch, which the GPU has long finished:
 // a frame's worth of work lies between, so the read never stalls the pipeline. (A depth blit
 // down to the hardware's size, and a depth read-back, were each tried first: both made the
 // driver wait for the GPU, tens of milliseconds a read.) Not on ES, which has no
@@ -4933,6 +4935,58 @@ void main() {
 }
 )";
 
+// The same, as a transform-feedback pass: one point per hardware pixel, in the order a read-back
+// of the colour target gives them (bottom row first), whose 24-bit Z is captured into the pixel
+// buffer as a uint. The sums are kPeekFS's, line for line, so the values are the same.
+//
+// This is the default because, to the driver, it is an ordinary draw. A glReadPixels into a
+// pixel buffer is meant to return at once as well, but a driver that runs the GL on a thread of
+// its own answers it in step with that thread: the render thread waited there for every call
+// before it in the frame, 7 ms and more a read in a busy scene, in either byte order.
+// GCN_PEEK_READPIXELS=1 draws into the colour target and reads it back instead, to compare;
+// GCN_PEEK_VERIFY=1 does both and counts the snapshots that differ.
+static const char* kPeekFeedbackVS = GCN_GLSL_VERSION R"(
+uniform sampler2D u_depth;
+uniform float u_scale;
+uniform int u_w;
+flat out uint o_z;
+void main() {
+    ivec2 p = ivec2(gl_VertexID % u_w, gl_VertexID / u_w);
+    ivec2 a = ivec2(floor(vec2(p) * u_scale + 0.5));
+    ivec2 b = ivec2(floor(vec2(p + ivec2(1)) * u_scale + 0.5));
+    float z = texelFetch(u_depth, (a + b) / 2, 0).r;
+    o_z = min(uint(z * 16777215.0 + 0.5), 16777215u);
+    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+}
+)";
+static const char* kPeekFeedbackFS = GCN_GLSL_VERSION R"(
+out vec4 o;
+void main() { o = vec4(0.0); }
+)";
+// With glBufferStorage the pixel buffers stay mapped (persistent, coherent): once the fence
+// has signalled, the values are read where they lie. Mapping a buffer is a wait of the same
+// kind as glReadPixels on such a driver -- for every call before it -- so filing a snapshot
+// with glMapBufferRange cost the render thread most of what the read had. Without it (GL
+// below 4.4, as on macOS), each is mapped to be read, as before.
+static const uint8_t* g_peek_map[kPeekBuffers];
+static GLuint g_peek_fb_prog, g_peek_vao, g_peek_verify_pbo[kPeekBuffers];
+static GLint g_peek_fb_u_depth, g_peek_fb_u_scale, g_peek_fb_u_w;
+static uint64_t g_peek_verified, g_peek_differ;
+
+static bool peek_readpixels() {
+    static const bool on = getenv("GCN_PEEK_READPIXELS") != nullptr;
+    return on;
+}
+static bool peek_verify() {
+    static const bool on = getenv("GCN_PEEK_VERIFY") != nullptr;
+    return on;
+}
+
+// GCN_STALLS (gx.h): the render thread's time in the depth snapshots, and the GPU's time for
+// each frame's batch, printed every 120 frames.
+static double g_peek_read_ms, g_peek_take_ms;
+static uint32_t g_peek_takes;
+
 static void peek_init() {
     g_peek_ready = true;
     glGenFramebuffers(1, &g_peek_fbo);
@@ -4954,12 +5008,45 @@ static void peek_init() {
     g_peek_u_scale = glGetUniformLocation(g_peek_prog, "u_scale");
     g_peek_u_rect = glGetUniformLocation(g_peek_prog, "u_rect");
     glGenBuffers(kPeekBuffers, g_peek_pbo);
+    const GLsizeiptr bytes = (GLsizeiptr)EFB_W * EFB_H * 4;
+    const GLbitfield persistent = GL_MAP_READ_BIT | kGlMapPersistent | kGlMapCoherent;
     for (int i = 0; i < kPeekBuffers; i++) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, g_peek_pbo[i]);
-        glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)EFB_W * EFB_H * 4, nullptr, GL_STREAM_READ);
+        if (gl_buffer_storage && !peek_readpixels()) {
+            gl_buffer_storage(GL_PIXEL_PACK_BUFFER, bytes, nullptr, persistent | kGlClientStorage);
+            g_peek_map[i] = (const uint8_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, persistent);
+        } else {
+            glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
+        }
+    }
+    if (peek_verify()) {
+        glGenBuffers(kPeekBuffers, g_peek_verify_pbo);
+        for (int i = 0; i < kPeekBuffers; i++) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, g_peek_verify_pbo[i]);
+            glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)EFB_W * EFB_H * 4, nullptr, GL_STREAM_READ);
+        }
     }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+    if (!peek_readpixels()) {
+        g_peek_fb_prog = glCreateProgram();
+        glAttachShader(g_peek_fb_prog, compile(GL_VERTEX_SHADER, kPeekFeedbackVS));
+        glAttachShader(g_peek_fb_prog, compile(GL_FRAGMENT_SHADER, kPeekFeedbackFS));
+        const char* varying = "o_z";
+        glTransformFeedbackVaryings(g_peek_fb_prog, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+        glLinkProgram(g_peek_fb_prog);
+        GLint ok;
+        glGetProgramiv(g_peek_fb_prog, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[4096];
+            glGetProgramInfoLog(g_peek_fb_prog, sizeof(log), nullptr, log);
+            fatal("program link failed: %s", log);
+        }
+        g_peek_fb_u_depth = glGetUniformLocation(g_peek_fb_prog, "u_depth");
+        g_peek_fb_u_scale = glGetUniformLocation(g_peek_fb_prog, "u_scale");
+        g_peek_fb_u_w = glGetUniformLocation(g_peek_fb_prog, "u_w");
+        glGenVertexArrays(1, &g_peek_vao);   // no attributes: the shader works from gl_VertexID
+    }
 }
 
 // The widescreen maps in force where the marker at command `ci` lies: those of the scene's
@@ -5005,13 +5092,36 @@ static void peek_publish() {
         s.h = EFB_H;
         s.regions = std::move(p.regions);
         if (done) {
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, g_peek_pbo[p.buffer]);
-            const uint8_t* m = (const uint8_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)EFB_W * EFB_H * 4, GL_MAP_READ_BIT);
+            const uint8_t* m = g_peek_map[p.buffer];
+            if (!m) {
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, g_peek_pbo[p.buffer]);
+                m = (const uint8_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)EFB_W * EFB_H * 4, GL_MAP_READ_BIT);
+            }
             if (m) {
                 s.depth.resize((size_t)EFB_W * EFB_H);
-                for (size_t i = 0; i < s.depth.size(); i++)
-                    s.depth[i] = (uint32_t)m[i * 4] << 16 | (uint32_t)m[i * 4 + 1] << 8 | m[i * 4 + 2];
-                glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                if (peek_readpixels()) {
+                    for (size_t i = 0; i < s.depth.size(); i++)
+                        s.depth[i] = (uint32_t)m[i * 4] << 16 | (uint32_t)m[i * 4 + 1] << 8 | m[i * 4 + 2];
+                } else {
+                    memcpy(s.depth.data(), m, s.depth.size() * 4);
+                }
+                if (!g_peek_map[p.buffer]) glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+            }
+            if (m && peek_verify() && !peek_readpixels()) {
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, g_peek_verify_pbo[p.buffer]);
+                const uint8_t* v = (const uint8_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)EFB_W * EFB_H * 4, GL_MAP_READ_BIT);
+                if (v) {
+                    size_t differ = 0;
+                    for (size_t i = 0; i < s.depth.size(); i++)
+                        differ += s.depth[i] != ((uint32_t)v[i * 4] << 16 | (uint32_t)v[i * 4 + 1] << 8 | v[i * 4 + 2]);
+                    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                    g_peek_verified++;
+                    g_peek_differ += differ != 0;
+                    if (differ) fprintf(stderr, "[peek] VERIFY: frame %u group %u: %zu pixels differ\n", p.frame, p.group, differ);
+                    if (g_peek_verified % 600 == 0)
+                        fprintf(stderr, "[peek] VERIFY: %llu snapshots compared, %llu differ\n", (unsigned long long)g_peek_verified,
+                                (unsigned long long)g_peek_differ);
+                }
             }
             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         }
@@ -5045,6 +5155,7 @@ static void peek_take(const Batch& b, size_t ci) {
     }
     static const bool peeklog = getenv("GCN_PEEKLOG") != nullptr;
     const auto t0 = peeklog ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto t_take = std::chrono::steady_clock::now();
     if (peeklog) {
         size_t before = 0, total = 0;
         for (size_t i = 0; i < b.cmds.size(); i++) {
@@ -5061,26 +5172,53 @@ static void peek_take(const Batch& b, size_t ci) {
     glDisable(GL_CULL_FACE);
     g_gl_cull = 0;
     glColorMask(1, 1, 1, 1);
-    glBindFramebuffer(GL_FRAMEBUFFER, g_peek_fbo);
-    glViewport(0, 0, EFB_W, EFB_H);
-    glUseProgram(g_peek_prog);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, g_efb_depth);
     glBindSampler(0, 0);
-    glUniform1i(g_peek_u_depth, 0);
-    glUniform1f(g_peek_u_scale, g_scale);
-    glUniform4f(g_peek_u_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+    const bool stats = stalls_on();
+    const auto t_read = peeklog || stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (!peek_readpixels()) {
+        glUseProgram(g_peek_fb_prog);
+        glUniform1i(g_peek_fb_u_depth, 0);
+        glUniform1f(g_peek_fb_u_scale, g_scale);
+        glUniform1i(g_peek_fb_u_w, EFB_W);
+        glBindVertexArray(g_peek_vao);
+        glEnable(GL_RASTERIZER_DISCARD);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, g_peek_pbo[buffer]);
+        glBeginTransformFeedback(GL_POINTS);
+        glDrawArrays(GL_POINTS, 0, EFB_W * EFB_H);
+        glEndTransformFeedback();
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+        glDisable(GL_RASTERIZER_DISCARD);
+    }
+    if (peek_readpixels() || peek_verify()) {
+        glBindFramebuffer(GL_FRAMEBUFFER, g_peek_fbo);
+        glViewport(0, 0, EFB_W, EFB_H);
+        glUseProgram(g_peek_prog);
+        glUniform1i(g_peek_u_depth, 0);
+        glUniform1f(g_peek_u_scale, g_scale);
+        glUniform4f(g_peek_u_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+        glBindVertexArray(g_copy_vao);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, peek_readpixels() ? g_peek_pbo[buffer] : g_peek_verify_pbo[buffer]);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(0, 0, EFB_W, EFB_H, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
     glBindVertexArray(g_copy_vao);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, g_peek_pbo[buffer]);
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    glReadPixels(0, 0, EFB_W, EFB_H, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    const double read_ms = peeklog || stats ? ms_since(t_read) : 0.0;
     PeekPending p{c.first, c.count, g_peek_batch, buffer, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), {}};
     peek_regions(b, ci, p.regions);
     g_peek_pending.push_back(std::move(p));
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
-    if (peeklog) fprintf(stderr, "[peek] frame %u group %u queued in %.3f ms (render thread)\n", c.first, c.count, ms_since(t0));
+    if (stats) {
+        g_peek_read_ms += read_ms;
+        g_peek_take_ms += ms_since(t_take);
+        g_peek_takes++;
+    }
+    if (peeklog)
+        fprintf(stderr, "[peek] frame %u group %u queued in %.3f ms (render thread), %.3f ms of it the read\n", c.first, c.count,
+                ms_since(t0), read_ms);
 }
 #endif
 
@@ -5590,12 +5728,54 @@ ShownPicture render_shown_picture() {
 
 bool render_last_dumped() { return g_last_dumped; }
 
+// GCN_STALLS: the GPU's time for each batch (a timer query, read four frames later), and the
+// render thread's in it, with the depth snapshots' share.
+static void batch_stats(bool begin) {
+#ifndef GCN_GL_ES
+    if (!stalls_on()) return;
+    static GLuint q[4];
+    static uint32_t n, pending;
+    static double gpu_ms, cpu_ms, frames, gpu_frames;
+    static std::chrono::steady_clock::time_point t0;
+    if (!q[0]) glGenQueries(4, q);
+    if (begin) {
+        GLuint ready = 0;
+        if (pending & (1u << (n & 3))) glGetQueryObjectuiv(q[n & 3], GL_QUERY_RESULT_AVAILABLE, &ready);
+        if (ready) {   // not ready yet: that frame goes uncounted, rather than wait for it
+            GLuint64 ns = 0;
+            glGetQueryObjectui64v(q[n & 3], GL_QUERY_RESULT, &ns);
+            gpu_ms += ns / 1e6;
+            gpu_frames++;
+        }
+        glBeginQuery(GL_TIME_ELAPSED, q[n & 3]);
+        t0 = std::chrono::steady_clock::now();
+        return;
+    }
+    glEndQuery(GL_TIME_ELAPSED);
+    pending |= 1u << (n & 3);
+    n++;
+    cpu_ms += ms_since(t0);
+    if (++frames >= 120) {
+        fprintf(stderr, "[render] per frame over %.0f: render thread %.2f ms, of it depth snapshots %.2f ms (%.2f takes, read %.2f ms); GPU %.2f ms\n",
+                frames, cpu_ms / frames, g_peek_take_ms / frames, g_peek_takes / frames, g_peek_read_ms / frames,
+                gpu_frames ? gpu_ms / gpu_frames : 0.0);
+        frames = gpu_frames = cpu_ms = gpu_ms = 0;
+        g_peek_take_ms = g_peek_read_ms = 0;
+        g_peek_takes = 0;
+    }
+#else
+    (void)begin;
+#endif
+}
+
 bool render_execute(Batch& b) {
     match_output_step();
     frame_observe(b, nullptr);
     panel_hide(b);
     wide_plan(b);
+    batch_stats(true);
     const bool presented = execute_batch(b, true);
+    batch_stats(false);
     g_wide_plan.clear();
     g_frame_wide = false;
     return presented;

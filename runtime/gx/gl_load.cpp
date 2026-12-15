@@ -3,6 +3,8 @@
 #include "gl.h"
 #include <cstring>
 
+GlBufferStorageProc gl_buffer_storage;
+
 int gl_load_with(GLLoadProc proc) {
 #if defined(__APPLE__) && !defined(GCN_GL_ES)
     (void)proc;
@@ -26,6 +28,16 @@ int gl_load_with(GLLoadProc proc) {
     }
 #else
     v = gladLoadGL((GLADloadfunc)proc);
+    if (v) {
+        bool storage = GLAD_VERSION_MAJOR(v) * 10 + GLAD_VERSION_MINOR(v) >= 44;
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n && !storage; i++) {
+            const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+            storage = e && !strcmp(e, "GL_ARB_buffer_storage");
+        }
+        if (storage) gl_buffer_storage = (GlBufferStorageProc)proc("glBufferStorage");
+    }
 #endif
     if (!v) return 0;
     return GLAD_VERSION_MAJOR(v) * 10 + GLAD_VERSION_MINOR(v);

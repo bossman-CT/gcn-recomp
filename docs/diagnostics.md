@@ -594,7 +594,11 @@ on the renderer, and how many token reads were answered a frame behind
 (`GCN_GX_TOKEN_LAG`, see "Threads" in `graphics.md`). A thread's frame time minus its
 stalls is its own work, which is what tells the stage that sets the pace from the ones
 waiting on it. `GCN_GX_TOKEN_EAGER=1` makes the guest wait for the front end at every
-token, as it once did.
+token, as it once did. With the GL renderer it also prints, every 120 frames, a `[render]`
+line: the render thread's time per frame for its batch, the part of it spent on depth
+snapshots (how many, and the time of the call that writes each), and the GPU's time for the
+batch, from a timer query read some frames later (a frame whose result is not ready yet is
+left out, so the line never waits for the GPU).
 
 Which stage sets the pace is easy to misread. In an unpaced harness run the guest does not
 wait at the end of a frame (`kFeMaxFrames` applies in real time only), so it runs ahead and
@@ -624,6 +628,13 @@ rate, replay by time (`GCN_REPLAY_BY_TIME=1`, above): that makes none of the rec
 and a replay makes none of its own, so a late frame slows the game down instead and the
 presented frames per wall-clock second show what the PC can do (with `GCN_FAST_UNTIL` to reach
 the stretch).
+
+A replay by time is not exact, though, and over a long recording the game can go another way
+(a run of more than two hours parted from its recording before the stretch to measure). Then
+replay by poll with `GCN_REPLAY_FREE_JUMPS=1`: each recorded jump is still made at its count,
+so the guest is the recording's, but the pacer's anchor moves with it, so the replay does not
+sleep out the time the recording lost. Its presented frames then show the build's speed where
+the recording was late, and the recording's pace (no faster than real time) where it was not.
 
 `<game>_bench` runs the game with no graphics, audio or input, unpaced, and reports how fast
 the guest advances; `--warmup=N` (default 8) excludes boot from the steady-state figure. Its

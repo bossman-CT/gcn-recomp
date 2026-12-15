@@ -68,3 +68,14 @@ int gl_load_with(GLLoadProc proc);
 // anything it rates high or medium, each distinct message counted rather than repeated.
 // Needs a context created with the debug flag. False if the driver has no debug output.
 bool gl_debug_enable(GLLoadProc proc);
+
+// glBufferStorage (GL 4.4 / ARB_buffer_storage), which a 3.3 core profile does not have:
+// resolved by gl_load_with when the driver offers it, else null. The constants are 4.4's.
+#ifdef GLAD_API_PTR
+#define GLAPIENTRY_GCN GLAD_API_PTR
+#else
+#define GLAPIENTRY_GCN
+#endif
+using GlBufferStorageProc = void(GLAPIENTRY_GCN*)(GLenum target, GLsizeiptr size, const void* data, GLbitfield flags);
+extern GlBufferStorageProc gl_buffer_storage;
+constexpr GLbitfield kGlMapPersistent = 0x0040, kGlMapCoherent = 0x0080, kGlClientStorage = 0x0200;

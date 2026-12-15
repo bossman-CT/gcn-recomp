@@ -1208,13 +1208,23 @@ batch, so it cannot be handed the EFB as it stands at its read. Instead:
 - a read (the first of a run with no command between them, a "group") leaves a `PeekZ` marker
   in the command stream, through the same queue as view turns and draw tags (`efb_peek`,
   fifo.cpp), so the front end puts it into the batch at the right place among the draws;
-- where the renderer reaches the marker it draws the EFB's depth into a 640x528 colour target
-  as the three bytes of the 24-bit Z, one sample per hardware pixel whatever the internal scale
-  (the block's middle sample), reads that into a pixel buffer behind a fence, and files it as a
-  `PeekSnapshot` (render.h) at the end of the next batch, by which time the GPU is done with it.
-  That is a small GPU pass and, on the render thread, about 0.3 ms to queue and 0.4 ms to file,
-  and it never waits for the GPU. A depth blit down to 640x528, and a depth read-back, were each
-  tried first and each made the driver wait for the GPU tens of milliseconds;
+- where the renderer reaches the marker it writes the EFB's depth into a pixel buffer as
+  640x528 values of 24-bit Z, one sample per hardware pixel whatever the internal scale (the
+  block's middle sample), behind a fence, and files it as a `PeekSnapshot` (render.h) at the
+  end of the next batch, by which time the GPU is done with it. The values are written by a
+  transform-feedback pass: one point per pixel, captured as a uint, with no rasterizing. That is
+  a small GPU pass and, on the render thread, well under 0.1 ms to queue. Where the GL has
+  buffer storage (4.4, or `ARB_buffer_storage`) the pixel buffers stay mapped (persistent and
+  coherent), so filing a snapshot is a copy of 1.3 MB and never waits. Without it, each file
+  maps the buffer with `glMapBufferRange`, which on a threaded driver waits for the driver's
+  thread like `glReadPixels` below (several ms a frame in a busy scene). A depth blit down to
+  640x528, and a depth read-back, were each
+  tried first and each made the driver wait for the GPU tens of milliseconds. The pass that
+  came next drew the values into a 640x528 colour target and read it with `glReadPixels` into
+  the pixel buffer. On a driver that runs the GL on a thread of its own, that call waits until
+  the driver's thread has done every call before it: in a busy scene, 7 ms and more a read, on
+  the render thread, in either byte order. `GCN_PEEK_READPIXELS=1` uses that path again, to
+  compare; `GCN_PEEK_VERIFY=1` runs both and counts the snapshots that differ (none should);
 - a read is answered from the snapshot of the same group `kPeekLag` (3) frames earlier, taken
   as the GPU had drawn up to that point of the frame. The guest waits for the snapshot if
   the renderer is behind (`GCN_STALLS` counts it as finish), which in practice it is not.
