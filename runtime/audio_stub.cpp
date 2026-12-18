@@ -10,3 +10,5 @@ void audio_push_dma(const int16_t*, uint32_t) {}
 
 DtkState g_dtk;
 std::mutex g_dtk_mutex;
+// The menu's Audio page, where a build without sound has one.
+void audio_set_leveling(bool) {}

@@ -5,6 +5,7 @@
 #include "report.h"
 #include "settings.h"
 #include "update.h"
+#include "hw/ax.h"
 #include "gx/gl.h"
 #include "gx/render_gl.h"
 #include <SDL.h>
@@ -17,6 +18,7 @@
 #include <string>
 
 void audio_set_volume(float v);
+void audio_set_leveling(bool on);
 
 namespace overlay {
 
@@ -140,6 +142,28 @@ static auto& s_volume = settings::slider("audio.master_volume", "Audio/Volume", 
                             .format("%d%%")
                             .help("Everything the game plays.")
                             .on_change([](int v) { audio_set_volume(v / 100.0f); });
+// A volume per group, for a game that sorts its voices (hw/ax.h): what the device plays only.
+static bool has_groups() { return ax_has_voice_classifier(); }
+static auto& s_music = settings::slider("audio.music_volume", "Audio/Volume", "Music", 100, 0, 100)
+                           .format("%d%%")
+                           .help("The music, under the master volume.")
+                           .visible_if(has_groups)
+                           .on_change([](int v) { audio_set_group_volume(kGroupMusic, v / 100.0f); });
+static auto& s_effects = settings::slider("audio.effects_volume", "Audio/Volume", "Effects", 100, 0, 100)
+                             .format("%d%%")
+                             .help("Sound effects, under the master volume.")
+                             .visible_if(has_groups)
+                             .on_change([](int v) { audio_set_group_volume(kGroupEffects, v / 100.0f); });
+static auto& s_voices = settings::slider("audio.voice_volume", "Audio/Volume", "Voices", 100, 0, 100)
+                            .format("%d%%")
+                            .help("Speech, under the master volume.")
+                            .visible_if(has_groups)
+                            .on_change([](int v) { audio_set_group_volume(kGroupVoices, v / 100.0f); });
+static auto& s_leveling = settings::toggle("audio.leveling", "Audio/Volume", "Even out loudness")
+                              .help("Makes loud parts quieter and keeps every peak under the top of the scale, so "
+                                    "quiet speech and loud music are closer in level and nothing clips. Off plays "
+                                    "the game's own levels.")
+                              .on_change([](bool on) { audio_set_leveling(on); });
 
 // ---- Help ----
 static void draw_about() {
@@ -318,6 +342,10 @@ void pages_startup(float& scale, bool& match_window, bool& fullscreen, bool aspe
         gx::render_set_aspect(kAspects[s_aspect.get()]);
     }
     audio_set_volume(s_volume.get() / 100.0f);
+    audio_set_group_volume(kGroupMusic, s_music.get() / 100.0f);
+    audio_set_group_volume(kGroupEffects, s_effects.get() / 100.0f);
+    audio_set_group_volume(kGroupVoices, s_voices.get() / 100.0f);
+    audio_set_leveling(s_leveling.get());
     apply_upscaling();
 }
 

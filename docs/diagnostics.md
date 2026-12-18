@@ -770,6 +770,31 @@ console's mix either way, and the AI DMA plays the enhanced copy in its place
 (`ax_host_block`). `GCN_AIDWAV` records what the DMA plays, so it has the enhanced mix when
 that is on.
 
+**Levels.** `GCN_AIDWAV` is the capture to measure a game's levels with: it is timed by the
+guest, so it is complete under `--fast`, where `GCN_WAV` (what the device took, after the
+32-to-48 kHz step and the device-side options below) drops what the ring cannot hold. The
+AX command 0x12 is the AX library's compressor (`AXSetCompressor`): the library sends it every
+frame while it is on, with a threshold, a release time and its gain table in guest memory,
+and the HLE applies it to main left and right as the ucode does (the table's rows are the
+library's own; Dolphin's AX HLE does the same). `GCN_AXSTATS` prints how many frames went over
+its threshold. Before it was applied, a game with the compressor on played up to about 4 dB
+louder than the console wherever it went over, and clipped there. `GCN_AXSTATS` also counts
+the commands each list used, which says whether a game uses the compressor at all.
+
+`GCN_AXVOICES=<file>` writes a line for each sound a voice plays, when it ends: its start and
+end (in 5 ms frames), the PB's address, format, stream and loop flags, sample addresses, pitch
+ratio, mixer control, send volumes, and the peak and RMS of what it put on main left. That is
+how to find which voices a game uses for music, effects and speech.
+
+**Sound groups.** A game that registers a classifier (`ax_set_voice_classifier`, `hw/ax.h`)
+gets Music, Effects and Voices volumes in Audio > Volume. Like Enhanced, they change only the
+block the AI DMA plays: the AX HLE keeps each group's share of main left and right, and what
+each aux bus returns into the main mix is scaled by the groups' volumes, weighted by what each
+group sent to that bus over the last second or so. Guest memory keeps the console's mix. At
+100% each nothing of this runs, and the output is the console's, byte for byte. The DVD
+audio stream is Music. Audio > Volume > Even out loudness (off by default) is a slow
+compressor and a limiter after the whole mix, on the host's side only.
+
 `GCN_CPU_SCALE=N` (or `clock_set_cpu_scale` from a game's sources) makes the emulated CPU
 N times as fast as the console's: the ticks per edge are divided by N, so the same frame of
 work takes 1/N of the virtual time. A game that paces itself on the retrace and is patched

@@ -7,10 +7,13 @@
 // callback its API hands it.
 #include "runtime.h"
 #include "hw/dtk.h"
+#include "hw/ax.h"
 #include "sinc.h"
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <mutex>
 #include <vector>
 
@@ -146,6 +149,41 @@ void audio_ring_stats(int* underruns, int* min_fill_ms) {
     g_stat_min_fill = SIZE_MAX;
 }
 
+// ---- Even out loudness (Audio > Volume), off by default ----
+// A slow compressor brings loud stretches down towards the level of quiet ones, and a
+// limiter keeps the peaks under the ceiling, so nothing clips. No look-ahead: it adds no
+// delay. Host-side, after the mix: the guest never sees it.
+static std::atomic<bool> g_level_on{false};
+void audio_set_leveling(bool on) { g_level_on = on; }
+static void level(int16_t* out, int frames) {
+    static float ms = 0, comp = 1, lim = 1;
+    if (!g_level_on.load(std::memory_order_relaxed)) {
+        ms = 0; comp = lim = 1;
+        return;
+    }
+    constexpr float kThreshold = -24.0f, kRatio = 3.0f, kMakeup = 1.585f;  // +4 dB
+    constexpr float kCeiling = 0.891f * 32768;                             // -1 dBFS
+    const float a_ms = 1 - std::exp(-1.0f / (0.030f * OUT_RATE));          // level: 30 ms
+    const float a_att = 1 - std::exp(-1.0f / (0.020f * OUT_RATE));         // gain down: 20 ms
+    const float a_rel = 1 - std::exp(-1.0f / (0.500f * OUT_RATE));         // gain up: 500 ms
+    const float a_lim = 1 - std::exp(-1.0f / (0.080f * OUT_RATE));         // limiter release: 80 ms
+    for (int i = 0; i < frames; i++) {
+        float l = out[2 * i], r = out[2 * i + 1];
+        const float p = std::max(std::fabs(l), std::fabs(r)) / 32768;
+        ms += (p * p - ms) * a_ms;
+        const float db = 10 * std::log10(ms + 1e-12f);
+        const float want = db > kThreshold ? std::pow(10.0f, (kThreshold - db) * (1 - 1 / kRatio) / 20) : 1.0f;
+        comp += (want - comp) * (want < comp ? a_att : a_rel);
+        l *= comp * kMakeup;
+        r *= comp * kMakeup;
+        const float peak = std::max(std::fabs(l), std::fabs(r));
+        if (peak * lim > kCeiling) lim = kCeiling / peak;
+        else lim += (1 - lim) * a_lim;
+        out[2 * i] = (int16_t)std::clamp(std::lround(l * lim), -32768L, 32767L);
+        out[2 * i + 1] = (int16_t)std::clamp(std::lround(r * lim), -32768L, 32767L);
+    }
+}
+
 // ---- Mix one buffer ----
 //
 // Called from the backend's device callback, so it runs on an audio thread with a
@@ -216,15 +254,20 @@ void audio_render(int16_t* out, int frames) {
         const double step = (double)ai_stream_rate() / OUT_RATE;
         int32_t vl = (int32_t)ai_volume_left(), vr = (int32_t)ai_volume_right();
         if (g_music_muted) vl = vr = 0;
+        const int32_t music = audio_group_gain_q15(kGroupMusic);  // the menu's Music volume
         static double counter_frac;
         counter_frac += frames * step;
         uint32_t elapsed = (uint32_t)counter_frac;
         counter_frac -= elapsed;
         for (int i = 0; i < frames; i++) {
             if (g_dtk_buf_pos + 2 > g_dtk_buf.size() && !dtk_decode_block()) break;
-            int32_t l = g_dtk_buf[g_dtk_buf_pos], r = g_dtk_buf[g_dtk_buf_pos + 1];
-            out[2 * i] = (int16_t)std::clamp(out[2 * i] + l * vl / 255, -32768, 32767);
-            out[2 * i + 1] = (int16_t)std::clamp(out[2 * i + 1] + r * vr / 255, -32768, 32767);
+            int32_t l = g_dtk_buf[g_dtk_buf_pos] * vl / 255, r = g_dtk_buf[g_dtk_buf_pos + 1] * vr / 255;
+            if (music != 32768) {
+                l = (int32_t)(((int64_t)l * music) >> 15);
+                r = (int32_t)(((int64_t)r * music) >> 15);
+            }
+            out[2 * i] = (int16_t)std::clamp(out[2 * i] + l, -32768, 32767);
+            out[2 * i + 1] = (int16_t)std::clamp(out[2 * i + 1] + r, -32768, 32767);
             g_dtk_pos += step;
             while (g_dtk_pos >= 1.0) {
                 g_dtk_pos -= 1.0;
@@ -234,6 +277,7 @@ void audio_render(int16_t* out, int frames) {
         }
         ai_stream_advance(elapsed);
     }
+    level(out, frames);
     audio_wav_capture(out, frames);
     if (g_audio_tap) g_audio_tap(out, frames);
 }
