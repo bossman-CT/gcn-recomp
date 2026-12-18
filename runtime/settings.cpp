@@ -33,6 +33,9 @@ static std::vector<std::pair<std::string, std::string>>& unknown_lines() {
     return *v;
 }
 static std::vector<void (*)(uint32_t)>& guest_fns() { static auto* v = new std::vector<void (*)(uint32_t)>; return *v; }
+static std::vector<void (*)()>& first_start_fns() { static auto* v = new std::vector<void (*)()>; return *v; }
+static bool g_first_start = false;
+static bool g_no_first_start = false;
 // Filled at freeze(): the settings the guest reads, and those with work to do on its thread.
 static std::vector<Setting*> g_guest;
 static std::vector<Setting*> g_while_on;
@@ -236,7 +239,9 @@ static std::string unquote(const std::string& v) {
 void load() {
     if (const char* e = getenv("GCN_SETTINGS"); e && *e && path_ref() == "settings.txt") path_ref() = e;
     freeze();
-    if (FILE* f = fopen(path_ref().c_str(), "rb")) {
+    FILE* f = fopen(path_ref().c_str(), "rb");
+    g_first_start = !f && !g_no_first_start && !first_start_fns().empty();
+    if (f) {
         char line[1024];
         int n = 0;
         while (fgets(line, sizeof line, f)) {
@@ -265,9 +270,23 @@ void load() {
         }
         fclose(f);
     }
+    if (g_first_start) {
+        fprintf(stderr, "[settings] first start: no %s yet\n", path_ref().c_str());
+        g_dirty = false;
+        for (auto fn : first_start_fns()) fn();
+    }
+    // A first start's values are saved, so the file is made and the next start is no first start.
+    const bool keep = g_first_start && g_dirty;
     for (const auto& [key, value] : cli_sets()) set_override(key.c_str(), value.c_str());
-    g_dirty = false;
+    g_dirty = keep;
 }
+
+void on_first_start(void (*fn)()) {
+    if (g_frozen) fatal("settings: on_first_start after the settings were loaded");
+    first_start_fns().push_back(fn);
+}
+bool first_start() { return g_first_start; }
+void no_first_start() { g_no_first_start = true; }
 
 bool set_override(const char* key, const char* text) {
     Setting* s = find(key);

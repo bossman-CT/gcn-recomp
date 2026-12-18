@@ -130,6 +130,13 @@ open, and at exit, through a temporary file. A script that compares a replay's f
 should pass `--settings=` a file that doesn't exist, so the frames don't depend on the
 machine's settings.
 
+A run that finds no settings file is a first start. A game can give a new player values
+other than the defaults there (`settings::on_first_start`): they are applied after the
+missing file and before `--set`, and saved, so the file is made and the next start reads
+them from it. The defaults themselves stay, so a file that leaves a setting out keeps its
+meaning and a replay starts from the same values as before. A `--replay` run is never a
+first start; `stderr` says `[settings] first start` when one is.
+
 The menu (`runtime/overlay.cpp`) opens with F1, Esc, a controller's Back button, or L + R +
 Start held for a second, and pauses the guest at its next frame boundary
 (`guest_pause_gate`) while it's open: virtual time stands still, the audio device is paused,

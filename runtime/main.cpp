@@ -351,7 +351,9 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    // settings.txt, under the command line's own flags (overlay.h).
+    // settings.txt, under the command line's own flags (overlay.h). A replay is nobody's first
+    // start: it names a settings file that isn't there to be free of this PC's.
+    if (!replay_dir.empty()) settings::no_first_start();
     overlay::startup(argv, scale, match_window, fullscreen, aspect && *aspect);
     plat_install_crash_handlers(on_interrupt, on_fault);
     if (record_to && !record::start(record_to, record_w, record_h, 60)) return 1;

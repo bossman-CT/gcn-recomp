@@ -178,6 +178,21 @@ int list(FILE* out);
 // Reads the file (a missing one is fine), then applies --set. Call once, before the
 // guest starts and before anything reads a setting it needs at startup.
 void load();
+// ---- a player's first start ----
+// A first start is a run whose settings file is not there when load() reads it. A game can
+// give a new player values other than the defaults: `fn` runs on the main thread inside
+// load(), after the file and before --set, on a first start only. Values it sets with
+// set_value are written to the new file at the next save, so the next start reads them
+// from the file and is no first start. The defaults stay what they were, so a player who
+// has a file keeps the meaning of every line the file leaves out, and a replay (which
+// starts every AffectsGuest setting at its default) is not changed. Register from a static
+// initializer.
+void on_first_start(void (*fn)());
+// Whether this run is a first start: the functions above ran. Valid after load().
+bool first_start();
+// This run is no player's first start, whatever the file: a replay or a test that names a
+// file that is not there, say. Call before load(). The frontend calls it for --replay.
+void no_first_start();
 // A setting changed for this run only, as --set does: what a command-line shorthand such
 // as --scale=3 uses. False, with a warning, for an unknown key or a value it cannot take.
 bool set_override(const char* key, const char* text);
