@@ -457,7 +457,7 @@ function(gcn_add_game)
   set(CORE_SOURCES ${RUNTIME_SOURCES})
   list(REMOVE_ITEM CORE_SOURCES
     ${RT}/main.cpp ${RT}/input_map.cpp ${RT}/input_ports.cpp ${RT}/ffb.cpp ${RT}/audio.cpp ${RT}/audio_sdl.cpp ${RT}/png.cpp ${RT}/record.cpp
-    ${RT}/overlay.cpp ${RT}/overlay_pages.cpp ${RT}/controls_page.cpp
+    ${RT}/overlay.cpp ${RT}/overlay_pages.cpp ${RT}/controls_page.cpp ${RT}/save_data_page.cpp
     ${RT}/gx/render_gl.cpp ${RT}/gx/gl_load.cpp ${RT}/gx/shadergen.cpp)
   list(APPEND CORE_SOURCES ${RT}/audio_stub.cpp)
   # The benchmark compiles the game's SOURCES too (gcn_add_game), and a game's eye hook
@@ -553,7 +553,7 @@ function(gcn_add_game)
     # opengl32 for the GL entry points, dbghelp to symbolize crash backtraces, ws2_32 for
     # telemetry's and netplay's sockets, winhttp for the update check (update.cpp), iphlpapi for
     # netplay's router (runtime/portmap.cpp).
-    list(APPEND GCN_PLATFORM_LIBS opengl32 dbghelp ws2_32 winhttp winmm psapi iphlpapi)
+    list(APPEND GCN_PLATFORM_LIBS opengl32 dbghelp ws2_32 winhttp winmm psapi iphlpapi comdlg32 shell32)
   else()
     find_package(OpenGL REQUIRED)
     list(APPEND GCN_PLATFORM_LIBS OpenGL::GL)

@@ -15,6 +15,7 @@
 #include "overlay.h"
 #include "settings.h"
 #include "netplay.h"
+#include "save_data.h"
 #ifdef GCN_OPENXR
 #include "xr_desktop.h"
 #endif
@@ -328,6 +329,9 @@ int main(int argc, char** argv) {
         else if (!strncmp(argv[i], "--dump-every=", 13)) gx::g_dump_every = atoi(argv[i] + 13);
         else if (argv[i][0] != '-') iso = argv[i];
     }
+    // --import-save=<file or folder> [--force], --export-save=<folder>: the memory card's saves,
+    // then exit (save_data.h).
+    if (const int rc = save_data::run_command_line(argc, argv); rc >= 0) return rc;
     if (test_ffb) return input_map_test_ffb(controls);
     if (const int rc = netplay::run_test(); rc >= 0) return rc;  // --netplay-fuzz, --netplay-portmap-test
     if (aspect && *aspect) {
