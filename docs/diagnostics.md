@@ -432,6 +432,8 @@ dumped stretched to its aspect. `GCN_WIDE_LOG=N` reports, every Nth frame, how f
 `GCN_WIDE_SCENE_SCISSOR` its scene scissor setting (2 turns it off). `GCN_ASPECT_FADE=<seconds>`
 overrides the fade at a change of aspect (0 turns it off). With the fade on, each change of
 the shown aspect is logged as `[aspect] frame <n>`.
+`GCN_SOLO_LOG=1` logs each change of the solo view (graphics.md, "Solo view") as `[solo]
+f<frame>`, with the views found, the view shown, its scale and the draws mapped and left out.
 `GCN_DUMP_OUTPUT=1` dumps the picture as the output shows it instead: the rect it is
 presented in, at the window's size, after any upscaling (graphics.md, "Upscaling"). With
 `--hidden`, `--window=WxH` sets that size. `GCN_UPSCALE_TIMING=1` prints the GPU time the

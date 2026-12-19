@@ -123,6 +123,14 @@ void render_set_wide_full(float full);
 // lying in a view move with its nearer edge. Off by default:
 // with it off, a frame whose scene is drawn only through such views is shown 4:3.
 void render_set_wide_split_views(bool on);
+// Split screen shown as one view: in a frame whose scene is drawn through two or more player
+// views, show only the view holding the point (x, y) (EFB pixels from the frame's top left),
+// filling the frame. Its scene and its 2D draws keep their proportions (a view of another
+// shape than the frame shows more of its scene on the long axis, and its 2D draws stay at
+// their side), and the other views' draws are left out. What the game reads back of its frame
+// (depth peeks) is still the frame as it drew it. Negative x: off (the default). Any thread;
+// it applies from the next frame the renderer draws.
+void render_set_solo_view(float x, float y);
 // A scene draw (a perspective viewport at least 90% of the frame across) whose scissor spans
 // at least `span` of the frame's width keeps that scissor as drawn, instead of moving it with
 // the narrowed scene. For a scene shown in a window whose frame is drawn across the picture,

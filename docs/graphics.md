@@ -1195,6 +1195,42 @@ are stretched by `1/s`. A higher `--scale` covers that. A grab (a copy of part o
 where the game's 4:3 projection says) and a screen-space reflection lookup at the new sides
 read what the game expected to be at those places, not what the wider scene put there.
 
+## Solo view
+
+`render_set_solo_view(x, y)` shows one view of a split screen on the whole frame. A game
+uses it when the other views are of no use to anyone, such as views that only computer
+players use. The point (EFB pixels from the frame's corner) picks the view; a negative x
+turns it off, the default. The game decides when; the renderer only finds the views.
+
+`solo_plan` makes the decisions for each batch, before `wide_plan`:
+
+- **Views:** the distinct perspective viewports at least 30% of the frame across and down,
+  and smaller than the frame in one of the two. With fewer than two, or with a copy written
+  back to RAM, the frame is drawn as it is.
+- **The map:** the view's box goes to the frame's box, with scale `mx` across and `my`
+  down. A scene draw through the view gets the viewport and the scissor of the map. Where
+  the view's shape is not the frame's, `k = min(mx, my)`, and the projection is narrowed
+  on the long axis by `k/m`. So the scene keeps its proportions and shows more beyond the
+  view's sides. This is the widescreen trick, and a marker the game placed with the view's
+  own projection stays on the scene when it is centred.
+- **2D draws:** decided by the box they cover (viewport, scissor and vertices).
+  - Across 90% of the frame or more (a clear, a fade): left as drawn.
+  - Filling 95% of the view (a backdrop): mapped as the view is.
+  - Inside the view: scaled by `k`, and kept at their distance from the nearer side of the
+    view. A draw across the view's middle, or with a texture listed by
+    `render_set_wide_centred_textures`, stays centred.
+  - A draw through another viewport that lies in the view (a sprite in the frame's own
+    pixels) is treated in the same way.
+- **Left out:** the other views' draws, and the draws lying in the other views.
+- **Left alone:** the off-screen passes and the corners the EFB copies take, as in
+  widescreen.
+
+The guest must not see any of it. A frame with a depth read (PeekZ) is drawn twice: first
+as the game drew it, for the reads, then the one view for the screen. The new states are
+copies added to the batch, so the game's own states are not changed. The frame then has a
+scene across it, so `wide_plan` widens it as a one-view frame. The VR paths never use it.
+`GCN_SOLO_LOG=1` logs each change: the views, the scale and the draws mapped and left out.
+
 ## Depth peeks
 
 A game can read the EFB's depth from the CPU: a load from the EFB window (`0xC8000000`, x in

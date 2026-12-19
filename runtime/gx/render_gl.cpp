@@ -3980,6 +3980,29 @@ static void mark_offscreen_passes(const Batch& b, std::vector<uint8_t>& skip) {
     }
 }
 
+// A texture made in a corner of the EFB: the draws just before a clearing copy of part of
+// the frame, all lying inside the rect it copies, are what the copy takes, and the frame
+// never shows them. A game that draws such a texture (a portrait, an icon) after its
+// frame's first draws, with no copy between, has no off-screen pass by
+// mark_offscreen_passes' test, since the pass starts with the frame. Mapped like a 2D
+// draw, its picture was narrowed in the copied rect, the rest of the rect left empty.
+// So these draws are left as drawn, like an off-screen pass's.
+static void mark_copied_corners(const Batch& b, std::vector<uint8_t>& skip) {
+    uint32_t dw, dh;
+    display_size(b, dw, dh);
+    for (size_t i = 0; i < b.cmds.size(); i++) {
+        if (b.cmds[i].type != CmdType::EfbCopy) continue;
+        const EfbCopyCmd& c = b.cmds[i].copy;
+        if (c.to_xfb || !c.clear || is_fullscreen_copy(c, dw, dh)) continue;
+        for (size_t j = i; j-- > 0;) {
+            if (b.cmds[j].type == CmdType::EfbCopy) break;
+            if (b.cmds[j].type != CmdType::Draw) continue;
+            if (!draw_inside_rect(b.states[b.cmds[j].state], c)) break;
+            skip[j] = 1;
+        }
+    }
+}
+
 // Widescreen: whether a batch is shown wide (g_frame_wide), and what each of its draws is
 // mapped by (g_wide_plan). A batch is shown wide when it draws a 3D scene across the frame:
 // a perspective draw, outside the off-screen passes, through a viewport spanning most of the
@@ -4017,28 +4040,7 @@ static void wide_plan(const Batch& b) {
     (void)env_read;
     std::vector<uint8_t> skip;
     mark_offscreen_passes(b, skip);
-    // A texture made in a corner of the EFB: the draws just before a clearing copy of part of
-    // the frame, all lying inside the rect it copies, are what the copy takes, and the frame
-    // never shows them. A game that draws such a texture (a portrait, an icon) after its
-    // frame's first draws, with no copy between, has no off-screen pass by
-    // mark_offscreen_passes' test, since the pass starts with the frame. Mapped like a 2D
-    // draw, its picture was narrowed in the copied rect, the rest of the rect left empty.
-    // So these draws are left as drawn, like an off-screen pass's.
-    {
-        uint32_t dw, dh;
-        display_size(b, dw, dh);
-        for (size_t i = 0; i < b.cmds.size(); i++) {
-            if (b.cmds[i].type != CmdType::EfbCopy) continue;
-            const EfbCopyCmd& c = b.cmds[i].copy;
-            if (c.to_xfb || !c.clear || is_fullscreen_copy(c, dw, dh)) continue;
-            for (size_t j = i; j-- > 0;) {
-                if (b.cmds[j].type == CmdType::EfbCopy) break;
-                if (b.cmds[j].type != CmdType::Draw) continue;
-                if (!draw_inside_rect(b.states[b.cmds[j].state], c)) break;
-                skip[j] = 1;
-            }
-        }
-    }
+    mark_copied_corners(b, skip);
     // The frame: the display copy's rect of the EFB.
     float fx0 = 0.0f, fx1 = (float)EFB_W;
     for (auto& c : b.cmds)
@@ -4263,6 +4265,233 @@ static void wide_plan(const Batch& b) {
         if (panel && !centred && (t == 0.0f || in) && y1 > y0) panels.push_back({x0, x1, y0, y1, draw, t});
         g_wide_plan[i] = b_for(t);
     }
+}
+
+// One view of a split screen across the frame (render_set_solo_view). A frame whose scene is
+// drawn through two or more player views (perspective viewports at least 30% of the frame
+// across and down, smaller than it in one of the two) is shown as just the view holding the
+// asked point, filling the frame:
+//  - its draws are drawn through a viewport and a scissor moved and scaled by the map from
+//    the view's box to the frame's box. A scene keeps its proportions: where the view's
+//    shape is not the frame's (a view from the top to the bottom of the frame and from one
+//    side to the middle), its projection is narrowed on the long axis, and the scene shows
+//    what lay beyond the view's sides. A 2D draw in the view keeps its proportions too, and
+//    is kept at its distance from the side of the view it lies on (or centred, across the
+//    middle or with a texture listed by render_set_wide_centred_textures);
+//  - a draw lying in the view through some other viewport (a sprite placed in the frame's
+//    own pixels) is mapped as a 2D draw in the view. One across most of the frame (a clear,
+//    a fade) is left as drawn;
+//  - the other views' draws, and draws lying in them, are left out.
+// The off-screen passes and the corners the EFB copies take are left alone. The game's own
+// reads of the frame must not see any of it: in a frame with a depth read (PeekZ), the
+// game's picture is drawn first and the reads are taken from it, and then the frame is
+// drawn again, one view, for the screen. A frame with a copy written back to RAM is shown
+// as drawn.
+static std::atomic<float> g_solo_x{-1.0f}, g_solo_y{-1.0f};  // EFB pixels; negative: off
+
+struct SoloPlan {
+    std::vector<uint32_t> state;      // per command: the draw's new state, or UINT32_MAX
+    std::vector<uint8_t> hide;        // per command: left out
+    std::vector<PixelState> added;    // the new states, from b.states.size() on
+};
+
+static void viewport_box(const PixelState& st, float& x0, float& x1, float& y0, float& y1) {
+    int xoff, yoff;
+    scissor_offset(st.bp, xoff, yoff);
+    const float hx = fabsf(st.viewport[0]), hy = fabsf(st.viewport[1]);
+    x0 = st.viewport[3] - xoff - hx;
+    x1 = st.viewport[3] - xoff + hx;
+    y0 = st.viewport[4] - yoff - hy;
+    y1 = st.viewport[4] - yoff + hy;
+}
+
+static bool solo_plan(const Batch& b, SoloPlan& p) {
+    const float solo_x = g_solo_x.load(), solo_y = g_solo_y.load();
+    if (solo_x < 0.0f || g_vr_active) return false;
+    for (auto& c : b.cmds)
+        if (c.type == CmdType::EfbCopy && c.copy.writeback) return false;
+    std::vector<uint8_t> skip;
+    mark_offscreen_passes(b, skip);
+    mark_copied_corners(b, skip);
+    // The frame: the display copy's rect of the EFB.
+    float fx0 = 0.0f, fx1 = (float)EFB_W, fy0 = 0.0f, fy1 = 448.0f;
+    bool found = false;
+    for (auto& c : b.cmds)
+        if ((c.type == CmdType::EfbCopy && c.copy.to_xfb) || c.type == CmdType::Present) {
+            fx0 = (float)c.copy.src_x, fx1 = (float)(c.copy.src_x + c.copy.src_w);
+            fy0 = (float)c.copy.src_y, fy1 = (float)(c.copy.src_y + c.copy.src_h);
+            found = true;
+            break;
+        }
+    const float fw = fx1 - fx0, fh = fy1 - fy0;
+    if (!found || fw <= 0.0f || fh <= 0.0f) return false;
+    struct Box { float x0, x1, y0, y1; };
+    auto same = [](const Box& a, const Box& c) {
+        return fabsf(a.x0 - c.x0) < 1.5f && fabsf(a.x1 - c.x1) < 1.5f && fabsf(a.y0 - c.y0) < 1.5f && fabsf(a.y1 - c.y1) < 1.5f;
+    };
+    auto inside = [](const Box& v, float x, float y) { return x >= v.x0 && x < v.x1 && y >= v.y0 && y < v.y1; };
+    std::vector<Box> views;
+    for (size_t i = 0; i < b.cmds.size(); i++) {
+        const Cmd& c = b.cmds[i];
+        if (c.type != CmdType::Draw || skip[i] || (int)b.states[c.state].proj[6] != 0) continue;
+        Box v;
+        viewport_box(b.states[c.state], v.x0, v.x1, v.y0, v.y1);
+        const float w = v.x1 - v.x0, h = v.y1 - v.y0;
+        if (w < 0.3f * fw || h < 0.3f * fh || (w > 0.9f * fw && h > 0.9f * fh)) continue;
+        bool seen = false;
+        for (const Box& o : views) seen |= same(o, v);
+        if (!seen) views.push_back(v);
+    }
+    if (views.size() < 2) return false;
+    const Box* own = nullptr;
+    for (const Box& v : views)
+        if (inside(v, fx0 + solo_x, fy0 + solo_y)) own = &v;
+    if (!own) return false;
+    const Box V = *own;
+    const float vw = V.x1 - V.x0, vh = V.y1 - V.y0;
+    const float mx = fw / vw, my = fh / vh, k = std::min(mx, my);
+    const float vcx = 0.5f * (V.x0 + V.x1), vcy = 0.5f * (V.y0 + V.y1), fcx = 0.5f * (fx0 + fx1), fcy = 0.5f * (fy0 + fy1);
+    // The offset that keeps a 2D box in the view at its distance from the view's nearer side
+    // (or centred), along one axis, at the scale k.
+    auto anchor = [&](float m, float lo, float hi, float v0, float v1, float vc, float f0, float f1, float fc, bool centred, int& kind) {
+        if (fabsf(m - k) < 1e-3f) { kind = 0; return f0 - k * v0; }
+        if (centred || (lo < vc && hi > vc)) { kind = 2; return fc - k * vc; }
+        if (hi <= vc) { kind = 0; return f0 - k * v0; }
+        kind = 1;
+        return f1 - k * v1;
+    };
+    p.state.assign(b.cmds.size(), UINT32_MAX);
+    p.hide.assign(b.cmds.size(), 0);
+    p.added.clear();
+    std::unordered_map<uint64_t, uint32_t> made;
+    const uint32_t base = (uint32_t)b.states.size();
+    // A state for the draws of state si mapped x' = ax + sx * x (and the same in y), its
+    // projection narrowed to keep a scene's proportions when `scene`.
+    auto remap = [&](uint32_t si, bool scene, float sx, float sy, float ax, float ay, int kind) -> uint32_t {
+        const uint64_t key = (uint64_t)si << 8 | (uint64_t)kind;
+        auto it = made.find(key);
+        if (it != made.end()) return it->second;
+        PixelState s = b.states[si];
+        int xoff, yoff;
+        scissor_offset(s.bp, xoff, yoff);
+        s.viewport[3] = ax + sx * (s.viewport[3] - xoff) + xoff;
+        s.viewport[0] *= sx;
+        s.viewport[4] = ay + sy * (s.viewport[4] - yoff) + yoff;
+        s.viewport[1] *= sy;
+        if (scene) {
+            s.proj[0] *= k / mx, s.proj[1] *= k / mx;
+            s.proj[2] *= k / my, s.proj[3] *= k / my;
+        }
+        // The scissor: by the view's box to the frame's.
+        const float x0 = (float)((int)(s.bp[0x20] >> 12 & 0x7FF) - xoff), y0 = (float)((int)(s.bp[0x20] & 0x7FF) - yoff);
+        const float x1 = (float)((int)(s.bp[0x21] >> 12 & 0x7FF) - xoff + 1), y1 = (float)((int)(s.bp[0x21] & 0x7FF) - yoff + 1);
+        auto mapx = [&](float x) { return std::clamp(fx0 + (x - V.x0) * mx, fx0, fx1); };
+        auto mapy = [&](float y) { return std::clamp(fy0 + (y - V.y0) * my, fy0, fy1); };
+        const int X0 = (int)floorf(mapx(x0)) + xoff, Y0 = (int)floorf(mapy(y0)) + yoff;
+        const int X1 = std::max((int)ceilf(mapx(x1)) + xoff - 1, X0), Y1 = std::max((int)ceilf(mapy(y1)) + yoff - 1, Y0);
+        const uint32_t keep = ~((0x7FFu << 12) | 0x7FFu);
+        s.bp[0x20] = (s.bp[0x20] & keep) | ((uint32_t)std::clamp(X0, 0, 0x7FF) << 12) | (uint32_t)std::clamp(Y0, 0, 0x7FF);
+        s.bp[0x21] = (s.bp[0x21] & keep) | ((uint32_t)std::clamp(X1, 0, 0x7FF) << 12) | (uint32_t)std::clamp(Y1, 0, 0x7FF);
+        const uint32_t id = base + (uint32_t)p.added.size();
+        p.added.push_back(s);
+        made[key] = id;
+        return id;
+    };
+    int n_mapped = 0, n_hidden = 0;
+    for (size_t i = 0; i < b.cmds.size(); i++) {
+        const Cmd& c = b.cmds[i];
+        if (c.type != CmdType::Draw || skip[i]) continue;
+        const PixelState& st = b.states[c.state];
+        const bool perspective = (int)st.proj[6] == 0;
+        Box vb;
+        viewport_box(st, vb.x0, vb.x1, vb.y0, vb.y1);
+        if (perspective && same(vb, V)) {
+            p.state[i] = remap(c.state, true, mx, my, fx0 - mx * V.x0, fy0 - my * V.y0, 0);
+            n_mapped++;
+            continue;
+        }
+        bool other = false;
+        for (const Box& v : views) other |= !same(v, V) && same(v, vb);
+        if (other) {
+            p.hide[i] = 1;
+            n_hidden++;
+            continue;
+        }
+        // The box it covers: its viewport within its scissor, and an orthographic draw's
+        // vertices.
+        int xoff, yoff;
+        scissor_offset(st.bp, xoff, yoff);
+        Box d{std::max(vb.x0, (float)((int)(st.bp[0x20] >> 12 & 0x7FF) - xoff)),
+              std::min(vb.x1, (float)((int)(st.bp[0x21] >> 12 & 0x7FF) - xoff + 1)),
+              std::max(vb.y0, (float)((int)(st.bp[0x20] & 0x7FF) - yoff)),
+              std::min(vb.y1, (float)((int)(st.bp[0x21] & 0x7FF) - yoff + 1))};
+        if (!perspective && c.count) {
+            float lo = 1e30f, hi = -1e30f, ylo = 1e30f, yhi = -1e30f;
+            for (uint32_t v = 0; v < c.count; v++) {
+                const float* q = b.verts[b.indices[c.first + v]].pos;
+                const float px = st.viewport[3] - xoff + st.viewport[0] * (st.proj[0] * q[0] + st.proj[1]);
+                const float py = st.viewport[4] - yoff + st.viewport[1] * (st.proj[2] * q[1] + st.proj[3]);
+                lo = std::min(lo, px), hi = std::max(hi, px);
+                ylo = std::min(ylo, py), yhi = std::max(yhi, py);
+            }
+            d.x0 = std::max(d.x0, lo), d.x1 = std::min(d.x1, hi);
+            d.y0 = std::max(d.y0, ylo), d.y1 = std::min(d.y1, yhi);
+        }
+        if (d.x1 <= d.x0 || d.y1 <= d.y0) continue;
+        if (d.x1 - d.x0 >= 0.9f * fw && d.y1 - d.y0 >= 0.9f * fh) continue;  // a clear, a fade
+        const float cx = 0.5f * (d.x0 + d.x1), cy = 0.5f * (d.y0 + d.y1);
+        if (!inside(V, cx, cy)) {
+            bool in_other = false;
+            for (const Box& v : views) in_other |= !same(v, V) && inside(v, cx, cy);
+            if (in_other) {
+                p.hide[i] = 1;
+                n_hidden++;
+            }
+            continue;
+        }
+        // A 2D draw filling the view (its backdrop) fills the frame.
+        if (d.x1 - d.x0 >= 0.95f * vw && d.y1 - d.y0 >= 0.95f * vh) {
+            p.state[i] = remap(c.state, false, mx, my, fx0 - mx * V.x0, fy0 - my * V.y0, 1);
+            n_mapped++;
+            continue;
+        }
+        bool centred = false;
+        for (int m = 0; m < 8 && !centred && !g_wide_centred_tex.empty(); m++)
+            if (st.tex_id[m] && std::find(g_wide_centred_tex.begin(), g_wide_centred_tex.end(), render_texture_hash(st.tex_id[m])) != g_wide_centred_tex.end())
+                centred = true;
+        int kx, ky;
+        const float ax = anchor(mx, d.x0, d.x1, V.x0, V.x1, vcx, fx0, fx1, fcx, centred, kx);
+        const float ay = anchor(my, d.y0, d.y1, V.y0, V.y1, vcy, fy0, fy1, fcy, centred, ky);
+        p.state[i] = remap(c.state, false, k, k, ax, ay, 2 + kx * 3 + ky);
+        n_mapped++;
+    }
+    static const bool log = getenv("GCN_SOLO_LOG") != nullptr;
+    if (log) {
+        static std::string last;
+        char buf[200];
+        snprintf(buf, sizeof(buf), "%zu views; view x %.0f..%.0f y %.0f..%.0f, scale %.2f x %.2f", views.size(), V.x0, V.x1, V.y0, V.y1, mx, my);
+        if (last != buf) {
+            last = buf;
+            fprintf(stderr, "[solo] f%u %s: %d draws mapped, %d left out\n", g_render_frame + 1, buf, n_mapped, n_hidden);
+        }
+    }
+    return true;
+}
+
+static void solo_commit(Batch& b, SoloPlan& p) {
+    b.states.insert(b.states.end(), p.added.begin(), p.added.end());
+    for (size_t i = 0; i < b.cmds.size(); i++) {
+        if (p.state[i] != UINT32_MAX) b.cmds[i].state = p.state[i];
+        if (p.hide[i]) {
+            if (g_hide.empty()) g_hide.assign(b.cmds.size(), 0);
+            g_hide[i] = 1;
+        }
+    }
+}
+
+void render_set_solo_view(float x, float y) {
+    g_solo_y.store(y);
+    g_solo_x.store(x);
 }
 
 void render_set_aspect(float aspect) {
@@ -5770,11 +5999,28 @@ static void batch_stats(bool begin) {
 
 bool render_execute(Batch& b) {
     match_output_step();
+    SoloPlan solo;
+    const bool one = solo_plan(b, solo);
+    bool peeks = false;
+    for (size_t i = 0; one && i < b.cmds.size(); i++) peeks |= b.cmds[i].type == CmdType::PeekZ;
     frame_observe(b, nullptr);
     panel_hide(b);
-    wide_plan(b);
     batch_stats(true);
-    const bool presented = execute_batch(b, true);
+    bool presented;
+    if (peeks) {
+        // The game reads this frame's depth back: it gets the frame as it drew it, and the
+        // screen gets the one view, drawn again (render_set_solo_view).
+        wide_plan(b);
+        execute_batch(b, false);
+        g_wide_plan.clear();
+        solo_commit(b, solo);
+        wide_plan(b);
+        presented = execute_batch(b, true, nullptr, true);
+    } else {
+        if (one) solo_commit(b, solo);
+        wide_plan(b);
+        presented = execute_batch(b, true);
+    }
     batch_stats(false);
     g_wide_plan.clear();
     g_frame_wide = false;
