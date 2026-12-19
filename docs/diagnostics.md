@@ -650,6 +650,20 @@ the guest advances; `--warmup=N` (default 8) excludes boot from the steady-state
 last column is the guest's work per presented frame in loop back-edges, the figure the
 virtual clock's tick-per-edge constant is tuned against.
 
+### Quantised paired-single loads and stores
+
+`psq_l` and `psq_st` with an integer GQR type (u8, u16, s8, s16) are inline in the
+generated code (`psq_load`, `psq_store` in `runtime/recomp.h`), with the scale factors in
+two tables of 64 (`runtime/psq_tables.cpp`). They were calls into the runtime with a switch
+and a guarded table per element, and a game that keeps its vertices, animation or sound as
+integers spent 30-45% of its guest time in them. The arithmetic must stay bit for bit what
+it was, since a replay or a netplay peer on another build depends on it.
+`tests/psq_test.cpp` holds the earlier helpers and compares the inline ones with them over
+every type, scale and W form, every 8-bit and 16-bit value, edge values and random
+doubles: `ninja gcn_psq_test` in a game's build folder, then run `gcn_psq_test`, which
+prints the checks made and fails on any difference. Run it after any change to these
+helpers, and compare the guest-state hash (above) of a long replay before and after too.
+
 ## Input latency
 
 From a press on the controller to the frame that shows it there are three shares, and

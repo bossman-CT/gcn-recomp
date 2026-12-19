@@ -475,65 +475,6 @@ extern "C" void hle_stswi(CPU* c, uint32_t ea, int rs, int n) {
 }
 
 // ---------------------------------------------------------------------------
-// Paired-single quantized load/store
-// ---------------------------------------------------------------------------
-// 2^n for the six-bit signed scale a GQR holds, by table: ldexpf is a libm call, and it
-// was being made for every element of every quantised load and store.
-static const float* pow2_table() {
-    static float t[128];
-    static bool init = [] {
-        for (int n = -64; n < 64; n++) t[n + 64] = ldexpf(1.0f, n);
-        return true;
-    }();
-    (void)init;
-    return t;
-}
-static inline float pow2(int n) { return pow2_table()[n + 64]; }
-
-static inline double dequant(uint32_t type, int scale, uint32_t ea, int idx) {
-    float s = pow2(-scale);
-    switch (type) {
-    case 4: return (double)((float)(uint8_t)LD8(ea + idx) * s);
-    case 5: return (double)((float)(uint16_t)LD16(ea + idx * 2) * s);
-    case 6: return (double)((float)(int8_t)LD8(ea + idx) * s);
-    case 7: return (double)((float)(int16_t)LD16(ea + idx * 2) * s);
-    default: return LDF32(ea + idx * 4);
-    }
-}
-
-extern "C" void psq_load_quantised(CPU* c, uint32_t ea, int frd, int w, int gqr) {
-    uint32_t g = c->gqr[gqr];
-    uint32_t type = (g >> 16) & 7;
-    int scale = (int)((g >> 24) & 0x3F);
-    if (scale & 0x20) scale -= 64;
-    double p0 = dequant(type, scale, ea, 0);
-    double p1 = w ? 1.0 : dequant(type, scale, ea, 1);
-    c->f[frd].d = p0;
-    c->ps1[frd] = p1;
-}
-
-static inline void quant_store(uint32_t type, int scale, uint32_t ea, int idx, double v) {
-    float f = (float)v * pow2(scale);
-    auto clampi = [](float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); };
-    switch (type) {
-    case 4: ST8(ea + idx, (uint8_t)(int)clampi(f, 0, 255)); break;
-    case 5: ST16(ea + idx * 2, (uint16_t)(int)clampi(f, 0, 65535)); break;
-    case 6: ST8(ea + idx, (uint8_t)(int8_t)(int)clampi(f, -128, 127)); break;
-    case 7: ST16(ea + idx * 2, (uint16_t)(int16_t)(int)clampi(f, -32768, 32767)); break;
-    default: STF32(ea + idx * 4, v); break;
-    }
-}
-
-extern "C" void psq_store_quantised(CPU* c, uint32_t ea, int frs, int w, int gqr) {
-    uint32_t g = c->gqr[gqr];
-    uint32_t type = g & 7;
-    int scale = (int)((g >> 8) & 0x3F);
-    if (scale & 0x20) scale -= 64;
-    quant_store(type, scale, ea, 0, c->f[frs].d);
-    if (!w) quant_store(type, scale, ea, 1, c->ps1[frs]);
-}
-
-// ---------------------------------------------------------------------------
 // Timing and events
 // ---------------------------------------------------------------------------
 static std::chrono::steady_clock::time_point g_t0;

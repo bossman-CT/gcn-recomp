@@ -19,6 +19,10 @@
 #define GCN_UNLIKELY(x) (!!(x))
 
 #define GCN_PRINTF_FMT(fmt_idx, first_arg)
+/* Inline at every call site, whatever the optimizer's size budget says: `static
+   GCN_ALWAYS_INLINE void f(...)`. For a small helper the generated code calls
+   thousands of times, where a call costs more than the body. */
+#define GCN_ALWAYS_INLINE __forceinline
 /* COFF has no weak symbols in the ELF sense. Nothing overrides these today, so a
    plain definition is correct; see GCN_WEAK's use in gx/fifo.cpp. */
 #define GCN_WEAK
@@ -38,6 +42,8 @@ static __inline uint32_t GCN_CLZ32(uint32_t v) {
 #define GCN_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
 #define GCN_PRINTF_FMT(fmt_idx, first_arg) __attribute__((format(printf, fmt_idx, first_arg)))
+
+#define GCN_ALWAYS_INLINE inline __attribute__((always_inline))
 
 /* Clang on COFF only emulates weak via /alternatename, which we don't need. */
 #if defined(_WIN32)

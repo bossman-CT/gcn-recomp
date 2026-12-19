@@ -387,28 +387,101 @@ uint32_t hle_mfsr(CPU* c, uint32_t sr);
 void hle_tlbie(CPU* c, uint32_t ea);
 void hle_lswi(CPU* c, uint32_t ea, int rd, int n);
 void hle_stswi(CPU* c, uint32_t ea, int rs, int n);
-/* Paired-single quantised loads and stores. The GQR picks a format; the plain float one
-   (types 0-3) needs no scaling and is by far the most common, so it is handled here,
-   inline in the generated code, and only the integer formats call out. They were a tenth
-   of the guest thread's time as calls, mostly spent computing a scale factor the float
-   format never uses. */
-void psq_load_quantised(CPU* c, uint32_t ea, int frd, int w, int gqr);
-void psq_store_quantised(CPU* c, uint32_t ea, int frs, int w, int gqr);
-static inline void psq_load(CPU* c, uint32_t ea, int frd, int w, int gqr) {
-    if (LIKELY(((c->gqr[gqr] >> 16) & 7) < 4)) {
+/* Paired-single quantised loads and stores. The GQR picks a format: the plain float one
+   (types 0-3) needs no scaling and is by far the most common at the call sites, so it is
+   tested first and is inline at every site. The integer formats (4 u8, 5 u16, 6 s8,
+   7 s16) are inline helpers too, which the compiler may keep out of line once per file.
+
+   They were calls into the runtime (psq_load_quantised, psq_store_quantised), with a switch
+   and a guarded table per element, and in a game that keeps its vertices, animation or
+   sound as integers that was 30-50% of the guest threads' time. Now the call into the
+   runtime goes, the scale is one table load per instruction, and the switch is taken once
+   for both elements.
+
+   The arithmetic is the one the runtime always did, so the results are bit for bit the same
+   (tests/psq_test.cpp holds the old code and checks every format, scale and edge value):
+   a load is the integer converted to float, times 2^-scale in single precision, widened to
+   double; a store is the double rounded to single, times 2^scale in single precision,
+   clamped to the format's range and truncated toward zero. A NaN stores 0, which is what
+   the old code's truncation of a NaN left in the low bits on every host it ran on.
+   Memory is read and written in the old order: element 0 first, element 1 only when the
+   instruction has one (W = 0). */
+/* 2^-n and 2^n, indexed by the GQR's raw six-bit scale field (n is that field as a
+   signed number, -32 to 31). In runtime/psq_tables.cpp. */
+extern const float g_psq_dequant_scale[64];
+extern const float g_psq_quant_scale[64];
+/* The integer formats: the compiler may keep one copy per file. */
+static inline void psq_load_int(CPU* c, uint32_t ea, int frd, int w, uint32_t g) {
+    const uint32_t type = (g >> 16) & 7;
+    const float s = g_psq_dequant_scale[(g >> 24) & 63];
+    float p0, p1 = 0.0f;
+    switch (type) {
+    case 4:
+        p0 = (float)(uint8_t)LD8(ea) * s;
+        if (!w) p1 = (float)(uint8_t)LD8(ea + 1) * s;
+        break;
+    case 5:
+        p0 = (float)(uint16_t)LD16(ea) * s;
+        if (!w) p1 = (float)(uint16_t)LD16(ea + 2) * s;
+        break;
+    case 6:
+        p0 = (float)(int8_t)LD8(ea) * s;
+        if (!w) p1 = (float)(int8_t)LD8(ea + 1) * s;
+        break;
+    default:
+        p0 = (float)(int16_t)LD16(ea) * s;
+        if (!w) p1 = (float)(int16_t)LD16(ea + 2) * s;
+        break;
+    }
+    c->f[frd].d = (double)p0;
+    c->ps1[frd] = w ? 1.0 : (double)p1;
+}
+/* The float formats inline at every site: the call cost more than the load. */
+static GCN_ALWAYS_INLINE void psq_load(CPU* c, uint32_t ea, int frd, int w, int gqr) {
+    const uint32_t g = c->gqr[gqr];
+    if (LIKELY(((g >> 16) & 7) < 4)) {
         c->f[frd].d = LDF32(ea);
         c->ps1[frd] = w ? 1.0 : LDF32(ea + 4);
         return;
     }
-    psq_load_quantised(c, ea, frd, w, gqr);
+    psq_load_int(c, ea, frd, w, g);
 }
-static inline void psq_store(CPU* c, uint32_t ea, int frs, int w, int gqr) {
-    if (LIKELY((c->gqr[gqr] & 7) < 4)) {
+/* A scaled value clamped to [lo, hi] and truncated toward zero; NaN gives 0. */
+static inline int32_t psq_quant_clamp(float f, float lo, float hi) {
+    if (UNLIKELY(f != f)) return 0;
+    return (int32_t)(f < lo ? lo : (f > hi ? hi : f));
+}
+static inline void psq_store_int(CPU* c, uint32_t ea, int frs, int w, uint32_t g) {
+    const uint32_t type = g & 7;
+    const float s = g_psq_quant_scale[(g >> 8) & 63];
+    const float f0 = (float)c->f[frs].d * s;
+    switch (type) {
+    case 4:
+        ST8(ea, (uint8_t)psq_quant_clamp(f0, 0.0f, 255.0f));
+        if (!w) ST8(ea + 1, (uint8_t)psq_quant_clamp((float)c->ps1[frs] * s, 0.0f, 255.0f));
+        break;
+    case 5:
+        ST16(ea, (uint16_t)psq_quant_clamp(f0, 0.0f, 65535.0f));
+        if (!w) ST16(ea + 2, (uint16_t)psq_quant_clamp((float)c->ps1[frs] * s, 0.0f, 65535.0f));
+        break;
+    case 6:
+        ST8(ea, (uint8_t)psq_quant_clamp(f0, -128.0f, 127.0f));
+        if (!w) ST8(ea + 1, (uint8_t)psq_quant_clamp((float)c->ps1[frs] * s, -128.0f, 127.0f));
+        break;
+    default:
+        ST16(ea, (uint16_t)psq_quant_clamp(f0, -32768.0f, 32767.0f));
+        if (!w) ST16(ea + 2, (uint16_t)psq_quant_clamp((float)c->ps1[frs] * s, -32768.0f, 32767.0f));
+        break;
+    }
+}
+static GCN_ALWAYS_INLINE void psq_store(CPU* c, uint32_t ea, int frs, int w, int gqr) {
+    const uint32_t g = c->gqr[gqr];
+    if (LIKELY((g & 7) < 4)) {
         STF32(ea, c->f[frs].d);
         if (!w) STF32(ea + 4, c->ps1[frs]);
         return;
     }
-    psq_store_quantised(c, ea, frs, w, gqr);
+    psq_store_int(c, ea, frs, w, g);
 }
 jmp_buf* hle_context_jmpbuf(CPU* c);
 
