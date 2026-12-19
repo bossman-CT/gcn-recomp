@@ -1,6 +1,6 @@
-// input_ports::add_filter, run_filters, set_gamepad_map, raw and want (input_ports.h). Apart from input_ports.cpp, which
-// only the desktop frontend links, so that a game's SOURCES may add a filter in every
-// target; the headless ones simply never run it.
+// input_ports::add_filter, run_filters, set_gamepad_map, raw, want and prompt (input_ports.h). Apart from input_ports.cpp,
+// which only the desktop frontend links, so that a game's SOURCES may use them in every
+// target; the headless ones simply never run a filter, and have no prompts.
 #include "input_ports.h"
 
 #include <vector>
@@ -18,6 +18,7 @@ const GamepadMap* (*g_map_fn)(int) = nullptr;
 Raw g_raw[4];
 bool g_has_raw[4];
 unsigned g_want[4];
+std::string (*g_prompt_fn)(int, const char*) = nullptr;
 
 }  // namespace
 
@@ -43,6 +44,10 @@ void want(int port, unsigned what) {
 }
 
 unsigned wanted(int port) { return port >= 0 && port < 4 ? g_want[port] : 0; }
+
+std::string prompt(int port, const char* target) { return g_prompt_fn ? g_prompt_fn(port, target) : std::string(); }
+
+void set_prompt_source(std::string (*fn)(int port, const char* target)) { g_prompt_fn = fn; }
 
 void set_raw(int port, const Raw& r) {
     if (port < 0 || port > 3) return;

@@ -652,6 +652,15 @@ uint32_t input_map_key_override(int port, int type) {
     return m;
 }
 
+bool input_map_keys_down(int port, int type) {
+    const uint8_t* keys = input_ports::keyboard_state();
+    for (const auto& b : g_bindings)
+        if ((b.kind == Kind::Key || b.kind == Kind::Mouse) && applies(b.ports, b.types, port, type) &&
+            value(b, keys, nullptr) > b.threshold)
+            return true;
+    return false;
+}
+
 bool input_map_key_used(int scancode) {
     for (const auto& b : g_bindings)
         if (b.kind == Kind::Key && b.ports && (int)b.key == scancode) return true;

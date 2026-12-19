@@ -84,6 +84,9 @@ struct Config {
     bool roll = false, invert_x = false, invert_y = false;
 };
 
+// What the port's player touched last, for prompt().
+enum class Used { Nothing, Keys, Pad };
+
 struct Port {
     SDL_GameController* ctl = nullptr;
     SDL_JoystickID id = -1;
@@ -94,6 +97,8 @@ struct Port {
     float gx = 0.0f, gy = 0.0f;  // the smoothed rate, degrees a second
     uint64_t gyro_t = 0;
     bool rumbling = false;
+    Used used = Used::Nothing;
+    const GamepadMap* map = nullptr;  // the game's mapping at the last update
     Config cfg;
     std::string override_value[kCount];
     bool overridden[kCount] = {};
@@ -258,6 +263,17 @@ void keyboard(PadState& p, int type) {
     }
 }
 
+// Whether a key or mouse button that drives something on the port is down.
+bool keys_down(int port, int type) {
+    if (port == 0) {
+        const uint8_t* k = keyboard_state();
+        const uint32_t skip = input_map_key_override(0, type);
+        for (const KeyDefault& d : kKeys)
+            if (k[d.key] && key_default_on(d, skip)) return true;
+    }
+    return input_map_keys_down(port, type);
+}
+
 struct Face { SDL_GameControllerButton src; uint16_t bit; };
 // SDL's a b x y are the bottom, right, left and top buttons.
 const Face kPositional[4] = {{SDL_CONTROLLER_BUTTON_A, PAD_A}, {SDL_CONTROLLER_BUTTON_X, PAD_B},
@@ -299,6 +315,15 @@ Held held_now(const Port& P, int port) {
         else if (a == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) h.rt = 32767;
     }
     return h;
+}
+
+// Whether the controller, or a scripted control, is pressed or pushed well over.
+bool pad_down(const Port& P, const Held& h) {
+    if (h.buttons || h.lt > 16000 || h.rt > 16000) return true;
+    if (!P.ctl) return false;
+    for (int a = 0; a < SDL_CONTROLLER_AXIS_TRIGGERLEFT; a++)
+        if (abs(SDL_GameControllerGetAxis(P.ctl, (SDL_GameControllerAxis)a)) > 16000) return true;
+    return false;
 }
 
 // A game's own mapping (set_gamepad_map) of the buttons and triggers held.
@@ -527,9 +552,12 @@ void apply_menu() {
     std::copy(now, now + 3, last);
 }
 
+std::string prompt_now(int port, const char* target);  // input_ports::prompt, below
+
 }  // namespace
 
 void init() {
+    set_prompt_source(prompt_now);
     for (int p = 0; p < 4; p++) resolve(p);
     for (int p = 1; p < 4; p++)
         if (g_ports[p].cfg.always) fprintf(stderr, "[input] port %d: connected without a controller\n", p + 1);
@@ -554,6 +582,7 @@ void event(const SDL_Event& e) {
             P.id = -1;
             P.type = -1;
             P.has_gyro = P.gyro_on = P.rumbling = false;
+            P.used = Used::Nothing;
             resolve(p);
         }
         assign_all();  // one that found no port may have one now
@@ -566,6 +595,9 @@ void merge(int port, PadState& p) {
     const GamepadMap* map = gamepad_map(port);
     const Held h = held_now(P, port);
     if (h.any) gamepad(P, port, p, h, map);
+    P.map = map;
+    if (keys_down(port, P.type)) P.used = Used::Keys;
+    if (pad_down(P, h)) P.used = Used::Pad;
     input_map_apply(port, p, P.ctl, P.type, map == nullptr);
     if (P.ctl) gyro(P, p);
     // The pad's rumble motor on the controller, renewed while it runs.
@@ -797,6 +829,55 @@ std::vector<std::string> sources(int port, const char* target, bool keys) {
         if (s != "none" && s != "key none") out.push_back(s);
     return out;
 }
+
+namespace {
+
+// A key's name as the player's keyboard layout has it, where that is plain text; else as
+// controls.txt spells it (`spelled`).
+std::string key_name(const std::string& spelled) {
+    const SDL_Scancode sc = SDL_GetScancodeFromName(spelled.c_str());
+    if (sc == SDL_SCANCODE_UNKNOWN) return spelled;
+    const std::string n = SDL_GetKeyName(SDL_GetKeyFromScancode(sc));
+    for (char c : n)
+        if (c < 0x20 || c > 0x7E) return spelled;
+    return n.empty() ? spelled : n;
+}
+
+// The first thing that presses `target` in one family, as a prompt names it, or "".
+std::string prompt_from(int port, const char* target, bool keys) {
+    const Port& P = g_ports[port];
+    if (!keys && P.map)  // the game's mapping alone says what the buttons and triggers press
+        for (const PadDefault& d : kPadDefaults) {
+            if (SDL_strcasecmp(d.target, target) || !(d.bit & 0xFFFF)) continue;
+            for (int n = 0; n < kMapSize; n++) {
+                if (!(P.map->to[n] & d.bit)) continue;
+                if (n == kMapLT) return axis_label(P.type, SDL_CONTROLLER_AXIS_TRIGGERLEFT, 0);
+                if (n == kMapRT) return axis_label(P.type, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 0);
+                return button_label(P.type, n);
+            }
+            return "";
+        }
+    const std::vector<std::string> all = sources(port, target, keys);
+    if (all.empty()) return "";
+    const std::string& s = all.front();
+    if (s.compare(0, 4, "key ")) return source_label(port, s);
+    std::string name = s.substr(4);
+    if (!name.empty() && name.front() == '"') name = name.substr(1, name.find('"', 1) - 1);
+    else name = name.substr(0, name.find(' '));
+    return key_name(name);
+}
+
+// input_ports::prompt.
+std::string prompt_now(int port, const char* target) {
+    if (port < 0 || port > 3) return "";
+    const Port& P = g_ports[port];
+    const bool keys = P.used == Used::Keys || (P.used == Used::Nothing && !P.ctl);
+    std::string s = prompt_from(port, target, keys);
+    if (s.empty() && (keys ? P.ctl != nullptr : port == 0)) s = prompt_from(port, target, !keys);
+    return s;
+}
+
+}  // namespace
 
 std::string source_label(int port, const std::string& source) {
     const int type = port >= 0 && port < 4 ? g_ports[port].type : -1;

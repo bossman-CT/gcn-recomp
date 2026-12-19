@@ -129,6 +129,8 @@ uint64_t input_map_gamepad_sources(int port, int type);
 uint32_t input_map_key_override(int port, int type);
 // Whether the file binds the key (an SDL_Scancode) on any port: it loses its default use.
 bool input_map_key_used(int scancode);
+// Whether a key or mouse button the file binds for this port is down now.
+bool input_map_keys_down(int port, int type);
 // The sources of the file's lines (the menu's too) for pad control `target` ("A",
 // "stick_up") on this port, as written ("gamepad b", "key Space", "none"): the keyboard's
 // family with `keys`, else the controller's.
