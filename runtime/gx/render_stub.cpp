@@ -21,5 +21,6 @@ void render_set_wide_full(float) {}
 void render_set_wide_split_views(bool) {}
 void render_set_solo_view(float, float) {}
 void render_set_wide_scene_scissor(float) {}
+void render_set_aspect_fade(float) {}
 uint32_t present_count() { return 0; }
 }  // namespace gx

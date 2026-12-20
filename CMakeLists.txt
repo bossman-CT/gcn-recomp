@@ -450,7 +450,8 @@ function(gcn_add_game)
 
   # Alternative entry points and the stubs: none of these may land in a target that
   # already has main.cpp, audio.cpp or the renderer.
-  list(REMOVE_ITEM RUNTIME_SOURCES ${RT}/bench_main.cpp ${RT}/audio_stub.cpp ${RT}/gx/render_stub.cpp)
+  list(REMOVE_ITEM RUNTIME_SOURCES ${RT}/bench_main.cpp ${RT}/audio_stub.cpp ${RT}/input_ports_stub.cpp
+    ${RT}/gx/render_stub.cpp)
 
   # Everything below the renderer and the SDL frontend -- the CPU, OS, hardware and GX
   # front end, including the batch queue in gx/xf.cpp -- is free of both GL and SDL.
@@ -459,7 +460,7 @@ function(gcn_add_game)
     ${RT}/main.cpp ${RT}/input_map.cpp ${RT}/input_ports.cpp ${RT}/ffb.cpp ${RT}/audio.cpp ${RT}/audio_sdl.cpp ${RT}/png.cpp ${RT}/record.cpp
     ${RT}/overlay.cpp ${RT}/overlay_pages.cpp ${RT}/controls_page.cpp ${RT}/save_data_page.cpp
     ${RT}/gx/render_gl.cpp ${RT}/gx/gl_load.cpp ${RT}/gx/shadergen.cpp)
-  list(APPEND CORE_SOURCES ${RT}/audio_stub.cpp)
+  list(APPEND CORE_SOURCES ${RT}/audio_stub.cpp ${RT}/input_ports_stub.cpp)
   # The benchmark compiles the game's SOURCES too (gcn_add_game), and a game's eye hook
   # installs itself into the renderer; render_stub.cpp answers those calls with nothing.
   set(BENCH_SOURCES ${CORE_SOURCES} ${RT}/bench_main.cpp ${RT}/gx/render_stub.cpp)
@@ -580,12 +581,12 @@ function(gcn_add_game)
     GCN_APP_LABEL="${G_LABEL}"
     GCN_GAME_FPS=${G_FPS})
 
-  # CORE_SOURCES but the audio stub, as objects every target links: the benchmark, the
+  # CORE_SOURCES but the stubs, as objects every target links: the benchmark, the
   # desktop executable, the harness and the headset app each compiled their own copy
   # before, two or three times the work for the same objects.
   if(HAVE_GAME_ISO AND NOT GCN_VISIONOS)
     set(GCN_CORE_OBJ_SOURCES ${CORE_SOURCES})
-    list(REMOVE_ITEM GCN_CORE_OBJ_SOURCES ${RT}/audio_stub.cpp)
+    list(REMOVE_ITEM GCN_CORE_OBJ_SOURCES ${RT}/audio_stub.cpp ${RT}/input_ports_stub.cpp)
     add_library(gcn_core OBJECT ${GCN_CORE_OBJ_SOURCES})
     _gcn_set_standards(gcn_core)
     target_include_directories(gcn_core PRIVATE ${RT} ${RECOMP_GEN_DIR})
@@ -677,7 +678,7 @@ function(gcn_add_game)
     # renderer and the game's sources -- compiled once for both.
     add_library(${G_NAME}_android OBJECT ${RT}/audio.cpp ${AND_DIR}/audio_aaudio.cpp
       ${RT}/gx/render_gl.cpp ${RT}/gx/shadergen.cpp ${RT}/gx/gl_load.cpp ${RT}/png.cpp
-      ${GLAD_SOURCE} ${G_SOURCES})
+      ${RT}/input_ports_stub.cpp ${GLAD_SOURCE} ${G_SOURCES})
     _gcn_set_standards(${G_NAME}_android)
     target_include_directories(${G_NAME}_android PRIVATE ${AND_DIR} ${RT} ${RECOMP_GEN_DIR} ${GLAD_INCLUDE_DIR})
     target_link_libraries(${G_NAME}_android PRIVATE game_recomp)
@@ -792,7 +793,8 @@ function(gcn_add_game)
 
   # For a game project that adds frontends of its own -- a headset app, a headless harness
   # on a device -- the pieces such a target is assembled from. GCN_CORE_SOURCES is the
-  # guest and the hardware with no renderer, no SDL and the silent audio stub;
+  # guest and the hardware with no renderer, no SDL, the silent audio stub and the input
+  # stub (input_ports_stub.cpp);
   # GCN_AUDIO_SOURCES is the real mix (a frontend adds its own device backend);
   # GCN_RENDER_SOURCES is the GL renderer. Every target also needs ${GCN_GLAD_SOURCE} off
   # Apple, the include directories GCN_RT, GCN_GEN_DIR and GCN_GLAD_INCLUDE_DIR, and the
