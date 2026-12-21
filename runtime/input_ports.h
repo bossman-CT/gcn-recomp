@@ -160,10 +160,12 @@ std::string source_label(int port, const std::string& source);
 // the key or button bound to it now ("W", "RT", "R2", "Right mouse button"), from whichever
 // of the keyboard and the controller the port's player used last; from the other if that one
 // has nothing bound. A game's mapping in force (set_gamepad_map) counts. "" for nothing, and
-// in a target without the desktop frontend. Defined in input_filters.cpp.
-std::string prompt(int port, const char* target);
+// in a target without the desktop frontend. `keys`, if given, says whether the name is one of
+// the keyboard's or the mouse's rather than the controller's ("A" can be either). Defined in
+// input_filters.cpp.
+std::string prompt(int port, const char* target, bool* keys = nullptr);
 // For input_ports.cpp: what answers prompt().
-void set_prompt_source(std::string (*fn)(int port, const char* target));
+void set_prompt_source(std::string (*fn)(int port, const char* target, bool* keys));
 //
 // The menu's Controls > Players page moves controllers between ports (swap) and Controls >
 // Remap binds each port's pad controls (input_map_menu_set), saved in controls.txt.

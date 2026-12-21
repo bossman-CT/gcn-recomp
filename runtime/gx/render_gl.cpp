@@ -1339,6 +1339,63 @@ uint64_t render_texture_hash(uint32_t id) {
     return it == g_textures.end() ? 0 : it->second.hash;
 }
 
+// ---- Texture swaps (render_set_texture_swap) ----
+//
+// Each listed texture that is loaded keeps its top level's texels here, with the pictures the
+// game made from it. swap_plan() asks the game which picture each draw of one takes, before
+// the frame is drawn, and apply_state binds it in the texture's place. The texture's size
+// comes from the draw's registers, not from GL, so a picture of any size takes the same
+// coordinates.
+struct SwapPicture { uint32_t number, scale; GLuint tex; };
+struct SwapTex {
+    std::vector<uint32_t> texels;
+    std::vector<SwapPicture> made;  // tex 0: the game made none
+};
+static TextureSwap g_swap;  // needs no constructor, so a game's static initializer can set it
+static std::unordered_map<uint32_t, SwapTex> g_swap_tex;  // by texture id
+static std::vector<uint32_t> g_swap_plan;  // per command: the picture its draw takes, 0 none
+static uint32_t g_cur_swap = 0;            // the draw being applied
+constexpr size_t kSwapPictures = 8;        // kept for each texture
+constexpr float kSwapMaxScale = 4.0f;
+
+void render_set_texture_swap(const TextureSwap& swap) {
+    g_swap = swap;
+}
+
+static void swap_drop(uint32_t id) {
+    auto it = g_swap_tex.find(id);
+    if (it == g_swap_tex.end()) return;
+    for (SwapPicture& p : it->second.made)
+        if (p.tex) glDeleteTextures(1, &p.tex);
+    g_swap_tex.erase(it);
+}
+
+// The GL texture for texture `id` as picture g_cur_swap, or 0 for the game's own. Leaves the
+// active unit's binding undefined.
+static GLuint swap_texture(uint32_t id, const GlTex& g) {
+    auto it = g_swap_tex.find(id);
+    if (!g_cur_swap || it == g_swap_tex.end()) return 0;
+    SwapTex& s = it->second;
+    const uint32_t scale = (uint32_t)std::min(std::max(ceilf(g_scale - 0.01f), 1.0f), kSwapMaxScale);
+    for (size_t i = 0; i < s.made.size(); i++)
+        if (s.made[i].number == g_cur_swap && s.made[i].scale == scale) return s.made[i].tex;
+    if (s.made.size() >= kSwapPictures) {
+        if (s.made.front().tex) glDeleteTextures(1, &s.made.front().tex);
+        s.made.erase(s.made.begin());
+    }
+    SwapPicture p{g_cur_swap, scale, 0};
+    std::vector<uint32_t> px;
+    if (g_swap.make(g_cur_swap, g.hash, g.w, g.h, s.texels.data(), scale, px) &&
+        px.size() == (size_t)g.w * g.h * scale * scale) {
+        glGenTextures(1, &p.tex);
+        glBindTexture(GL_TEXTURE_2D, p.tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g.w * scale, g.h * scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    }
+    s.made.push_back(p);
+    return p.tex;
+}
+
 // `from_pbo`: the texels are in the bound pixel unpack buffer from `pbo_off` on, every level
 // in turn, rather than in `t` (upload_textures).
 static void upload_texture(const TexData& t, bool from_pbo = false, size_t pbo_off = 0) {
@@ -1374,6 +1431,8 @@ static void upload_texture(const TexData& t, bool from_pbo = false, size_t pbo_o
     g.levels = (uint32_t)t.levels.size();
     g.last_used = g_render_frame;
     g_textures[t.id] = g;
+    if (!t.levels.empty() && std::find(g_swap.hashes, g_swap.hashes + g_swap.count, t.hash) != g_swap.hashes + g_swap.count)
+        g_swap_tex[t.id].texels = t.levels[0];
     // GCN_TEXDUMP=<dir> writes every texture's top level as <dir>/tex_<id>.png, alpha
     // forced opaque, so a decoded texture can be looked at apart from the draw using it.
     static const char* dump = getenv("GCN_TEXDUMP");
@@ -2368,6 +2427,21 @@ static void apply_state(const PixelState& st, int prim) {
                 if (gt->depth) texsnap |= 1u << m;
             } else {
                 id = 0;
+            }
+        }
+        if (g_cur_swap && gt && !gt->efb) {
+            glActiveTexture(GL_TEXTURE0 + m);
+            if (GLuint tex = swap_texture(id, *gt)) {
+                // Never held: a picture has no id, and the next draw may take another.
+                g_astat.texbind++;
+                glBindTexture(GL_TEXTURE_2D, tex);
+                uint32_t base = m < 4 ? 0x80 + m : 0xA0 + (m - 4);
+                sampler = get_sampler(bp[base], bp[base + 4], 1);
+                glBindSampler(m, sampler);
+                g_applied.tex_id[m] = UINT32_MAX;
+                g_applied.tex_sub[m] = false;
+                g_applied.sampler[m] = sampler;
+                continue;
             }
         }
         const bool tex_held = g_applied.valid && g_applied.tex_id[m] == id && g_applied.tex_sub[m] == sub;
@@ -5072,9 +5146,53 @@ static void evict_textures(const Batch& b) {
         if (it != g_textures.end()) {
             glDeleteTextures(1, &it->second.tex);
             g_textures.erase(it);
+            swap_drop(id);
         }
     }
     g_dead_pending = b.dead_textures;
+}
+
+// Which picture each draw takes in place of its texture (render_set_texture_swap).
+static void swap_plan(const Batch& b) {
+    g_swap_plan.clear();
+    if (g_swap_tex.empty() || !g_swap.pick || !g_swap.make) return;
+    static std::vector<uint32_t> of_state;  // the swappable texture a state samples, or 0
+    of_state.assign(b.states.size(), 0);
+    bool any = false;
+    for (size_t s = 0; s < b.states.size(); s++) {
+        const PixelState& st = b.states[s];
+        for (int m = 0; m < 8 && !of_state[s]; m++)
+            if (st.tex_id[m] && !st.tex_is_efb[m] && g_swap_tex.count(st.tex_id[m])) of_state[s] = st.tex_id[m];
+        any |= of_state[s] != 0;
+    }
+    if (!any) return;
+    g_swap_plan.assign(b.cmds.size(), 0);
+    for (size_t i = 0; i < b.cmds.size(); i++) {
+        const Cmd& c = b.cmds[i];
+        if (c.type != CmdType::Draw || !of_state[c.state]) continue;
+        if (!g_hide.empty() && g_hide[i]) continue;
+        const PixelState& st = b.states[c.state];
+        auto it = g_textures.find(of_state[c.state]);
+        if (it == g_textures.end()) continue;
+        int xoff, yoff;
+        scissor_offset(st.bp, xoff, yoff);
+        const float hx = fabsf(st.viewport[0]), hy = fabsf(st.viewport[1]);
+        const float cx = st.viewport[3] - xoff, cy = st.viewport[4] - yoff;
+        TextureSwapDraw d{it->second.hash, it->second.w, it->second.h, cx - hx, cy - hy, cx + hx, cy + hy};
+        if ((int)st.proj[6] != 0 && c.count) {
+            float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+            for (uint32_t v = 0; v < c.count; v++) {
+                const float* q = b.verts[b.indices[c.first + v]].pos;
+                const float px = cx + st.viewport[0] * (st.proj[0] * q[0] + st.proj[1]);
+                const float py = cy + st.viewport[1] * (st.proj[2] * q[1] + st.proj[3]);
+                x0 = std::min(x0, px), x1 = std::max(x1, px);
+                y0 = std::min(y0, py), y1 = std::max(y1, py);
+            }
+            d.x0 = std::max(d.x0, x0), d.x1 = std::min(d.x1, x1);
+            d.y0 = std::max(d.y0, y0), d.y1 = std::min(d.y1, y1);
+        }
+        g_swap_plan[i] = g_swap.pick(d);
+    }
 }
 
 // A batch's new textures. Where the GL is ES, all their texels go into one pixel unpack
@@ -5484,6 +5602,8 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
         upload_indices(b);
         ms_vbo = frametime_on() ? ms_since(t_start) - ms_tex : 0.0;
     }
+    swap_plan(b);
+    g_cur_swap = 0;
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
     glViewport(0, 0, sc(EFB_W), sc(EFB_H));
     glBindVertexArray(g_vao);
@@ -5768,6 +5888,11 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
                     cur_state = UINT32_MAX;
                 }
             }
+            // The picture in place of its texture (swap_plan), a change of state likewise.
+            if (const uint32_t swap = g_swap_plan.empty() ? 0 : g_swap_plan[ci]; swap != g_cur_swap) {
+                g_cur_swap = swap;
+                cur_state = UINT32_MAX;
+            }
             // A triangle drawn without z freeze is the plane the next z freeze draws take,
             // culled or not: a game draws one it culls to set the plane.
             const bool zfreeze = (b.states[c.state].bp[0x00] >> 19) & 1;
@@ -5858,6 +5983,7 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
             break;
         }
     }
+    g_cur_swap = 0;  // the eyes' passes draw the game's own textures
     if (frametime_on())
         fprintf(stderr, "[rt] f%u render %6.2fms (tex %5.2f vbo %5.2f copies %5.2f)  applies %4u  programs %zu\n",
                 g_render_frame, ms_since(t_start), ms_tex, ms_vbo, ms_copy, n_apply, g_programs.size());

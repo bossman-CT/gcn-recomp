@@ -17,6 +17,7 @@ void render_set_push_out(float) {}
 float render_aspect() { return 4.0f / 3.0f; }
 void render_set_wide_anchor(float) {}
 void render_set_wide_centred_textures(const uint64_t*, unsigned) {}
+void render_set_texture_swap(const TextureSwap&) {}
 void render_set_wide_full(float) {}
 void render_set_wide_split_views(bool) {}
 void render_set_solo_view(float, float) {}

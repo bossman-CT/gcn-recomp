@@ -76,6 +76,13 @@ see it (a pad and the virtual pad a launcher's input layer adds for it).
 A script can turn the markers into frame dumps: a replay with `GCN_DUMP_TIMES` listing
 times from a few seconds before each marker to a few after (see "Frame dumps").
 
+`GCN_FAKE_PAD=xbox` (or `playstation`, `switch`, `other`; with a comma between several) adds
+controllers that SDL makes up and nobody presses. They take the ports as real ones do, and
+have a real make's IDs. With one, what depends on the controller's make (the names in prompts
+and menus, the layouts) can be looked at without the controller, in a replay too, whose
+recorded pads still drive the game. The real controllers are left alone while it is
+set, so with `none` the keyboard is the only device.
+
 A headset's poses are input too. A game hook that reads the controllers or the eyes on
 the guest thread (`vr::hand_pose`, `vr::eye_views`) and steers the game by them -- aiming
 a weapon from a hand, culling to where the viewer is looking -- makes the simulation

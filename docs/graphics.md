@@ -1231,6 +1231,28 @@ copies added to the batch, so the game's own states are not changed. The frame t
 scene across it, so `wide_plan` widens it as a one-view frame. The VR paths never use it.
 `GCN_SOLO_LOG=1` logs each change: the views, the scale and the draws mapped and left out.
 
+## Texture swaps
+
+A game can have some of its textures drawn from pictures of its own, for example a sign that
+names a button, redrawn for the player's controller (`render_set_texture_swap`). It gives:
+
+- the content hashes of the textures it may swap (the draw log's `t0=`);
+- `pick`, called for each draw of one of them before the frame is drawn, with the texture's
+  hash and size and the box the draw covers in the frame. It answers 0 for the game's own
+  texture, or a number that stands for a picture;
+- `make`, called once for each picture, with the texture's decoded top level. It returns the
+  picture at `scale` times the texture's size: the internal scale, rounded up, at most 4.
+
+The renderer keeps the decoded texels of the listed textures (nothing for any other), and up
+to 8 pictures for each. They go with the texture. A picture has one level, and it is sampled
+with the wrap and filter modes the game set. A draw's coordinates are scaled by the size in
+the texture registers, not the size GL has, so a larger picture lands exactly where the
+texture did.
+
+Only what the GPU samples changes. The guest's memory, the texture cache and its hashes are as
+they were, so a replay is the same with any answer from `pick`, and with 0 the draw is the one
+the renderer always made. Only the flat pass swaps. The eye passes draw the game's textures.
+
 ## Depth peeks
 
 A game can read the EFB's depth from the CPU: a load from the EFB window (`0xC8000000`, x in

@@ -190,7 +190,9 @@ void attach(int port, SDL_GameController* c, SDL_JoystickID id, const std::strin
 
 // Every game controller SDL has that is in no port yet, in SDL's order, given a port.
 void assign_all() {
+    static const bool fake = getenv("GCN_FAKE_PAD") != nullptr;  // fake_pads: only those
     for (int i = 0; i < SDL_NumJoysticks(); i++) {
+        if (fake && !SDL_JoystickIsVirtual(i)) continue;
         if (!SDL_IsGameController(i) || input_map_binds_index(i)) continue;
         const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(i);
         bool placed = false;
@@ -552,11 +554,49 @@ void apply_menu() {
     std::copy(now, now + 3, last);
 }
 
-std::string prompt_now(int port, const char* target);  // input_ports::prompt, below
+std::string prompt_now(int port, const char* target, bool* from_keys);  // input_ports::prompt, below
+
+// GCN_FAKE_PAD=xbox, playstation, switch or other, with a comma between several: controllers
+// that SDL makes up and nobody presses, so that what depends on a controller's make (names
+// in prompts, layouts) can be looked at without one. See diagnostics.md.
+void fake_pads() {
+    const char* e = getenv("GCN_FAKE_PAD");
+    if (!e) return;
+    static const struct { const char* name; Uint16 vendor, product; } kMakes[] = {
+        {"xbox", 0x045E, 0x0B12}, {"playstation", 0x054C, 0x0CE6}, {"switch", 0x057E, 0x2009}, {"other", 0x1234, 0x0001}};
+    std::string all = e;
+    for (size_t at = 0; at <= all.size();) {
+        const size_t end = std::min(all.find(',', at), all.size());
+        const std::string one = all.substr(at, end - at);
+        at = end + 1;
+        for (const auto& m : kMakes) {
+            if (one != m.name) continue;
+            SDL_VirtualJoystickDesc d;
+            SDL_zero(d);
+            d.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+            d.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+            d.naxes = SDL_CONTROLLER_AXIS_MAX;
+            d.nbuttons = SDL_CONTROLLER_BUTTON_MAX;
+            d.vendor_id = m.vendor;
+            d.product_id = m.product;
+            d.name = m.name;
+            const int index = SDL_JoystickAttachVirtualEx(&d);
+            SDL_Joystick* j = index >= 0 ? SDL_JoystickOpen(index) : nullptr;  // kept open
+            if (!j) {
+                fprintf(stderr, "[input] GCN_FAKE_PAD: no %s: %s\n", m.name, SDL_GetError());
+                continue;
+            }
+            // A trigger at rest is at the low end of its axis, not in the middle.
+            SDL_JoystickSetVirtualAxis(j, SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_JOYSTICK_AXIS_MIN);
+            SDL_JoystickSetVirtualAxis(j, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, SDL_JOYSTICK_AXIS_MIN);
+        }
+    }
+}
 
 }  // namespace
 
 void init() {
+    fake_pads();
     set_prompt_source(prompt_now);
     for (int p = 0; p < 4; p++) resolve(p);
     for (int p = 1; p < 4; p++)
@@ -868,12 +908,13 @@ std::string prompt_from(int port, const char* target, bool keys) {
 }
 
 // input_ports::prompt.
-std::string prompt_now(int port, const char* target) {
+std::string prompt_now(int port, const char* target, bool* from_keys) {
     if (port < 0 || port > 3) return "";
     const Port& P = g_ports[port];
-    const bool keys = P.used == Used::Keys || (P.used == Used::Nothing && !P.ctl);
+    bool keys = P.used == Used::Keys || (P.used == Used::Nothing && !P.ctl);
     std::string s = prompt_from(port, target, keys);
-    if (s.empty() && (keys ? P.ctl != nullptr : port == 0)) s = prompt_from(port, target, !keys);
+    if (s.empty() && (keys ? P.ctl != nullptr : port == 0)) s = prompt_from(port, target, keys = !keys);
+    *from_keys = keys;
     return s;
 }
 

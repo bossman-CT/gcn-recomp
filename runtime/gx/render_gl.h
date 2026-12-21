@@ -150,6 +150,35 @@ void render_set_wide_scene_scissor(float span);
 // bracket, a label over a target), which crosses the split as the point does and would
 // otherwise jump, or tear from the rest of its pieces, as it passes. Replaces the list.
 void render_set_wide_centred_textures(const uint64_t* hashes, unsigned count);
+
+// ---- Texture swaps ----
+// A game can draw some of its textures from pictures of its own: a sign that names a button,
+// redrawn for the player's controller. Only what the GPU samples changes: the game's memory,
+// its texture and the draw's coordinates stay as they are. See graphics.md, "Texture swaps".
+struct TextureSwapDraw {
+    uint64_t hash;        // the texture's content hash (TexData::hash)
+    uint32_t w, h;        // its size in texels
+    // The box the draw covers, in EFB pixels from the frame's top left, y down: a 2D draw's
+    // vertices within its viewport, a 3D draw's viewport. With one view of a split screen
+    // shown (render_set_solo_view), the box in the frame that is shown.
+    float x0, y0, x1, y1;
+};
+struct TextureSwap {
+    const uint64_t* hashes = nullptr;  // the textures that can be swapped; not copied, so they must stay
+    unsigned count = 0;
+    // Which picture a draw of one of them takes now: 0 the game's own texture, else a number
+    // that stands for the picture. Called for every such draw of every frame, on the render
+    // thread, before the frame is drawn, so it should be quick.
+    uint32_t (*pick)(const TextureSwapDraw& draw) = nullptr;
+    // Makes that picture: `scale` times the texture's size each way, RGBA8, row 0 the top
+    // (`texels` is the texture's own top level in the same form). False: the game's texture
+    // is drawn. Called once for each picture, and again if the renderer let it go.
+    bool (*make)(uint32_t picture, uint64_t hash, uint32_t w, uint32_t h, const uint32_t* texels, uint32_t scale,
+                 std::vector<uint32_t>& out) = nullptr;
+};
+// Set once, before the first frame: a static initializer will do. The headset's eye passes
+// draw the game's own textures.
+void render_set_texture_swap(const TextureSwap& swap);
 // When the shown aspect changes (a frame shown 4:3 after one shown wide, or the other way)
 // and both frames show a picture, the change is shown as black and the new picture fades in
 // over `seconds` of guest time. A change next to a black frame shows as it is. Only the

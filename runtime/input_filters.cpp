@@ -18,7 +18,7 @@ const GamepadMap* (*g_map_fn)(int) = nullptr;
 Raw g_raw[4];
 bool g_has_raw[4];
 unsigned g_want[4];
-std::string (*g_prompt_fn)(int, const char*) = nullptr;
+std::string (*g_prompt_fn)(int, const char*, bool*) = nullptr;
 
 }  // namespace
 
@@ -45,9 +45,14 @@ void want(int port, unsigned what) {
 
 unsigned wanted(int port) { return port >= 0 && port < 4 ? g_want[port] : 0; }
 
-std::string prompt(int port, const char* target) { return g_prompt_fn ? g_prompt_fn(port, target) : std::string(); }
+std::string prompt(int port, const char* target, bool* keys) {
+    bool k = false;
+    const std::string s = g_prompt_fn ? g_prompt_fn(port, target, &k) : std::string();
+    if (keys) *keys = k;
+    return s;
+}
 
-void set_prompt_source(std::string (*fn)(int port, const char* target)) { g_prompt_fn = fn; }
+void set_prompt_source(std::string (*fn)(int port, const char* target, bool* keys)) { g_prompt_fn = fn; }
 
 void set_raw(int port, const Raw& r) {
     if (port < 0 || port > 3) return;
