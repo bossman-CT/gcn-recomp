@@ -440,6 +440,7 @@ f<frame>`, with the views found, the view shown, its scale and the draws mapped 
 presented in, at the window's size, after any upscaling (graphics.md, "Upscaling"). With
 `--hidden`, `--window=WxH` sets that size. `GCN_UPSCALE_TIMING=1` prints the GPU time the
 present takes, averaged over 300 presents.
+The performance overlay (Interface > Overlays > Performance overlay: Off, FPS, Full; `perf_overlay.cpp`) shows the host's frame rate and frame time with a graph of the last 6 seconds in a corner of the window, and in Full the slowest 1% of frames, the internal scale, the GPU's time (`gx::render_gpu_ms`, a timer query read some frames late and never waited for, desktop GL only, taken only while Full is on) and the lines a game adds with `menu::perf_lines`. It reads no guest memory, so a replay is the same with it on. `GCN_PERF_LOG=1` prints, every 600 frames it is on, the mean and worst time the frontend spent drawing the overlay's frame (the whole ImGui frame, when nothing else is on screen) beside the mean frame time.
 `GCN_DUMP_WINDOW=1` writes, beside each frame dump, the window as it shows that frame:
 `window_<n>.png`, at the window's size, with the overlay over the picture (a game's labels
 and hint, a toast). The frame dumps are taken before the overlay is drawn, so they never

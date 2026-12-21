@@ -55,6 +55,10 @@ struct Label {
     uint32_t edge = 0;             // the box's outline, 0xAARRGGBB; 0 for none
 };
 void labels(void (*fn)(std::vector<Label>& out));
+// Extra lines for the performance overlay's Full view (perf_overlay.cpp), such as a number a
+// game adapts at run time. `fn` appends to `out` each frame drawn, on the main thread, while
+// the overlay shows Full; keep it cheap (a few reads). Register from a static initializer.
+void perf_lines(void (*fn)(std::vector<std::string>& out));
 // Asks the player a yes/no question in the menu's place: the game paused and its pad at rest,
 // as with the menu open (even with "Let the game keep the controller"). Yes (A, Enter or a
 // click) calls `yes` on the main thread; No, B or Esc just closes it. Main thread: a game's
@@ -81,6 +85,7 @@ void sort_children(const std::string& path, std::vector<std::string>& children);
 // The hints registered, in order; and a question asked since the last call, if any.
 const std::vector<const char* (*)()>& hints();
 const std::vector<void (*)(std::vector<Label>&)>& label_sources();
+const std::vector<void (*)(std::vector<std::string>&)>& perf_sources();
 struct Question {
     const char* text;
     void (*yes)();

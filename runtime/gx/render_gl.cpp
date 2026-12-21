@@ -5957,11 +5957,22 @@ ShownPicture render_shown_picture() {
 
 bool render_last_dumped() { return g_last_dumped; }
 
-// GCN_STALLS: the GPU's time for each batch (a timer query, read four frames later), and the
-// render thread's in it, with the depth snapshots' share.
+// The GPU's time for each batch (a timer query, read some frames later, never waited for).
+// Wanted by GCN_STALLS (a line every 120 frames, with the render thread's time) and by the
+// performance overlay (render_set_gpu_timing, render_gpu_ms). Desktop GL only: GL ES has no
+// timer queries without an extension.
+static std::atomic<bool> g_gpu_timing{false};
+static std::atomic<double> g_gpu_ms{-1.0};
+void render_set_gpu_timing(bool on) {
+    g_gpu_timing.store(on, std::memory_order_relaxed);
+    if (!on) g_gpu_ms.store(-1.0, std::memory_order_relaxed);
+}
+double render_gpu_ms() { return g_gpu_ms.load(std::memory_order_relaxed); }
+
 static void batch_stats(bool begin) {
 #ifndef GCN_GL_ES
-    if (!stalls_on()) return;
+    const bool stalls = stalls_on();
+    if (!stalls && !g_gpu_timing.load(std::memory_order_relaxed)) return;
     static GLuint q[4];
     static uint32_t n, pending;
     static double gpu_ms, cpu_ms, frames, gpu_frames;
@@ -5973,8 +5984,13 @@ static void batch_stats(bool begin) {
         if (ready) {   // not ready yet: that frame goes uncounted, rather than wait for it
             GLuint64 ns = 0;
             glGetQueryObjectui64v(q[n & 3], GL_QUERY_RESULT, &ns);
-            gpu_ms += ns / 1e6;
+            pending &= ~(1u << (n & 3));
+            const double ms = ns / 1e6;
+            gpu_ms += ms;
             gpu_frames++;
+            // A smoothed value for the overlay: a tenth of each new reading.
+            const double was = g_gpu_ms.load(std::memory_order_relaxed);
+            g_gpu_ms.store(was < 0 ? ms : was + (ms - was) * 0.1, std::memory_order_relaxed);
         }
         glBeginQuery(GL_TIME_ELAPSED, q[n & 3]);
         t0 = std::chrono::steady_clock::now();
@@ -5985,9 +6001,10 @@ static void batch_stats(bool begin) {
     n++;
     cpu_ms += ms_since(t0);
     if (++frames >= 120) {
-        fprintf(stderr, "[render] per frame over %.0f: render thread %.2f ms, of it depth snapshots %.2f ms (%.2f takes, read %.2f ms); GPU %.2f ms\n",
-                frames, cpu_ms / frames, g_peek_take_ms / frames, g_peek_takes / frames, g_peek_read_ms / frames,
-                gpu_frames ? gpu_ms / gpu_frames : 0.0);
+        if (stalls)
+            fprintf(stderr, "[render] per frame over %.0f: render thread %.2f ms, of it depth snapshots %.2f ms (%.2f takes, read %.2f ms); GPU %.2f ms\n",
+                    frames, cpu_ms / frames, g_peek_take_ms / frames, g_peek_takes / frames, g_peek_read_ms / frames,
+                    gpu_frames ? gpu_ms / gpu_frames : 0.0);
         frames = gpu_frames = cpu_ms = gpu_ms = 0;
         g_peek_take_ms = g_peek_read_ms = 0;
         g_peek_takes = 0;

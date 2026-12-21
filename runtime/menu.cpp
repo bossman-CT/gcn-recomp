@@ -42,6 +42,13 @@ static std::vector<void (*)(std::vector<Label>&)>& label_list() {
 void labels(void (*fn)(std::vector<Label>& out)) { label_list().push_back(fn); }
 const std::vector<void (*)(std::vector<Label>&)>& label_sources() { return label_list(); }
 
+static std::vector<void (*)(std::vector<std::string>&)>& perf_list() {
+    static auto* v = new std::vector<void (*)(std::vector<std::string>&)>;
+    return *v;
+}
+void perf_lines(void (*fn)(std::vector<std::string>& out)) { perf_list().push_back(fn); }
+const std::vector<void (*)(std::vector<std::string>&)>& perf_sources() { return perf_list(); }
+
 void ask(const char* question, void (*yes)()) {
     g_question = Question{question, yes};
     g_asked = true;

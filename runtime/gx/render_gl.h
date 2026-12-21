@@ -53,6 +53,11 @@ bool render_shader_cache_compiling();
 // resolution".
 void render_set_internal_scale(float scale);
 float render_internal_scale();  // the scale the EFB has now
+// The GPU's time for a frame's batch, a smoothed value from a timer query read some frames
+// after it (never waited for), or -1 where there is none: GL ES, before the first reading, or
+// with timing off. The query costs a little, so it runs only while render_set_gpu_timing(true).
+void render_set_gpu_timing(bool on);
+double render_gpu_ms();
 // The last presented picture's size in pixels as drawn: its guest size at that scale.
 void render_picture_size(int* w, int* h);
 // Where the last presented picture lies in the window: its rect in window pixels from the

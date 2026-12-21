@@ -458,7 +458,7 @@ function(gcn_add_game)
   set(CORE_SOURCES ${RUNTIME_SOURCES})
   list(REMOVE_ITEM CORE_SOURCES
     ${RT}/main.cpp ${RT}/input_map.cpp ${RT}/input_ports.cpp ${RT}/ffb.cpp ${RT}/audio.cpp ${RT}/audio_sdl.cpp ${RT}/png.cpp ${RT}/record.cpp
-    ${RT}/overlay.cpp ${RT}/overlay_pages.cpp ${RT}/controls_page.cpp ${RT}/save_data_page.cpp
+    ${RT}/overlay.cpp ${RT}/overlay_pages.cpp ${RT}/perf_overlay.cpp ${RT}/controls_page.cpp ${RT}/save_data_page.cpp
     ${RT}/gx/render_gl.cpp ${RT}/gx/gl_load.cpp ${RT}/gx/shadergen.cpp)
   list(APPEND CORE_SOURCES ${RT}/audio_stub.cpp ${RT}/input_ports_stub.cpp)
   # The benchmark compiles the game's SOURCES too (gcn_add_game), and a game's eye hook

@@ -8,6 +8,7 @@
 #include "input_log.h"
 #include "input_ports.h"
 #include "netplay.h"
+#include "perf_overlay.h"
 #include "update.h"
 #include "gx/gl.h"
 #include "gx/render_gl.h"
@@ -17,6 +18,7 @@
 #include "backends/imgui_impl_sdl2.h"
 #include <algorithm>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -848,7 +850,10 @@ static void render(int w, int h) {
             if ((game_hint = text())) break;
     const bool banner = netplay_banner_showing();
     const bool labels = labels_showing();
-    if (!g_open && !hint_showing() && !game_hint && !toast_showing() && !notice_showing() && !banner && !labels) return;
+    const bool perf_on = perf::showing();
+    if (!g_open && !hint_showing() && !game_hint && !toast_showing() && !notice_showing() && !banner && !labels &&
+        !perf_on)
+        return;
     // The backend makes its GL objects in its first NewFrame; the font atlas is rebuilt
     // after that, so there is one texture for it.
     ImGui_ImplOpenGL3_NewFrame();
@@ -871,6 +876,7 @@ static void render(int w, int h) {
     }
     if (toast_showing()) draw_toast();
     if (banner) draw_netplay_banner();
+    if (perf_on) perf::draw(scale);
     ImGui::Render();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -924,7 +930,12 @@ void draw(int w, int h) {
     // In netplay every frame is kept: the other player's pause holds the game here without
     // the menu, and the frame is shown again under the banner.
     if (g_open || netplay::active()) capture_frozen(w, h);
+    perf::frame();
+    const auto t0 = std::chrono::steady_clock::now();
     render(w, h);
+    // What the overlay costs a frame, when it is the only thing drawn (the Full view shows it).
+    if (!g_open && perf::showing())
+        perf::note_cost(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     dump_window(w, h);
     g_last_redraw = SDL_GetTicks();
 }
