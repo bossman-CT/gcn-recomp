@@ -4294,7 +4294,7 @@ static void wide_plan(const Batch& b) {
     // The boxes of the 2D shapes kept in place so far (not across the frame): the panels a
     // later draw may lie on, with their numbers in the draw log and the t they were given
     // (always 0, centred, but in a split view).
-    struct Box { float x0, x1, y0, y1; int draw; float t; int side; };
+    struct Box { float x0, x1, y0, y1; int draw; float t; int side; bool fill; };
     std::vector<Box> panels;
     struct Pivot { size_t cmd; float x0, y0, x1, y1; bool core; };
     std::vector<Pivot> pivots;   // the draws that scale about their own group's centre
@@ -4374,6 +4374,12 @@ static void wide_plan(const Batch& b) {
             if (x0 >= v.x0 - 1.0f && x1 <= v.x1 + 1.0f && y0 >= v.y0 - 1.0f && y1 <= v.y1 + 1.0f) in = &v;
         float t = 0.0f;
         int side = 0;   // -1: kept at the region's left edge, 1: at its right, 0: centred
+        // Whether it fills its region (the frame, or the split view it lies in): a backdrop
+        // under the rest. Such a draw is not scaled with the HUD, and does not give the draws
+        // on it its side for the HUD.
+        const float reg_w = in ? in->x1 - in->x0 : fx1 - fx0, reg_h = in ? in->y1 - in->y0 : fy1 - fy0;
+        const bool fills = x1 - x0 >= 0.95f * reg_w && y1 - y0 >= 0.95f * reg_h;
+        int hud_side = 0;   // the side the HUD scale anchors to
         if (in) {
             const float mid = 0.5f * (in->x0 + in->x1);
             if (centred) t = 0.5f * (in->tl + in->tr);
@@ -4386,6 +4392,7 @@ static void wide_plan(const Batch& b) {
         else if (centred) {}
         else if (f1 <= -g_wide_split) t = -(1.0f - s), side = -1;
         else if (f0 >= g_wide_split) t = 1.0f - s, side = 1;
+        hud_side = side;
         // A draw lying wholly on a panel kept in place, drawn before it, stays with the panel:
         // the text, cursor and icons of a menu box that crosses the split lie beyond the split
         // themselves, and the rule by position alone would move them out of their box.
@@ -4394,12 +4401,13 @@ static void wide_plan(const Batch& b) {
                 if ((t != p.t || side != p.side) && x0 >= p.x0 - 1.0f && x1 <= p.x1 + 1.0f && y0 >= p.y0 - 1.0f && y1 <= p.y1 + 1.0f) {
                     t = p.t;
                     side = p.side;
+                    if (!p.fill) hud_side = side;
                     g_wide_on[i] = p.draw;
                     break;
                 }
-        if (panel && !centred && (side == 0 || in) && y1 > y0) panels.push_back({x0, x1, y0, y1, draw, t, side});
+        if (panel && !centred && (side == 0 || in) && y1 > y0) panels.push_back({x0, x1, y0, y1, draw, t, side, fills});
         g_wide_plan[i] = b_for(t);
-        if (hud_k != 1.0f && !past_frame) {
+        if (hud_k != 1.0f && !past_frame && !fills) {
             // The HUD scale: about the anchor of the side the draw lies on, in its region (a
             // split view, or the frame): the corner or the edge, the middle for the rest. A
             // marker the game places over a point of the scene (render_set_hud_pivot_textures)
@@ -4423,7 +4431,7 @@ static void wide_plan(const Batch& b) {
                         core = true;
                 pivots.push_back({i, x0, y0, x1, y1, core});
             } else {
-                ax = side < 0 ? rx0 : side > 0 ? rx1 : ax;
+                ax = hud_side < 0 ? rx0 : hud_side > 0 ? rx1 : ax;
                 const float my = 0.5f * (ry0 + ry1);
                 // By the draw's middle, not its whole box: a backing plate of a gauge may cross
                 // the middle line while the rest of the gauge lies below it, and they must scale
