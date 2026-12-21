@@ -585,6 +585,12 @@ static void draw_menu(float scale) {
     ImGui::EndChild();
     ImGui::SameLine();
     ImGui::BeginChild("##page", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened);
+    // GCN_MENU_SCROLL=<pixels>, with GCN_MENU_SHOT: the page is scrolled that far (as far as it
+    // goes), so a picture can show what is below the top of a long page.
+    if (!g_shot_dir.empty()) {
+        static const char* e = getenv("GCN_MENU_SCROLL");
+        if (e && *e) ImGui::SetScrollY((float)atof(e));
+    }
     if (const auto it = tree.find(g_menu); it != tree.end()) {
         std::vector<std::string> pages;
         for (const auto& [p, page] : it->second) pages.push_back(p);

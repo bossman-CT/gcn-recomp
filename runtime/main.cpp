@@ -329,8 +329,9 @@ int main(int argc, char** argv) {
         else if (!strncmp(argv[i], "--dump-every=", 13)) gx::g_dump_every = atoi(argv[i] + 13);
         else if (argv[i][0] != '-') iso = argv[i];
     }
-    // --import-save=<file or folder> [--force], --export-save=<folder>: the memory card's saves,
-    // then exit (save_data.h).
+    // --import-save=<file or folder> [--force], --export-save=<folder>, --backup-save,
+    // --list-backups, --restore-save=<backup>: the memory card's saves and backups, then exit
+    // (save_data.h).
     if (const int rc = save_data::run_command_line(argc, argv); rc >= 0) return rc;
     if (test_ffb) return input_map_test_ffb(controls);
     if (const int rc = netplay::run_test(); rc >= 0) return rc;  // --netplay-fuzz, --netplay-portmap-test
@@ -413,6 +414,9 @@ int main(int argc, char** argv) {
         if (!input_replay_load(replay_dir, replay_card)) return 1;
         if (!replay_card.empty()) g_memcard_path = replay_card.c_str();
     }
+    // A run on the player's own card (not a replay's or a netplay session's copy) backs it up
+    // first, before the game can write to it. Settings are loaded by now (overlay::startup).
+    save_data::start_backup();
     // --fast-forward: the replay as fast as the host allows, then real time from where it
     // ends, with the live controller, so a recorded route can be played on from its end.
     if (fast_forward) {

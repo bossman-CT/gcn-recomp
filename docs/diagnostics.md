@@ -146,6 +146,8 @@ switches check it without a person:
 - `GCN_MENU_OPEN=<frame>[:<menu>]` opens it at that presented frame, on that top menu.
 - `GCN_MENU_SHOT=<dir>`, with it, waits until the guest is paused, writes a picture of each
   top menu to `<dir>/menu_<n>_<name>.png` (the last frame with the menu over it), then quits.
+- `GCN_MENU_SCROLL=<pixels>`, with `GCN_MENU_SHOT`, scrolls each page that far (as far as it
+  goes), so the pictures show what is below the top of a long page.
 
 `GCN_REPORT=1` prints the bug report of Help > Report a problem (`runtime/report.h`) and its link
 the first time the page is drawn. With the two switches above, on the Help menu, it checks the
