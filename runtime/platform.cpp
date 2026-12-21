@@ -21,6 +21,7 @@
 #include <windows.h>
 #include <dbghelp.h>
 #include <io.h>
+#include <fcntl.h>
 #include <process.h>
 #include <dwmapi.h>
 #include <chrono>
@@ -755,6 +756,37 @@ static void redirect_unattended_stderr(const std::string& dir) {
     SetStdHandle(STD_ERROR_HANDLE, h);  // for anything that writes to the handle directly
     std::thread(log_trim_loop, h).detach();
 }
+
+// A stderr redirected to a file opened with write-through -- PowerShell's
+// Start-Process -RedirectStandardError opens its files so -- waits for the disk at every
+// write, and the C runtime writes an unbuffered stream that is not a console in pieces: each
+// literal run and each conversion of a printf is a write of its own. One line of a few
+// hundred characters then took 40-250 ms on the thread that printed it, the guest's
+// included, which shows in a paced run as a stop of the game. The same file is opened again
+// without write-through, appending, and put on fd 2 and the standard handle in its place.
+// Output stays unbuffered and in order: the old handle is no longer written to.
+static void stderr_drop_write_through() {
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (h == nullptr || h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_DISK) return;
+    using QueryFn = LONG(WINAPI*)(HANDLE, void*, void*, ULONG, int);
+    static const auto query = (QueryFn)(void*)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationFile");
+    if (!query) return;
+    ULONG_PTR status_block[2] = {};
+    ULONG mode = 0;
+    constexpr int kFileModeInformation = 16;
+    constexpr ULONG kWriteThrough = 0x2;  // FILE_WRITE_THROUGH
+    if (query(h, status_block, &mode, sizeof(mode), kFileModeInformation) != 0 || !(mode & kWriteThrough)) return;
+    HANDLE again = ReOpenFile(h, FILE_APPEND_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (again == INVALID_HANDLE_VALUE) return;
+    const int fd = _open_osfhandle((intptr_t)again, _O_WRONLY | _O_BINARY | _O_APPEND);
+    if (fd < 0) {
+        CloseHandle(again);
+        return;
+    }
+    fflush(stderr);
+    if (_dup2(fd, _fileno(stderr)) == 0) SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(stderr)));
+    _close(fd);
+}
 #endif
 
 // A crash.txt entry starts "YYYY-MM-DD HH:MM:SS  ".
@@ -863,6 +895,9 @@ std::string plat_cpu_name() {
 #endif
 
 void plat_log_init(const char* dir) {
+#ifdef _WIN32
+    stderr_drop_write_through();
+#endif
     if (!dir || !*dir) return;
     plat_make_dirs(dir);
     g_log_dir = dir;
