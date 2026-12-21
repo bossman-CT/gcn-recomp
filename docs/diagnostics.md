@@ -1271,7 +1271,13 @@ a launcher or a double-click -- sends stderr to `<save dir>/last-run.log` instea
 each run with the one before kept as `last-run.prev.log`. That log keeps its first MiB and
 at least the latest MiB (a marker line shows where it was cut), and is unbuffered, so the
 report of a crash is always at its end and whole. A stderr that is a file, a pipe or a shared
-console is left as it is.
+console is left as it is, with one exception: a file opened with write-through (PowerShell's
+`Start-Process -RedirectStandardError` opens its files so) is opened again without it, at
+its end, and put in its place. The C runtime writes an unbuffered stream that is not a
+console in pieces, one write for each literal run and each conversion of a printf, and with
+write-through each of them waited for the disk: one line of a few hundred characters took
+40-250 ms of the thread that printed it, which a paced test run launched that way showed as
+a stop of the guest.
 
 `OSResetSystem` belongs in `hle.txt` too. Games return to their title by resetting the
 console, after a death or a quit, and the runtime emulates no reboot. Left to the SDK, a
