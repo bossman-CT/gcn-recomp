@@ -7,8 +7,17 @@
 
 // ---- virtual memory ----
 // Reserve `size` bytes of address space without committing it. Returns nullptr on failure.
-// With `at`, there and nowhere else (POSIX only; elsewhere `at` is ignored).
+// With `at`, there and nowhere else.
 void* plat_reserve(size_t size, void* at = nullptr);
+// The same, and the system notes which pages are written (plat_written_pages), where it can:
+// on Windows (MEM_WRITE_WATCH). Elsewhere it is plat_reserve, and plat_written_pages says so.
+void* plat_reserve_watched(size_t size, void* at = nullptr);
+// The pages of [base, base+size), within a plat_reserve_watched reservation, written since
+// the reservation or the last reset, as page indices from base (4 KB pages) into `pages`.
+// `reset` starts the record again. False if the platform can't tell: then any page may have
+// been written.
+bool plat_written_pages(void* base, size_t size, bool reset, std::vector<uint32_t>* pages);
+bool plat_reset_written(void* base, size_t size);
 // Make [base, base+size) readable and writable within an existing reservation.
 bool plat_commit(void* base, size_t size);
 // Make [base, base+size) readable only, within an existing reservation: zeros, never written.

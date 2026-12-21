@@ -141,6 +141,47 @@ size_t mem_journal_pages();  // the pages the open or last journal saved
 // block's end for an address in it (dma_fit uses it).
 uint32_t mem_host_block(uint32_t size);
 uint32_t mem_phys_end(uint32_t pa);
+#ifdef GCN_THREAD_CONTEXT
+// The calling thread's context (recomp.h, GCN_THREAD_CONTEXT): the guest memory base its
+// recompiled code and mem_r32 and the like use, and the clock its back-edges count on. A
+// worker that runs guest code on its own copy of memory sets its base and a clock of its own
+// whose limit is never reached (it must never poll); reset puts the shared RAM and clock back.
+void thread_context_set(uint8_t* mem, volatile uint64_t* vcount, volatile uint64_t* vlimit);
+void thread_context_reset();
+
+// Guest workers (runtime/guest_worker.cpp): a frontend's own host threads that run recompiled
+// code beside each other, each on its own copy of guest memory, while the guest threads wait.
+// For work whose effects the game must not see (an extra pass of drawing, say), split over
+// several cores. A worker has its own RAM (as main RAM was when it began, plus its own
+// writes), clock (never polls), write-gather pipe and the PI FIFO registers it writes. What
+// its pipe sends to the guest's FIFO is kept, for the frontend to hand over later; what goes
+// to memory (display lists) lands in its own memory. Any other hardware access is counted and
+// does nothing. The guest threads must not run, nor main RAM change, while workers do. A thread\n// can be a worker for a while and then itself again (the guest thread, say, as one of them).
+struct GuestWorker;
+GuestWorker* guest_worker_create();  // nullptr if there is no memory for it
+// On the guest thread, before workers begin: notes which pages of main RAM were written since
+// the last time, for every worker to copy, and the PI FIFO registers they start from.
+void guest_workers_prepare();
+// On the worker's own host thread: its RAM made the same as main RAM, and the thread then runs
+// on its memory, clock and pipe until guest_worker_leave.
+void guest_worker_enter(GuestWorker* w);
+// The runs of bytes in which the worker's RAM differs from main RAM (as mem_journal_end_undone
+// reports them), for pages it wrote since it entered. While main RAM is still as it was at\n// guest_workers_prepare: on any thread, before or after it leaves.
+void guest_worker_diff(GuestWorker* w, MemUndoneFn fn, void* user);
+void guest_worker_leave(GuestWorker* w);
+// After the worker left: `len` bytes at guest address `addr` (in the host block, say) copied
+// from its memory into main memory.
+void guest_worker_copy_out(GuestWorker* w, uint32_t addr, uint32_t len);
+// What its pipe sent to the guest's FIFO since it entered, in order, for the frontend to send on.
+const std::vector<uint8_t>& guest_worker_pipe(GuestWorker* w);
+// Hardware accesses it could not do since it entered (nonzero: its results are not to be
+// used), and the first one's address.
+uint64_t guest_worker_unsupported(GuestWorker* w, uint32_t* first);
+// For the runtime: a worker's hardware access and pipe line (mmio.cpp, gx/fifo.cpp).
+bool guest_worker_mmio_read(uint32_t a, int size, uint32_t* v);
+bool guest_worker_mmio_write(uint32_t a, int size, uint32_t v);
+void guest_worker_flush_line();
+#endif
 bool clock_uncounted();                // whether a region is open
 uint64_t clock_uncounted_edges();      // the back-edges left uncounted so far, for diagnostics
 // Pausing (the menu): while a pause is asked for, the guest waits at its next frame

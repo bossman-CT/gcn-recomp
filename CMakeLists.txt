@@ -18,6 +18,10 @@ option(GCN_BENCH_ONLY "Build only the headless benchmark (no SDL2, no renderer)"
 # "which guest function did that?" and gives a crash dump something to print.
 option(GCN_TRACE_CALLS "Maintain a guest call stack (diagnostics)" OFF)
 option(GCN_GUEST_CHECKS "Call the game project's consistency checks at every poll, DMA and frame (diagnostics)" OFF)
+# See GCN_THREAD_CONTEXT in runtime/recomp.h: a guest memory base and a clock per host thread,
+# so that a worker thread can run recompiled code on its own copy of RAM. OFF leaves the
+# generated code exactly as it is without it.
+option(GCN_THREAD_CONTEXT "A guest memory base and clock per host thread (worker threads)" OFF)
 # Netplay over the network (--netplay-online, a join code with a remote address, a --netplay-bind
 # that is not loopback). OFF builds keep netplay on this PC only (two instances over loopback):
 # for a release that should not open ports or talk to a router yet.
@@ -377,7 +381,9 @@ function(gcn_add_game)
     # Guest memory at a fixed address, so the generated code adds a constant rather than
     # loading a pointer at every access: see GCN_MEM in runtime/recomp.h. Android only so
     # far, where a 64-bit process's address space has room low down.
-    if(ANDROID)
+    if(GCN_THREAD_CONTEXT)
+      target_compile_definitions(game_recomp PUBLIC GCN_THREAD_CONTEXT)
+    elseif(ANDROID)
       target_compile_definitions(game_recomp PUBLIC GCN_MEM_BASE=0x2000000000ull)
     endif()
     if(MSVC)

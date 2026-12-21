@@ -114,10 +114,16 @@ static bool mem_recover_unmapped(void* addr, int write) {
 
 void mem_init() {
     const size_t reserve = 0x40000000;
-#ifdef GCN_MEM_BASE
+#if defined(GCN_MEM_BASE)
     // See GCN_MEM in recomp.h: the generated code was compiled for this address.
     void* p = plat_reserve(reserve, (void*)(uintptr_t)GCN_MEM_BASE);
     if (!p) fatal("could not reserve guest memory at %llX", (unsigned long long)GCN_MEM_BASE);
+#elif defined(GCN_THREAD_CONTEXT)
+    // Every thread's context starts with this base (t_gcn, recomp.h). Watched, so guest
+    // workers copy only the pages written since their last copy (guest_worker.cpp).
+    void* p = plat_reserve_watched(reserve, (void*)(uintptr_t)GCN_THREAD_MEM_BASE);
+    if (p != (void*)(uintptr_t)GCN_THREAD_MEM_BASE)
+        fatal("could not reserve guest memory at %llX", (unsigned long long)GCN_THREAD_MEM_BASE);
 #else
     void* p = plat_reserve(reserve);
     if (!p) fatal("mem reserve failed");
@@ -506,6 +512,20 @@ static uint64_t g_ticks_per_edge = kTicksPerEdge;
 static bool g_virtual_clock = true;
 volatile uint64_t g_vcount;
 volatile uint64_t g_vlimit = UINT64_MAX;
+#ifdef GCN_THREAD_CONTEXT
+// Each thread's context (recomp.h): the shared RAM, clock and pipe, until a worker sets its
+// own (thread_context_set, guest_worker.cpp). Constant, so no thread needs setting up and no
+// access is wrapped in a call.
+extern "C" {
+GCN_TLS GcnThreadContext t_gcn = {(uintptr_t)GCN_THREAD_MEM_BASE, &g_vcount, &g_vlimit, g_gp_buf, &g_gp_len, nullptr};
+}
+void thread_context_set(uint8_t* mem, volatile uint64_t* vcount, volatile uint64_t* vlimit) {
+    t_gcn.mem = (uintptr_t)mem;
+    t_gcn.vcount = vcount;
+    t_gcn.vlimit = vlimit;
+}
+void thread_context_reset() { thread_context_set(g_mem, &g_vcount, &g_vlimit); }
+#endif
 static int64_t g_pace_offset_ns;  // virtual time the host gave up on catching up with
 // The clock's base: virtual time is g_vbase_ticks plus the edges since g_vbase_count at
 // the current rate. A change of rate (clock_set_cpu_scale) moves the base to the present

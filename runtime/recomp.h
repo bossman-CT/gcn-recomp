@@ -131,7 +131,36 @@ static inline uint32_t guest_off_w(uint32_t a) {
    strict aliasing, so any store might, for all the compiler knows, have changed g_mem.
    A platform that can map the reservation at a fixed address defines GCN_MEM_BASE, and
    the generated code then adds a constant instead (mem_init puts it there or stops). */
+#ifdef GCN_THREAD_CONTEXT
+/* The thread context (CMake option GCN_THREAD_CONTEXT, off by default; runtime/cpu.cpp and
+   runtime/guest_worker.cpp).
+   Each host thread has its own guest memory base and its own clock: a worker thread can then
+   run recompiled code on a copy of RAM beside the guest threads, and its back-edges count on
+   a clock of its own that never polls. Every thread starts on the shared RAM, which is
+   reserved at a fixed address for that (GCN_THREAD_MEM_BASE), and on the shared clock
+   (g_vcount, g_vlimit), so the guest threads and every other thread need no setting up.
+   The base is loaded from the thread's block at each access, as g_mem is without the option,
+   and the clock costs one load more at each back-edge. */
 #ifdef GCN_MEM_BASE
+#error "GCN_THREAD_CONTEXT and GCN_MEM_BASE cannot be combined"
+#endif
+#if defined(_MSC_VER) && !defined(__clang__)
+#define GCN_TLS __declspec(thread)
+#else
+#define GCN_TLS __thread
+#endif
+#define GCN_THREAD_MEM_BASE 0x2000000000ull
+typedef struct {
+    uintptr_t mem;               /* guest memory base */
+    volatile uint64_t* vcount;   /* the clock's back-edge count */
+    volatile uint64_t* vlimit;   /* the count at which IRQ_CHECK polls */
+    uint8_t* gp_buf;             /* the write-gather pipe's line buffer (64 bytes) */
+    uint32_t* gp_len;            /* and how much of it is filled */
+    void* worker;                /* the GuestWorker the thread runs as (runtime.h); 0 for the rest */
+} GcnThreadContext;
+extern GCN_TLS GcnThreadContext t_gcn;
+#define GCN_MEM ((uint8_t*)t_gcn.mem)
+#elif defined(GCN_MEM_BASE)
 #define GCN_MEM ((uint8_t*)(uintptr_t)GCN_MEM_BASE)
 #else
 #define GCN_MEM g_mem
@@ -178,13 +207,21 @@ static inline uint64_t LD64(uint32_t a) {
 extern uint8_t g_gp_buf[64];
 extern uint32_t g_gp_len;
 void gp_flush_line(void);
+/* A thread's own pipe with GCN_THREAD_CONTEXT (a guest worker's), else the one pipe. */
+#ifdef GCN_THREAD_CONTEXT
+#define GCN_GP_BUF (t_gcn.gp_buf)
+#define GCN_GP_LEN (*t_gcn.gp_len)
+#else
+#define GCN_GP_BUF g_gp_buf
+#define GCN_GP_LEN g_gp_len
+#endif
 static inline int gp_store32(uint32_t a, uint32_t v) {
 #ifndef GCN_CALL_TRACE
     if ((a & 0xFFFFF000u) == 0xCC008000u) {
         v = GCN_BSWAP32(v);
-        memcpy(g_gp_buf + g_gp_len, &v, 4);
-        g_gp_len += 4;
-        if (g_gp_len >= 32) gp_flush_line();
+        memcpy(GCN_GP_BUF + GCN_GP_LEN, &v, 4);
+        GCN_GP_LEN += 4;
+        if (GCN_GP_LEN >= 32) gp_flush_line();
         return 1;
     }
 #else
@@ -196,18 +233,18 @@ static inline int gp_store32(uint32_t a, uint32_t v) {
    and its vertices' indices, which go in as bytes and halfwords. */
 static inline int gp_store16(uint32_t a, uint32_t v) {
     if ((a & 0xFFFFF000u) == 0xCC008000u) {
-        g_gp_buf[g_gp_len] = (uint8_t)(v >> 8);
-        g_gp_buf[g_gp_len + 1] = (uint8_t)v;
-        g_gp_len += 2;
-        if (g_gp_len >= 32) gp_flush_line();
+        GCN_GP_BUF[GCN_GP_LEN] = (uint8_t)(v >> 8);
+        GCN_GP_BUF[GCN_GP_LEN + 1] = (uint8_t)v;
+        GCN_GP_LEN += 2;
+        if (GCN_GP_LEN >= 32) gp_flush_line();
         return 1;
     }
     return 0;
 }
 static inline int gp_store8(uint32_t a, uint32_t v) {
     if ((a & 0xFFFFF000u) == 0xCC008000u) {
-        g_gp_buf[g_gp_len++] = (uint8_t)v;
-        if (g_gp_len >= 32) gp_flush_line();
+        GCN_GP_BUF[GCN_GP_LEN++] = (uint8_t)v;
+        if (GCN_GP_LEN >= 32) gp_flush_line();
         return 1;
     }
     return 0;
@@ -494,7 +531,11 @@ jmp_buf* hle_context_jmpbuf(CPU* c);
 extern volatile uint64_t g_vcount;
 extern volatile uint64_t g_vlimit;
 void irq_poll(CPU* c);
+#ifdef GCN_THREAD_CONTEXT
+#define IRQ_CHECK() do { if (UNLIKELY(++*t_gcn.vcount >= *t_gcn.vlimit)) irq_poll(c); } while (0)
+#else
 #define IRQ_CHECK() do { if (UNLIKELY(++g_vcount >= g_vlimit)) irq_poll(c); } while (0)
+#endif
 /* The OS idle spin (tables/idle.txt): nothing will change until the next event, so the
    runtime may skip guest time forward to it, and sleep the host meanwhile. */
 void idle_hint(CPU* c);
