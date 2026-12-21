@@ -13,6 +13,7 @@
 uint32_t pi_fifo_base();
 uint32_t pi_fifo_end();
 uint32_t& pi_fifo_wptr();
+const uint32_t* hw_sprs();  // cpu.cpp
 
 namespace {
 
@@ -35,6 +36,7 @@ struct GuestWorker {
     uint32_t pi_base = 0, pi_end = 0, pi_wptr = 0;
     uint32_t direct_wptr = 0;  // the guest's FIFO write pointer: lines to it are kept
     std::vector<uint8_t> direct;
+    uint32_t spr[1024] = {};   // the processor's shared registers, as the guest had them
     std::vector<uint8_t> dirty = std::vector<uint8_t>(kRamPages, 1);  // pages to copy at enter
     std::vector<uint32_t> written;
     uint64_t unsupported = 0;
@@ -149,6 +151,7 @@ void guest_worker_enter(GuestWorker* w) {
     w->pi_wptr = g_pi_wptr;
     w->direct_wptr = g_pi_wptr;
     w->direct.clear();
+    memcpy(w->spr, hw_sprs(), sizeof w->spr);
     w->unsupported = 0;
     w->first_unsupported = 0;
     thread_context_set(w->mem, &w->vcount, &w->vlimit);
@@ -198,6 +201,9 @@ uint64_t guest_worker_unsupported(GuestWorker* w, uint32_t* first) {
     if (first) *first = w->first_unsupported;
     return w->unsupported;
 }
+
+uint32_t* guest_worker_sprs() { return self()->spr; }
+void guest_worker_refuse(uint32_t what) { unsupported(self(), what); }
 
 void guest_worker_flush_line() {
     GuestWorker* w = self();

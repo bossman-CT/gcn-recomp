@@ -181,6 +181,10 @@ uint64_t guest_worker_unsupported(GuestWorker* w, uint32_t* first);
 bool guest_worker_mmio_read(uint32_t a, int size, uint32_t* v);
 bool guest_worker_mmio_write(uint32_t a, int size, uint32_t v);
 void guest_worker_flush_line();
+// And its own copy of the processor's shared registers (the gather pipe's, the locked cache's
+// DMA), and what it may not do, by the register's number: counted as unsupported.
+uint32_t* guest_worker_sprs();
+void guest_worker_refuse(uint32_t what);
 #endif
 bool clock_uncounted();                // whether a region is open
 uint64_t clock_uncounted_edges();      // the back-edges left uncounted so far, for diagnostics

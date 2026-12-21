@@ -390,8 +390,14 @@ static bool is_hw_spr(uint32_t spr) {
     return spr == 25 || (spr >= 528 && spr <= 543) || (spr >= 920 && spr <= 923) || (spr >= 936 && spr <= 958) ||
            spr == 1008 || spr == 1009 || (spr >= 1013 && spr <= 1019);
 }
+#ifdef GCN_THREAD_CONTEXT
+const uint32_t* hw_sprs() { return g_hw_spr; }  // for a guest worker's own copy (guest_worker.cpp)
+#endif
 static uint32_t& spr_ref(CPU* c, uint32_t spr) {
     spr &= 1023;
+#ifdef GCN_THREAD_CONTEXT
+    if (t_gcn.worker && is_hw_spr(spr)) return guest_worker_sprs()[spr];
+#endif
     return is_hw_spr(spr) ? g_hw_spr[spr] : c->spr[spr];
 }
 
@@ -421,6 +427,13 @@ extern "C" uint32_t hle_mfspr(CPU* c, uint32_t spr) {
 }
 
 extern "C" void hle_mtspr(CPU* c, uint32_t spr, uint32_t v) {
+#ifdef GCN_THREAD_CONTEXT
+    // The time base, the decrementer and the page table are the guest's: not from a worker.
+    if (t_gcn.worker && (spr == SPR_TBL_W || spr == SPR_TBU_W || spr == SPR_DEC || spr == SPR_SDR1)) {
+        guest_worker_refuse(spr);
+        return;
+    }
+#endif
     switch (spr) {
     case SPR_TBL_W: {
         uint64_t cur = now_ticks() + g_tb_offset;
@@ -646,6 +659,9 @@ static uint64_t g_jumps, g_jump_edges;   // the clock's catch-up jumps; see cloc
 static uint64_t g_forgives;                // clock_pace's re-anchors after falling too far behind
 static int64_t g_forgiven_ns;              // and the time they dropped
 extern "C" void idle_hint(CPU* c) {
+#ifdef GCN_THREAD_CONTEXT
+    if (t_gcn.worker) { guest_worker_refuse(0); return; }  // it waits on what cannot come to it
+#endif
     if (g_virtual_clock) {
         uint64_t limit = g_vlimit, cur = g_vcount;
         if (limit != UINT64_MAX && cur < limit) { g_vskipped += limit - cur; g_vcount = limit; }
