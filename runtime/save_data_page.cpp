@@ -93,7 +93,10 @@ void do_backup() {
 void do_restore() {
     std::string safety, err;
     if (!save_data::restore(save_data::card_path(), s_target, safety, err)) {
-        backup_status("Restore failed: " + err + ". The card was not changed.", true);
+        // Once the card is backed up, the write may have begun: say where the copy is.
+        backup_status("Restore failed: " + err + ". " +
+                          (safety.empty() ? "The card was not changed." : "The card as it was is in " + safety + "."),
+                      true);
         refresh_list();
         return;
     }
