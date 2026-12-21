@@ -179,6 +179,27 @@ struct TextureSwap {
 // Set once, before the first frame: a static initializer will do. The headset's eye passes
 // draw the game's own textures.
 void render_set_texture_swap(const TextureSwap& swap);
+// HUD scale: the 2D draws of a frame that has a 3D scene across it (the HUD, the boxes
+// of talk and the text in them) are drawn `scale` times as large, at any aspect. Each is
+// scaled about the anchor of the side it lies on, as render_set_wide_anchor places it: in
+// the frame's (or a split view's) left or right outer part about that edge, in its top or
+// bottom half about that edge, else about the middle, so a larger HUD grows towards the
+// scene's middle and stays on screen, and a smaller one keeps to its corner. A draw
+// across the whole frame (a backdrop, a fade) and the off-screen passes are left as drawn.
+// A draw's scissor is scaled with it. 1, the default, draws everything as the game did.
+// The game says when this should apply (a scene with a HUD, not a menu), by setting 1
+// when not. Any thread; it applies from the next frame the renderer draws. GCN_HUD_SCALE
+// overrides it.
+void render_set_hud_scale(float scale);
+// 2D draws sampling one of these textures (content hashes, as for
+// render_set_wide_centred_textures) are scaled about their own centre instead, so a marker
+// placed over a point of the scene (a reticle, a label) stays on its point. Replaces the list.
+void render_set_hud_pivot_textures(const uint64_t* hashes, unsigned count);
+// Pivot draws that touch or overlap (within a few pixels) are one marker and scale about one
+// centre, so its pieces keep their places in it. That centre is the middle of the group's
+// draws sampling one of these textures (the circle a marker's other pieces surround), or of
+// all its draws if none does. Replaces the list.
+void render_set_hud_core_textures(const uint64_t* hashes, unsigned count);
 // When the shown aspect changes (a frame shown 4:3 after one shown wide, or the other way)
 // and both frames show a picture, the change is shown as black and the new picture fades in
 // over `seconds` of guest time. A change next to a black frame shows as it is. Only the

@@ -76,6 +76,7 @@ struct UniformShadow {
     float hud_push;
     float viewport[6];
     float wide[2];             // g_cur_wide_s, g_cur_wide_b
+    float hud[3];              // g_cur_hud
     uint32_t scissor_off;      // bp[0x59]
     uint32_t psize_reg;        // bp[0x22]
     uint32_t point_tex;        // point_tex_key(): what u_points and u_point_off were sent for
@@ -149,6 +150,38 @@ static float g_wide_scene_scissor = 2.0f; // render_set_wide_scene_scissor; abov
 static std::vector<uint8_t> g_wide_keep;  // per command: a draw whose scissor stays as drawn (a split view's, or a scene's)
 static float g_cur_wide_s = 1.0f, g_cur_wide_b = 0.0f;   // the draw being applied
 static bool g_cur_wide_keep = false;                      // and whether its scissor stays
+
+// HUD scale (render_set_hud_scale). wide_plan() gives each 2D draw of a frame with a scene
+// a scale about an anchor: x' = ax + k * (x - ax), the same in y, in the EFB's normalized
+// coordinates after the viewport and before the widescreen map. k 1 is the draw as the game
+// drew it.
+struct HudMap {
+    float k = 1.0f, ax = 0.0f, ay = 0.0f;
+};
+static std::atomic<float> g_hud_zoom{1.0f};
+static std::vector<uint64_t> g_hud_pivot_tex;   // render_set_hud_pivot_textures
+static std::vector<uint64_t> g_hud_core_tex;    // render_set_hud_core_textures
+static std::vector<HudMap> g_hud_plan;          // per command; empty when nothing is scaled
+static HudMap g_cur_hud;                        // the draw being applied
+static inline bool hud_same(const float* a, const HudMap& h) { return a[0] == h.k && a[1] == h.ax && a[2] == h.ay; }
+static inline void hud_store(float* a, const HudMap& h) { a[0] = h.k; a[1] = h.ax; a[2] = h.ay; }
+// A draw's viewport as the vertex shader gets it (u_vp_a): the viewport in the EFB's
+// normalized coordinates, then the HUD scale, then the widescreen map.
+static void viewport_a(const float* vp, int xoff, int yoff, float out[4]) {
+    float a0 = 2.0f * (vp[3] - xoff) / EFB_W - 1.0f, a1 = 2.0f * vp[0] / EFB_W;
+    float a2 = 2.0f * (vp[4] - yoff) / EFB_H - 1.0f, a3 = 2.0f * vp[1] / EFB_H;
+    if (g_cur_hud.k != 1.0f) {
+        const float k = g_cur_hud.k;
+        a0 = k * a0 + (1.0f - k) * g_cur_hud.ax;
+        a1 *= k;
+        a2 = k * a2 + (1.0f - k) * g_cur_hud.ay;
+        a3 *= k;
+    }
+    out[0] = g_cur_wide_s * a0 + g_cur_wide_b;
+    out[1] = g_cur_wide_s * a1;
+    out[2] = a2;
+    out[3] = a3;
+}
 
 // VR eye state. When active, perspective batches are re-projected for the eye and the
 // orthographic ones (the 2D HUD) are painted on a frame standing out in front of the
@@ -1726,6 +1759,7 @@ struct AppliedState {
     bool hud_depth;
     float wide[2];            // the widescreen map the scissor was set for
     bool wide_keep;           // and whether it kept the scissor as drawn (a split view)
+    float hud[3];             // the HUD map it was set for
 };
 static AppliedState g_applied;
 // What GL's face culling is set to: -1 unknown, 0 off, 1 front, 2 back, 3 both. Kept apart
@@ -1788,8 +1822,8 @@ static bool zfreeze_plane(const Batch& b, const Cmd& c, float out[4]) {
     const bool perspective = (int)p[6] == 0;
     int xoff, yoff;
     scissor_offset(st.bp, xoff, yoff);
-    const float vpa[4] = {g_cur_wide_s * (2.0f * (vp[3] - xoff) / EFB_W - 1.0f) + g_cur_wide_b, g_cur_wide_s * 2.0f * vp[0] / EFB_W,
-                          2.0f * (vp[4] - yoff) / EFB_H - 1.0f, 2.0f * vp[1] / EFB_H};
+    float vpa[4];
+    viewport_a(vp, xoff, yoff, vpa);
     const float vpb[2] = {2.0f * vp_far(vp) / 16777215.0f - 1.0f, 2.0f * vp[2] / 16777215.0f};
     double X[3], Y[3], Z[3];
     for (int i = 0; i < 3; i++) {
@@ -2207,11 +2241,11 @@ static void apply_state(const PixelState& st, int prim) {
     if (frame_screen && g_cur_uvgrad && pr.u_uvgrad >= 0) glUniform4fv(pr.u_uvgrad, 8, g_cur_uvgrad);
     const float* vp = st.viewport;  // sx, sy, sz, ox, oy, oz
     if (!(held && bp[0x59] == u.scissor_off && memcmp(vp, u.viewport, sizeof(st.viewport)) == 0 &&
-          u.wide[0] == g_cur_wide_s && u.wide[1] == g_cur_wide_b)) {
+          u.wide[0] == g_cur_wide_s && u.wide[1] == g_cur_wide_b && hud_same(u.hud, g_cur_hud))) {
         g_astat.viewport++;
         // The widescreen map (g_wide_s) applies after the viewport, in the EFB's own x.
-        float vpa[4] = {g_cur_wide_s * (2.0f * (vp[3] - xoff) / EFB_W - 1.0f) + g_cur_wide_b, g_cur_wide_s * 2.0f * vp[0] / EFB_W,
-                        2.0f * (vp[4] - yoff) / EFB_H - 1.0f, 2.0f * vp[1] / EFB_H};
+        float vpa[4];
+        viewport_a(vp, xoff, yoff, vpa);
         float vpb[4] = {2.0f * vp_far(vp) / 16777215.0f - 1.0f, 2.0f * vp[2] / 16777215.0f, 0, 0};
         glUniform4fv(pr.u_vp_a, 1, vpa);
         glUniform4fv(pr.u_vp_b, 1, vpb);
@@ -2219,6 +2253,7 @@ static void apply_state(const PixelState& st, int prim) {
         u.scissor_off = bp[0x59];
         u.wide[0] = g_cur_wide_s;
         u.wide[1] = g_cur_wide_b;
+        hud_store(u.hud, g_cur_hud);
     }
     // Only points read the point size, and a game that sets a line width per draw changes
     // this register with every line: so it is sent when a draw of points needs it, and a
@@ -2610,7 +2645,7 @@ static void apply_state(const PixelState& st, int prim) {
     // Scissor (EFB coords, y down), measured from the same origin as the viewport.
     const bool same_scissor = g_applied.valid && bp[0x20] == abp[0x20] && bp[0x21] == abp[0x21] && bp[0x59] == abp[0x59] &&
                               g_applied.wide[0] == g_cur_wide_s && g_applied.wide[1] == g_cur_wide_b &&
-                              g_applied.wide_keep == g_cur_wide_keep;
+                              g_applied.wide_keep == g_cur_wide_keep && hud_same(g_applied.hud, g_cur_hud);
     if (!same_scissor) {
         g_astat.scissor++;
         int x0 = (int)(bp[0x20] >> 12 & 0x7FF) - xoff, y0 = (int)(bp[0x20] & 0x7FF) - yoff;
@@ -2620,6 +2655,16 @@ static void apply_state(const PixelState& st, int prim) {
         // A split view's scissor stays as drawn: its view keeps its place in the EFB, and the
         // wider scene fills all of it (see wide_plan). So does a scene's scissor across the
         // frame, when the game asks for it (render_set_wide_scene_scissor).
+        // A scaled HUD draw's scissor is scaled with it (about the same anchor), unless it
+        // spans the whole EFB: that one clips nothing.
+        if (g_cur_hud.k != 1.0f && (x0 > 0 || x1 < EFB_W || y0 > 0 || y1 < EFB_H)) {
+            const float k = g_cur_hud.k;
+            const float px = 0.5f * EFB_W * (1.0f + g_cur_hud.ax), py = 0.5f * EFB_H * (1.0f + g_cur_hud.ay);
+            x0 = (int)floorf(px + k * (x0 - px));
+            x1 = (int)ceilf(px + k * (x1 - px));
+            y0 = (int)floorf(py + k * (y0 - py));
+            y1 = (int)ceilf(py + k * (y1 - py));
+        }
         if (g_cur_wide_s != 1.0f && !g_cur_wide_keep && (x0 > 0 || x1 < EFB_W)) {
             const float k = 0.5f * EFB_W * (1.0f - g_cur_wide_s + g_cur_wide_b);
             x0 = (int)floorf(g_cur_wide_s * x0 + k);
@@ -2628,6 +2673,7 @@ static void apply_state(const PixelState& st, int prim) {
         g_applied.wide[0] = g_cur_wide_s;
         g_applied.wide[1] = g_cur_wide_b;
         g_applied.wide_keep = g_cur_wide_keep;
+        hud_store(g_applied.hud, g_cur_hud);
         if (x0 < 0) x0 = 0;
         if (y0 < 0) y0 = 0;
         if (x1 > EFB_W) x1 = EFB_W;
@@ -3284,7 +3330,7 @@ static void dump_output_rect() {
 }
 
 static void present(const EfbCopyCmd& c) {
-    g_present_wide = g_frame_wide;
+    g_present_wide = g_frame_wide && g_wide_s < 1.0f;
     // A copy that is part of a frame: into the XFB, and nothing to show unless it was the
     // last part.
     Xfb* xfb = nullptr;
@@ -4103,8 +4149,12 @@ static void mark_copied_corners(const Batch& b, std::vector<uint8_t>& skip) {
 static void wide_plan(const Batch& b) {
     g_wide_plan.clear();
     g_wide_keep.clear();
+    g_hud_plan.clear();
     g_frame_wide = false;
-    if (g_wide_s >= 1.0f || g_vr_active) return;
+    // The HUD scale (render_set_hud_scale) is planned with the widescreen map: it needs the
+    // same sorting of the frame's draws. At 4:3 with the scale at 1 nothing is planned.
+    const float hud_k = g_hud_zoom.load();
+    if ((g_wide_s >= 1.0f && hud_k == 1.0f) || g_vr_active) return;
     static const bool env_read = [] {
         if (const char* e = getenv("GCN_WIDE_ANCHOR")) g_wide_split = (float)atof(e);
         if (const char* e = getenv("GCN_WIDE_FULL")) g_wide_full = (float)atof(e);
@@ -4116,11 +4166,15 @@ static void wide_plan(const Batch& b) {
     mark_offscreen_passes(b, skip);
     mark_copied_corners(b, skip);
     // The frame: the display copy's rect of the EFB.
-    float fx0 = 0.0f, fx1 = (float)EFB_W;
+    float fx0 = 0.0f, fx1 = (float)EFB_W, fy0 = 0.0f, fy1 = (float)EFB_H;
     for (auto& c : b.cmds)
         if ((c.type == CmdType::EfbCopy && c.copy.to_xfb) || c.type == CmdType::Present) {
             fx0 = (float)c.copy.src_x;
             fx1 = (float)(c.copy.src_x + c.copy.src_w);
+            if (c.copy.src_h > 0) {
+                fy0 = (float)c.copy.src_y;
+                fy1 = (float)(c.copy.src_y + c.copy.src_h);
+            }
             break;
         }
     const float cx = 0.5f * (fx0 + fx1), hw = 0.5f * (fx1 - fx0);
@@ -4146,7 +4200,7 @@ static void wide_plan(const Batch& b) {
     const float s = g_wide_s;
     // The split views: their boxes in EFB pixels, and the t (b_for) that moves their left and
     // right edges out to the wide frame (their scenes take the mean: about the view's centre).
-    struct View { float x0, x1, y0, y1, tl, tr; };
+    struct View { float x0, x1, y0, y1, tl, tr; bool centred; };
     std::vector<View> views;
     auto view_box = [](const PixelState& st, float& y0, float& y1) {
         int xoff, yoff;
@@ -4166,17 +4220,18 @@ static void wide_plan(const Batch& b) {
             // From a side to the middle; or centred, a view of its own between two others
             // (the third of three players), taken only in a frame with side views.
             float tl, tr;
+            bool mid_view = false;
             if (fabsf(vx0 - fx0) <= 2.0f && fabsf(vx1 - cx) <= 0.1f * hw) tl = -(1.0f - s), tr = 0.0f;
             else if (fabsf(vx1 - fx1) <= 2.0f && fabsf(vx0 - cx) <= 0.1f * hw) tl = 0.0f, tr = 1.0f - s;
-            else if (fabsf(0.5f * (vx0 + vx1) - cx) <= 2.0f) tl = -0.5f * (1.0f - s), tr = 0.5f * (1.0f - s);
+            else if (fabsf(0.5f * (vx0 + vx1) - cx) <= 2.0f) tl = -0.5f * (1.0f - s), tr = 0.5f * (1.0f - s), mid_view = true;
             else continue;
             bool seen = false;
             for (const View& v : views)
                 seen |= fabsf(v.x0 - vx0) < 1.0f && fabsf(v.x1 - vx1) < 1.0f && fabsf(v.y0 - vy0) < 1.0f && fabsf(v.y1 - vy1) < 1.0f;
-            if (!seen) views.push_back({vx0, vx1, vy0, vy1, tl, tr});
+            if (!seen) views.push_back({vx0, vx1, vy0, vy1, tl, tr, mid_view});
         }
         bool sides = false;
-        for (const View& v : views) sides |= v.tl == 0.0f || v.tr == 0.0f;
+        for (const View& v : views) sides |= !v.centred;
         if (!sides) views.clear();
         if (!views.empty()) g_frame_wide = true;
     }
@@ -4239,8 +4294,10 @@ static void wide_plan(const Batch& b) {
     // The boxes of the 2D shapes kept in place so far (not across the frame): the panels a
     // later draw may lie on, with their numbers in the draw log and the t they were given
     // (always 0, centred, but in a split view).
-    struct Box { float x0, x1, y0, y1; int draw; float t; };
+    struct Box { float x0, x1, y0, y1; int draw; float t; int side; };
     std::vector<Box> panels;
+    struct Pivot { size_t cmd; float x0, y0, x1, y1; bool core; };
+    std::vector<Pivot> pivots;   // the draws that scale about their own group's centre
     int draw = -1;
     for (size_t i = 0; i < b.cmds.size(); i++) {
         const Cmd& c = b.cmds[i];
@@ -4281,6 +4338,7 @@ static void wide_plan(const Batch& b) {
         // in its viewport. Lines or sprites strewn across the frame, or reaching past it, are
         // not something drawn on.
         bool panel = false;
+        bool past_frame = false;   // a 2D shape reaching past the frame: it follows points of the scene
         if (!perspective) {
             float lo = 1e30f, hi = -1e30f, ylo = 1e30f, yhi = -1e30f;
             for (uint32_t v = 0; v < c.count; v++) {
@@ -4293,6 +4351,7 @@ static void wide_plan(const Batch& b) {
                 yhi = std::max(yhi, py);
             }
             panel = c.prim == 0 && lo >= vx0 - 1.0f && hi <= vx1 + 1.0f && ylo >= vy0 - 1.0f && yhi <= vy1 + 1.0f;
+            past_frame = lo < fx0 - 8.0f || hi > fx1 + 8.0f || ylo < fy0 - 8.0f || yhi > fy1 + 8.0f;
             x0 = std::max(x0, lo);
             x1 = std::min(x1, hi);
             y0 = std::max(y0, ylo);
@@ -4314,30 +4373,104 @@ static void wide_plan(const Batch& b) {
         for (const View& v : views)
             if (x0 >= v.x0 - 1.0f && x1 <= v.x1 + 1.0f && y0 >= v.y0 - 1.0f && y1 <= v.y1 + 1.0f) in = &v;
         float t = 0.0f;
+        int side = 0;   // -1: kept at the region's left edge, 1: at its right, 0: centred
         if (in) {
             const float mid = 0.5f * (in->x0 + in->x1);
             if (centred) t = 0.5f * (in->tl + in->tr);
-            else if (x1 <= mid) t = in->tl;
-            else if (x0 >= mid) t = in->tr;
+            else if (x1 <= mid) t = in->tl, side = -1;
+            else if (x0 >= mid) t = in->tr, side = 1;
             else t = 0.5f * (in->tl + in->tr);
             // A scissor around the whole view stays as drawn, with the view.
             if (sx0 <= in->x0 + 1.0f && sx1 >= in->x1 - 1.0f) g_wide_keep[i] = 1;
         }
         else if (centred) {}
-        else if (f1 <= -g_wide_split) t = -(1.0f - s);
-        else if (f0 >= g_wide_split) t = 1.0f - s;
+        else if (f1 <= -g_wide_split) t = -(1.0f - s), side = -1;
+        else if (f0 >= g_wide_split) t = 1.0f - s, side = 1;
         // A draw lying wholly on a panel kept in place, drawn before it, stays with the panel:
         // the text, cursor and icons of a menu box that crosses the split lie beyond the split
         // themselves, and the rule by position alone would move them out of their box.
         if (!centred)
             for (const Box& p : panels)
-                if (t != p.t && x0 >= p.x0 - 1.0f && x1 <= p.x1 + 1.0f && y0 >= p.y0 - 1.0f && y1 <= p.y1 + 1.0f) {
+                if ((t != p.t || side != p.side) && x0 >= p.x0 - 1.0f && x1 <= p.x1 + 1.0f && y0 >= p.y0 - 1.0f && y1 <= p.y1 + 1.0f) {
                     t = p.t;
+                    side = p.side;
                     g_wide_on[i] = p.draw;
                     break;
                 }
-        if (panel && !centred && (t == 0.0f || in) && y1 > y0) panels.push_back({x0, x1, y0, y1, draw, t});
+        if (panel && !centred && (side == 0 || in) && y1 > y0) panels.push_back({x0, x1, y0, y1, draw, t, side});
         g_wide_plan[i] = b_for(t);
+        if (hud_k != 1.0f && !past_frame) {
+            // The HUD scale: about the anchor of the side the draw lies on, in its region (a
+            // split view, or the frame): the corner or the edge, the middle for the rest. A
+            // marker the game places over a point of the scene (render_set_hud_pivot_textures)
+            // scales about its own centre, so it stays on its point.
+            float rx0 = fx0, rx1 = fx1, ry0 = fy0, ry1 = fy1;
+            if (in) rx0 = in->x0, rx1 = in->x1, ry0 = in->y0, ry1 = in->y1;
+            float ax = 0.5f * (rx0 + rx1), ay = 0.5f * (ry0 + ry1);
+            bool pivot = false;
+            for (int m = 0; m < 8 && !pivot && !g_hud_pivot_tex.empty(); m++)
+                if (st.tex_id[m] && std::find(g_hud_pivot_tex.begin(), g_hud_pivot_tex.end(), render_texture_hash(st.tex_id[m])) != g_hud_pivot_tex.end())
+                    pivot = true;
+            if (pivot) {
+                // The pieces of one marker (a reticle's circle, brackets and arrows) touch or
+                // overlap: they are scaled about one centre, the middle of the group, so
+                // they keep their places in it (fixed below, once all the draws are known).
+                ax = 0.5f * (x0 + x1);
+                ay = 0.5f * (y0 + y1);
+                bool core = false;
+                for (int m = 0; m < 8 && !core && !g_hud_core_tex.empty(); m++)
+                    if (st.tex_id[m] && std::find(g_hud_core_tex.begin(), g_hud_core_tex.end(), render_texture_hash(st.tex_id[m])) != g_hud_core_tex.end())
+                        core = true;
+                pivots.push_back({i, x0, y0, x1, y1, core});
+            } else {
+                ax = side < 0 ? rx0 : side > 0 ? rx1 : ax;
+                const float my = 0.5f * (ry0 + ry1);
+                // By the draw's middle, not its whole box: a backing plate of a gauge may cross
+                // the middle line while the rest of the gauge lies below it, and they must scale
+                // about the same edge. A small band about the middle stays centred.
+                const float cy = 0.5f * (y0 + y1), band = 0.05f * (ry1 - ry0);
+                ay = cy <= my - band ? ry0 : cy >= my + band ? ry1 : ay;
+            }
+            if (g_hud_plan.empty()) g_hud_plan.assign(b.cmds.size(), HudMap());
+            g_hud_plan[i] = {hud_k, 2.0f * ax / EFB_W - 1.0f, 2.0f * ay / EFB_H - 1.0f};
+        }
+    }
+    // Group the markers: boxes within a few pixels of each other are one marker. A box across
+    // a third of the frame is an effect, not a marker, and stays a group of its own.
+    if (!pivots.empty()) {
+        std::vector<size_t> root(pivots.size());
+        for (size_t a = 0; a < root.size(); a++) root[a] = a;
+        auto find = [&](size_t a) {
+            while (root[a] != a) a = root[a] = root[root[a]];
+            return a;
+        };
+        const float gap = 6.0f, big = (fx1 - fx0) / 3.0f;
+        for (size_t a = 0; a < pivots.size(); a++) {
+            if (pivots[a].x1 - pivots[a].x0 > big) continue;
+            for (size_t c2 = a + 1; c2 < pivots.size(); c2++) {
+                if (pivots[c2].x1 - pivots[c2].x0 > big) continue;
+                if (pivots[a].x0 <= pivots[c2].x1 + gap && pivots[c2].x0 <= pivots[a].x1 + gap &&
+                    pivots[a].y0 <= pivots[c2].y1 + gap && pivots[c2].y0 <= pivots[a].y1 + gap)
+                    root[find(c2)] = find(a);
+            }
+        }
+        // A group's centre is the middle of its core draws if it has any (the circle of a
+        // reticle, which its other pieces surround), else of all of them.
+        std::vector<Pivot> hull(pivots.size(), {0, 1e30f, 1e30f, -1e30f, -1e30f, false});
+        for (size_t a = 0; a < pivots.size(); a++)
+            if (pivots[a].core) hull[find(a)].core = true;
+        for (size_t a = 0; a < pivots.size(); a++) {
+            Pivot& h = hull[find(a)];
+            if (h.core && !pivots[a].core) continue;
+            h.x0 = std::min(h.x0, pivots[a].x0), h.y0 = std::min(h.y0, pivots[a].y0);
+            h.x1 = std::max(h.x1, pivots[a].x1), h.y1 = std::max(h.y1, pivots[a].y1);
+        }
+        for (size_t a = 0; a < pivots.size(); a++) {
+            const Pivot& h = hull[find(a)];
+            HudMap& m = g_hud_plan[pivots[a].cmd];
+            m.ax = 2.0f * (0.5f * (h.x0 + h.x1)) / EFB_W - 1.0f;
+            m.ay = 2.0f * (0.5f * (h.y0 + h.y1)) / EFB_H - 1.0f;
+        }
     }
 }
 
@@ -4581,6 +4714,19 @@ bool render_upscaled(int* in_w, int* in_h, int* out_w, int* out_h) {
 }
 bool render_presented_wide() { return g_present_wide; }
 void render_set_wide_anchor(float split) { g_wide_split = split; }
+void render_set_hud_scale(float scale) {
+    // GCN_HUD_SCALE overrides it, for tests.
+    static const float forced = getenv("GCN_HUD_SCALE") ? (float)atof(getenv("GCN_HUD_SCALE")) : 0.0f;
+    if (forced > 0.0f) scale = forced;
+    scale = roundf(scale * 100.0f) / 100.0f;   // a slider's step may leave 1.0000001
+    g_hud_zoom.store(scale >= 0.25f && scale <= 4.0f ? scale : 1.0f);
+}
+void render_set_hud_pivot_textures(const uint64_t* hashes, unsigned count) {
+    g_hud_pivot_tex.assign(hashes, hashes + count);
+}
+void render_set_hud_core_textures(const uint64_t* hashes, unsigned count) {
+    g_hud_core_tex.assign(hashes, hashes + count);
+}
 void render_set_wide_full(float full) { g_wide_full = full; }
 void render_set_wide_split_views(bool on) { g_wide_split_views = on; }
 void render_set_wide_scene_scissor(float span) { g_wide_scene_scissor = span; }
@@ -5625,6 +5771,7 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
     g_cur_wide_s = 1.0f;
     g_cur_wide_b = 0.0f;
     g_cur_wide_keep = false;
+    g_cur_hud = HudMap();
     gl_state_invalidate();
     view_invalidate();   // the flat view, after an eye
     memset(g_zplane, 0, sizeof(g_zplane));  // none yet this frame
@@ -5769,6 +5916,8 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
                     if (g_wide_on[ci] >= 0) fprintf(stderr, " on=%d", g_wide_on[ci]);
                     if (ci < g_wide_keep.size() && g_wide_keep[ci]) fprintf(stderr, " sc-kept");
                 }
+                if (ci < g_hud_plan.size() && g_hud_plan[ci].k != 1.0f)
+                    fprintf(stderr, " hud=%.2f@%.3f,%.3f", g_hud_plan[ci].k, g_hud_plan[ci].ax, g_hud_plan[ci].ay);
                 if (slivers) fprintf(stderr, "\n       ");
                 // Each texture by id and, for a decoded one, by its content hash, which is
                 // the same in every run (TexData::hash); an EFB copy is starred.
@@ -5881,10 +6030,12 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
                 const float wb = g_wide_plan.empty() ? NAN : g_wide_plan[ci];
                 const float ws = std::isnan(wb) ? 1.0f : g_wide_s, wbb = std::isnan(wb) ? 0.0f : wb;
                 const bool wk = ci < g_wide_keep.size() && g_wide_keep[ci];
-                if (ws != g_cur_wide_s || wbb != g_cur_wide_b || wk != g_cur_wide_keep) {
+                const HudMap hm = ci < g_hud_plan.size() ? g_hud_plan[ci] : HudMap();
+                if (ws != g_cur_wide_s || wbb != g_cur_wide_b || wk != g_cur_wide_keep || !hud_same(&hm.k, g_cur_hud)) {
                     g_cur_wide_s = ws;
                     g_cur_wide_b = wbb;
                     g_cur_wide_keep = wk;
+                    g_cur_hud = hm;
                     cur_state = UINT32_MAX;
                 }
             }

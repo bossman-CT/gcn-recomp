@@ -23,5 +23,8 @@ void render_set_wide_split_views(bool) {}
 void render_set_solo_view(float, float) {}
 void render_set_wide_scene_scissor(float) {}
 void render_set_aspect_fade(float) {}
+void render_set_hud_scale(float) {}
+void render_set_hud_pivot_textures(const uint64_t*, unsigned) {}
+void render_set_hud_core_textures(const uint64_t*, unsigned) {}
 uint32_t present_count() { return 0; }
 }  // namespace gx

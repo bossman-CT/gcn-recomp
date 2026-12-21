@@ -1195,6 +1195,32 @@ are stretched by `1/s`. A higher `--scale` covers that. A grab (a copy of part o
 where the game's 4:3 projection says) and a screen-space reflection lookup at the new sides
 read what the game expected to be at those places, not what the wider scene put there.
 
+### HUD scale
+
+`render_set_hud_scale(k)` draws the 2D draws of a frame that has a scene `k` times as large, at
+any aspect, and `1` (the default) draws everything as the game did. It reuses the sort of
+`wide_plan`: the draws it leaves as drawn (backdrops, fades, off-screen passes) stay so, and
+each other 2D draw gets an anchor from the side the anchor rule puts it on. Across the frame,
+or the split view it lies in:
+
+- in x: the left edge for a draw wholly in the outer part of the left side, the right edge for
+  the right side, else the middle (a draw lying on a centred panel takes the panel's);
+- in y: the top edge for a draw whose middle is in the top half of the region, the bottom edge for the
+  bottom half, else the middle.
+
+The draw is mapped `x' = ax + k (x - ax)` (and y) in the EFB's normalized coordinates after its
+viewport and before the widescreen map, so a bar in a corner grows from the corner, towards the
+middle. A draw's scissor is scaled the same way unless it spans the whole EFB. A 2D shape reaching
+more than 8 pixels past the frame is taken for something that follows points of the scene, and is
+left as drawn. A draw sampling a texture of `render_set_hud_pivot_textures` scales about its own
+centre instead, to stay on its point (a marker over the scene).
+
+Which frames count is the game's to say: the scale only applies to a frame with a scene, so the
+game sets 1 for the moments it does not want it (a menu with a 3D window, a pause screen) and the
+value otherwise. It takes effect from the next frame drawn. `GCN_HUD_SCALE=<k>` forces it, and
+`GCN_DRAWLOG` prints `hud=<k>@<ax>,<ay>` (the anchor, normalized) for each scaled draw. At 1 the
+frame is drawn exactly as before.
+
 ## Solo view
 
 `render_set_solo_view(x, y)` shows one view of a split screen on the whole frame. A game
