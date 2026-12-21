@@ -646,7 +646,12 @@ static void gp_flush32() {
     g_gp_len -= 32;
 }
 
-extern "C" void gp_flush_line() { gp_flush32(); }
+extern "C" void gp_flush_line() {
+#ifdef GCN_THREAD_CONTEXT
+    if (t_gcn.worker) { guest_worker_flush_line(); return; }  // a guest worker's own pipe
+#endif
+    gp_flush32();
+}
 
 uint32_t gp_pending() { return g_gp_len; }
 
@@ -658,6 +663,9 @@ uint32_t gp_pending() { return g_gp_len; }
 // watch replay). On the hardware those bytes never reach memory: the SDK waits for the
 // pipe to report empty and then rewrites WPAR, which discards them.
 void gp_reset() {
+#ifdef GCN_THREAD_CONTEXT
+    if (t_gcn.worker) { *t_gcn.gp_len = 0; return; }  // a guest worker's own pipe
+#endif
     if (g_gp_len) LOG(LOG_GX, "gather buffer reset with %u bytes pending at wptr %08X", g_gp_len, pi_fifo_wptr());
     g_gp_len = 0;
     if (!g_divert) g_cp_skip = 0;  // the bytes the CP had already will never reach the FIFO
@@ -717,6 +725,9 @@ void gp_divert_counts(uint64_t* diverted, uint64_t* refused) {
 // (a GP breakpoint set at a pointer it reads back) then stops the GP short of the token
 // it waits for, or desyncs the command parser outright.
 void gp_flush_partial() {
+#ifdef GCN_THREAD_CONTEXT
+    if (t_gcn.worker) return;  // a guest worker's PI writes flush its own (guest_worker.cpp)
+#endif
     if (!g_gp_len) return;
     if (g_log_enabled[LOG_GX]) {
         char hex[3 * 32 + 1] = {};

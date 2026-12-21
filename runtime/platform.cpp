@@ -29,9 +29,25 @@
 #include <dwmapi.h>
 #include <chrono>
 
-void* plat_reserve(size_t size, void*) {
-    return VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS);
+void* plat_reserve(size_t size, void* at) {
+    return VirtualAlloc(at, size, MEM_RESERVE, PAGE_NOACCESS);
 }
+
+void* plat_reserve_watched(size_t size, void* at) {
+    return VirtualAlloc(at, size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS);
+}
+
+bool plat_written_pages(void* base, size_t size, bool reset, std::vector<uint32_t>* pages) {
+    std::vector<void*> at(size / 4096 + 1);
+    ULONG_PTR n = at.size();
+    DWORD granularity = 0;
+    if (GetWriteWatch(reset ? WRITE_WATCH_FLAG_RESET : 0, base, size, at.data(), &n, &granularity) != 0) return false;
+    pages->clear();
+    for (ULONG_PTR i = 0; i < n; i++) pages->push_back((uint32_t)(((uint8_t*)at[i] - (uint8_t*)base) / 4096));
+    return granularity == 4096;
+}
+
+bool plat_reset_written(void* base, size_t size) { return ResetWriteWatch(base, size) == 0; }
 
 bool plat_commit(void* base, size_t size) {
     return VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
@@ -336,6 +352,14 @@ void* plat_reserve(size_t size, void* at) {
     }
     return p;
 }
+
+// No write watch here: callers then treat every page as written.
+void* plat_reserve_watched(size_t size, void* at) { return plat_reserve(size, at); }
+bool plat_written_pages(void*, size_t, bool, std::vector<uint32_t>* pages) {
+    pages->clear();
+    return false;
+}
+bool plat_reset_written(void*, size_t) { return false; }
 
 bool plat_commit(void* base, size_t size) {
     return mprotect(base, size, PROT_READ | PROT_WRITE) == 0;

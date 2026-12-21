@@ -985,6 +985,37 @@ always. Begin refuses, and the output goes into the FIFO as before, when the com
 processor has not read the FIFO up to the write pointer (the GP stopped at a breakpoint, or
 not linked to the CPU's FIFO); `gp_divert_counts()` says how often it diverted and refused.
 
+### Guest workers
+
+Extra work of that kind can also be split over several cores. The CMake option
+`GCN_THREAD_CONTEXT` (off by default) gives each host thread its own guest memory base, clock
+and write-gather pipe, in a thread-local block (`t_gcn`, `recomp.h`): the generated code's
+loads and stores add the thread's base, its back-edges count on the thread's clock, and the
+pipe's inline stores fill the thread's buffer. Every thread starts on the shared ones, so
+nothing else needs setting up. Main RAM is then reserved at a fixed address
+(`GCN_THREAD_MEM_BASE`) with the write watch on, so a worker can find the pages written since
+it last copied them. With the option off, the generated code is the same as before, byte for
+byte.
+
+A guest worker (`guest_worker_create()`, `runtime.h`) is a copy of guest memory with its own
+clock (it never polls), pipe and PI FIFO registers. The frontend's thread calls
+`guest_worker_enter(w)` and from then runs on the worker's memory: the pages of RAM written
+since its last entry, by the guest or by itself, are copied in first (`guest_workers_prepare()`
+on the guest thread notes the guest's). The guest threads must not run, nor main RAM change,
+until every worker has left. What the worker's pipe sends to the guest's FIFO is kept
+(`guest_worker_pipe(w)`), for the frontend to send on in the order it chooses; output the
+worker redirects into memory (a display list) lands in its own memory, and
+`guest_worker_copy_out(w, addr, len)` copies a range of it (in the host block, say) into main
+memory. `guest_worker_diff(w, fn, user)` reports the runs of RAM in which the worker differs
+from main RAM, as `mem_journal_end_undone` reports a journal's. Any other hardware access (the
+command processor's registers, any other device) does nothing and is counted
+(`guest_worker_unsupported(w, &first)`): its work is then to be thrown away and done again on
+the guest thread. The thread may be the guest thread itself, as one of the workers.
+
+The cost, with the option on: each access loads the thread's base from its block, as each
+loaded `g_mem` before (the compiler hoists both out of loops), and each back-edge loads the
+clock's pointers too.
+
 `GCN_CLOCK=host` restores wall-clock time (the ticker thread polls for due events every
 200 µs). `GCN_TIMESCALE=N` paces virtual time at N× real time (0: unpaced; `--fast` on
 the game, and the benchmark's default). `GCN_CLOCKLOG=1` prints once per virtual second how

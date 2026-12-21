@@ -85,6 +85,9 @@ static uint16_t g_mi_regs[0x80];
 static inline bool is_efb(uint32_t a) { return (a & 0xFF000000u) == 0xC8000000u; }
 
 extern "C" uint32_t mmio_read32(uint32_t a) {
+#ifdef GCN_THREAD_CONTEXT
+    if (GCN_UNLIKELY(t_gcn.worker)) { uint32_t v; guest_worker_mmio_read(a, 4, &v); return v; }
+#endif
     if (is_efb(a)) return efb_peek(a);
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
@@ -105,6 +108,9 @@ extern "C" uint32_t mmio_read32(uint32_t a) {
 }
 
 extern "C" uint16_t mmio_read16(uint32_t a) {
+#ifdef GCN_THREAD_CONTEXT
+    if (GCN_UNLIKELY(t_gcn.worker)) { uint32_t v; guest_worker_mmio_read(a, 2, &v); return (uint16_t)v; }
+#endif
     if (is_efb(a)) return (uint16_t)efb_peek(a);
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
@@ -129,6 +135,9 @@ extern "C" uint8_t mmio_read8(uint32_t a) {
 }
 
 extern "C" void mmio_write32(uint32_t a, uint32_t v) {
+#ifdef GCN_THREAD_CONTEXT
+    if (GCN_UNLIKELY(t_gcn.worker)) { guest_worker_mmio_write(a, 4, v); return; }
+#endif
     if (is_efb(a)) { efb_poke(a, v); return; }
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
@@ -150,6 +159,9 @@ extern "C" void mmio_write32(uint32_t a, uint32_t v) {
 }
 
 extern "C" void mmio_write16(uint32_t a, uint16_t v) {
+#ifdef GCN_THREAD_CONTEXT
+    if (GCN_UNLIKELY(t_gcn.worker)) { guest_worker_mmio_write(a, 2, v); return; }
+#endif
     if (is_efb(a)) { efb_poke(a, v); return; }
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
@@ -164,6 +176,9 @@ extern "C" void mmio_write16(uint32_t a, uint16_t v) {
 }
 
 extern "C" void mmio_write8(uint32_t a, uint8_t v) {
+#ifdef GCN_THREAD_CONTEXT
+    if (GCN_UNLIKELY(t_gcn.worker)) { guest_worker_mmio_write(a, 1, v); return; }
+#endif
     uint32_t off = a & 0xFFFF;
     if ((off >> 12) == 0x8) { gp_write8(v); return; }
     LOG(LOG_HW, "unhandled MMIO write8 %08X = %02X", a, v);
