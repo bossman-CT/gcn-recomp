@@ -998,7 +998,8 @@ it last copied them. With the option off, the generated code is the same as befo
 byte.
 
 A guest worker (`guest_worker_create()`, `runtime.h`) is a copy of guest memory with its own
-clock (it never polls), pipe and PI FIFO registers. The frontend's thread calls
+clock (it never polls), pipe, PI FIFO registers and copy of the processor's shared registers
+(the pipe's address, the locked cache's DMA). The frontend's thread calls
 `guest_worker_enter(w)` and from then runs on the worker's memory: the pages of RAM written
 since its last entry, by the guest or by itself, are copied in first (`guest_workers_prepare()`
 on the guest thread notes the guest's). The guest threads must not run, nor main RAM change,
@@ -1009,7 +1010,8 @@ worker redirects into memory (a display list) lands in its own memory, and
 memory. `guest_worker_diff(w, fn, user)` reports the runs of RAM in which the worker differs
 from main RAM, as `mem_journal_end_undone` reports a journal's. Any other hardware access (the
 command processor's registers, any other device) does nothing and is counted
-(`guest_worker_unsupported(w, &first)`): its work is then to be thrown away and done again on
+(`guest_worker_unsupported(w, &first)`), as is setting the time base, the decrementer or the
+page table: its work is then to be thrown away and done again on
 the guest thread. The thread may be the guest thread itself, as one of the workers.
 
 The cost, with the option on: each access loads the thread's base from its block, as each
