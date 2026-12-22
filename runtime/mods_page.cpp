@@ -105,20 +105,8 @@ void draw_mods() {
         if (const mods::Mod* m = find(f); m && m->problem.empty()) next.push_back(m->folder);
     if (next == mods::running()) return;
     ImGui::TextWrapped("The change applies when the game starts again.");
-    // A box of the page's own: menu::ask's question is for a closed menu.
-    if (ImGui::Button("Restart the game")) ImGui::OpenPopup("##restart_confirm");
-    if (ImGui::BeginPopupModal("##restart_confirm", nullptr,
-                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-        ImGui::TextUnformatted("Start the game again with these mods? Progress you have not saved is lost.");
-        ImGui::Spacing();
-        const bool yes = ImGui::Button("Yes");
-        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere(-1);
-        ImGui::SameLine();
-        const bool no = ImGui::Button("No") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight);
-        if (yes || no) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-        if (yes) reset_console();
-    }
+    if (ImGui::Button("Restart the game"))
+        menu::ask("Start the game again with these mods? Progress you have not saved is lost.", reset_console);
 }
 
 const bool s_page = [] {

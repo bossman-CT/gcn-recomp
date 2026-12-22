@@ -284,7 +284,8 @@ static void draw_update() {
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere(-1);
         if (press && !strcmp(press, "yes") && pressed >= 0 && ++pressed == 30) yes = true;
         ImGui::SameLine();
-        const bool no = ImGui::Button("No") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight);
+        const bool no = ImGui::Button("No") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) ||
+                        ImGui::IsKeyPressed(ImGuiKey_Escape);
         if (yes) {
             ImGui::CloseCurrentPopup();
             SDL_Window* w = window();
