@@ -7,7 +7,7 @@
 //
 // Build and run (from the gcn-recomp folder), with the flags the generated code uses:
 //   clang++ -std=c++17 -O2 -fno-strict-aliasing -fwrapv -ffp-contract=off -Iruntime
-//           tests/psq_test.cpp runtime/psq_tables.cpp -o psq_test && ./psq_test
+//           tests/psq_test.cpp runtime/psq_tables.cpp runtime/mem.cpp -o psq_test && ./psq_test
 // or `ninja gcn_psq_test` in a game's build folder, then run build/gcn_psq_test.
 #include "recomp.h"
 #include <cmath>

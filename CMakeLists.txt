@@ -649,7 +649,7 @@ function(gcn_add_game)
   # against the runtime's earlier helpers, bit for bit. Built with the generated code's
   # flags and outside the default build: `ninja gcn_psq_test`, then run it.
   if(NOT MSVC AND NOT ANDROID AND NOT GCN_VISIONOS AND NOT TARGET gcn_psq_test)
-    add_executable(gcn_psq_test EXCLUDE_FROM_ALL ${GCN_RECOMP_DIR}/tests/psq_test.cpp ${RT}/psq_tables.cpp)
+    add_executable(gcn_psq_test EXCLUDE_FROM_ALL ${GCN_RECOMP_DIR}/tests/psq_test.cpp ${RT}/psq_tables.cpp ${RT}/mem.cpp)
     _gcn_set_standards(gcn_psq_test)
     target_include_directories(gcn_psq_test PRIVATE ${RT})
     target_compile_options(gcn_psq_test PRIVATE -O2 -fno-strict-aliasing -fwrapv -ffp-contract=off)

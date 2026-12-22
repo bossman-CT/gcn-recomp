@@ -265,8 +265,9 @@ def main():
         exe = os.path.join(d, 'regs_test.exe')
         rt = os.path.abspath(os.path.join(HERE, '..', 'runtime'))
         flags = ['-O2', '-fno-strict-aliasing', '-fwrapv', '-ffp-contract=off', '-w', '-I' + rt]
-        subprocess.run([cc, '-x', 'c++', '-std=c++17', *flags, '-c', os.path.join(rt, 'psq_tables.cpp')], cwd=d, check=True)
-        subprocess.run([cc, '-std=gnu11', *flags, '-DGCN_GENERATED_CODE', 'funcs.c', 'main.c', 'psq_tables.o',
+        subprocess.run([cc, '-x', 'c++', '-std=c++17', *flags, '-c', os.path.join(rt, 'psq_tables.cpp'),
+                        os.path.join(rt, 'mem.cpp')], cwd=d, check=True)
+        subprocess.run([cc, '-std=gnu11', *flags, '-DGCN_GENERATED_CODE', 'funcs.c', 'main.c', 'psq_tables.o', 'mem.o',
                         '-o', exe, '-lm'], cwd=d, check=True)
         sys.exit(subprocess.run([exe]).returncode)
 
