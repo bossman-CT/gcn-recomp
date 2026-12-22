@@ -195,6 +195,12 @@ void guest_worker_copy_out(GuestWorker* w, uint32_t addr, uint32_t len) {
     memcpy(g_mem + pa, w->mem + pa, len);
 }
 
+void guest_worker_read(GuestWorker* w, uint32_t addr, void* out, uint32_t len) {
+    const uint32_t pa = addr & 0x01FFFFFF;
+    if (!len || pa + len > kPhysCommit) return;
+    memcpy(out, w->mem + pa, len);
+}
+
 const std::vector<uint8_t>& guest_worker_pipe(GuestWorker* w) { return w->direct; }
 
 uint64_t guest_worker_unsupported(GuestWorker* w, uint32_t* first) {
