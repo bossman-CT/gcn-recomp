@@ -168,15 +168,19 @@ static inline void hud_store(float* a, const HudMap& h) { a[0] = h.k; a[1] = h.a
 // A draw's viewport as the vertex shader gets it (u_vp_a): the viewport in the EFB's
 // normalized coordinates, then the HUD scale, then the widescreen map.
 static void viewport_a(const float* vp, int xoff, int yoff, float out[4]) {
-    float a0 = 2.0f * (vp[3] - xoff) / EFB_W - 1.0f, a1 = 2.0f * vp[0] / EFB_W;
-    float a2 = 2.0f * (vp[4] - yoff) / EFB_H - 1.0f, a3 = 2.0f * vp[1] / EFB_H;
-    if (g_cur_hud.k != 1.0f) {
-        const float k = g_cur_hud.k;
-        a0 = k * a0 + (1.0f - k) * g_cur_hud.ax;
-        a1 *= k;
-        a2 = k * a2 + (1.0f - k) * g_cur_hud.ay;
-        a3 *= k;
+    if (g_cur_hud.k == 1.0f) {
+        // Written as it always was: the same floating-point steps, the same frames.
+        out[0] = g_cur_wide_s * (2.0f * (vp[3] - xoff) / EFB_W - 1.0f) + g_cur_wide_b;
+        out[1] = g_cur_wide_s * 2.0f * vp[0] / EFB_W;
+        out[2] = 2.0f * (vp[4] - yoff) / EFB_H - 1.0f;
+        out[3] = 2.0f * vp[1] / EFB_H;
+        return;
     }
+    const float k = g_cur_hud.k;
+    const float a0 = k * (2.0f * (vp[3] - xoff) / EFB_W - 1.0f) + (1.0f - k) * g_cur_hud.ax;
+    const float a1 = k * 2.0f * vp[0] / EFB_W;
+    const float a2 = k * (2.0f * (vp[4] - yoff) / EFB_H - 1.0f) + (1.0f - k) * g_cur_hud.ay;
+    const float a3 = k * 2.0f * vp[1] / EFB_H;
     out[0] = g_cur_wide_s * a0 + g_cur_wide_b;
     out[1] = g_cur_wide_s * a1;
     out[2] = a2;
@@ -4296,6 +4300,10 @@ static void wide_plan(const Batch& b) {
     // (always 0, centred, but in a split view).
     struct Box { float x0, x1, y0, y1; int draw; float t; int side; bool fill; };
     std::vector<Box> panels;
+    // With the HUD scale on, the panels go by the side a draw lies on, not by its shift t: at 4:3
+    // nothing shifts, and in a split view a centred view shifts its two sides alike. With the
+    // scale off, the frame is planned exactly as without the HUD scale.
+    const bool by_side = g_wide_s >= 1.0f || hud_k != 1.0f;
     struct Pivot { size_t cmd; float x0, y0, x1, y1; bool core; };
     std::vector<Pivot> pivots;   // the draws that scale about their own group's centre
     int draw = -1;
@@ -4398,14 +4406,14 @@ static void wide_plan(const Batch& b) {
         // themselves, and the rule by position alone would move them out of their box.
         if (!centred)
             for (const Box& p : panels)
-                if ((t != p.t || side != p.side) && x0 >= p.x0 - 1.0f && x1 <= p.x1 + 1.0f && y0 >= p.y0 - 1.0f && y1 <= p.y1 + 1.0f) {
+                if ((t != p.t || (by_side && side != p.side)) && x0 >= p.x0 - 1.0f && x1 <= p.x1 + 1.0f && y0 >= p.y0 - 1.0f && y1 <= p.y1 + 1.0f) {
                     t = p.t;
                     side = p.side;
                     if (!p.fill) hud_side = side;
                     g_wide_on[i] = p.draw;
                     break;
                 }
-        if (panel && !centred && (side == 0 || in) && y1 > y0) panels.push_back({x0, x1, y0, y1, draw, t, side, fills});
+        if (panel && !centred && ((by_side ? side == 0 : t == 0.0f) || in) && y1 > y0) panels.push_back({x0, x1, y0, y1, draw, t, side, fills});
         g_wide_plan[i] = b_for(t);
         if (hud_k != 1.0f && !past_frame && !fills) {
             // The HUD scale: about the anchor of the side the draw lies on, in its region (a
