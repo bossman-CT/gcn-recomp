@@ -369,6 +369,8 @@ function(gcn_add_game)
     add_library(game_recomp STATIC ${RECOMP_SOURCES})
     _gcn_set_standards(game_recomp)
     target_include_directories(game_recomp PUBLIC ${RT} ${RECOMP_GEN_DIR})
+    # What recomp.h declares differently to the generated code (g_mem).
+    target_compile_definitions(game_recomp PRIVATE GCN_GENERATED_CODE)
     # PUBLIC because the CPU struct grows with the call trace: the runtime and the
     # generated code must agree on the layout.
     if(GCN_TRACE_CALLS)

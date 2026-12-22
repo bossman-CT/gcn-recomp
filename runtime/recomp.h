@@ -111,7 +111,15 @@ double gcn_step_damp(uint32_t pc, double p, double x, double k, double b);
 #define MSR_EE 0x8000u
 
 /* ---- memory ---- */
-extern uint8_t* g_mem;             /* 1GB host reservation; guest addr & 0x3FFFFFFF */
+/* 1GB host reservation; guest addr & 0x3FFFFFFF. mem_init sets it once, before any guest
+   code runs, so to the generated code it is a constant: declared as a variable it was loaded
+   again after every guest store, any of which might have changed it for all the compiler
+   knows (the generated code is compiled without strict aliasing). */
+#ifdef GCN_GENERATED_CODE
+extern uint8_t* const g_mem;
+#else
+extern uint8_t* g_mem;
+#endif
 /* The BATs cover 0x80000000 and 0xC0000000; 0x02000000-0x7FFFFFFF is reachable only
    through a page table the game set up, and goes through runtime/mmu.cpp. Below that is
    physical RAM, which the runtime's own DMA and the page table walk address directly.
@@ -126,10 +134,7 @@ static inline uint32_t guest_off_w(uint32_t a) {
     if (GCN_UNLIKELY(a - GCN_VM_LO < 0x80000000u - GCN_VM_LO)) return vm_translate(a, 1);
     return a & 0x3FFFFFFFu;
 }
-/* Where guest memory is. Every guest load and store adds this to an offset, and as a
-   variable it was loaded again for each of them: the generated code is compiled without
-   strict aliasing, so any store might, for all the compiler knows, have changed g_mem.
-   A platform that can map the reservation at a fixed address defines GCN_MEM_BASE, and
+/* Where guest memory is. Every guest load and store adds this to an offset. A platform that can map the reservation at a fixed address defines GCN_MEM_BASE, and
    the generated code then adds a constant instead (mem_init puts it there or stops). */
 #ifdef GCN_MEM_BASE
 #define GCN_MEM ((uint8_t*)(uintptr_t)GCN_MEM_BASE)
