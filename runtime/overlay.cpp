@@ -14,6 +14,7 @@
 #include "gx/render_gl.h"
 #include <SDL.h>
 #include "imgui.h"
+#include "imgui_internal.h"  // ClosePopupToLevel
 #include "backends/imgui_impl_opengl3.h"
 #include "backends/imgui_impl_sdl2.h"
 #include <algorithm>
@@ -74,6 +75,7 @@ static std::string g_open_menu, g_shot_dir;
 static int g_shot_index, g_shot_wait;
 static bool g_no_save;  // a test run (GCN_MENU_OPEN) leaves settings.txt alone
 static bool g_asking;              // open for a game's question (menu::ask) rather than the menu
+static bool g_page_asking;         // a menu page's question (menu::ask) is up, over the menu
 static menu::Question g_question;
 
 struct Draw { const char* path; void (*fn)(); uint32_t order; bool (*visible)(); };
@@ -87,7 +89,7 @@ bool quit_requested() { return g_quit; }
 void request_quit() { g_quit = true; }
 
 // A question always holds the game's pad, whatever the menu's own setting.
-static bool captures_input() { return g_open && (!s_keep_input || g_asking); }
+static bool captures_input() { return g_open && (!s_keep_input || g_asking || g_page_asking); }
 
 // The guest and its sound paused exactly while the menu is open with pausing on, or, in
 // netplay, while the other player has paused: the menu's pause goes to the other side too,
@@ -117,7 +119,9 @@ void open(const char* which) {
 void close() {
     if (!g_open) return;
     g_open = false;
-    g_asking = false;
+    g_asking = g_page_asking = false;
+    // A question left open goes with the menu; it would be up again when the menu opens.
+    if (g_ready && ImGui::GetCurrentContext()->OpenPopupStack.Size > 0) ImGui::ClosePopupToLevel(0, false);
     menu::set_open(false);
     for (int i = 0; i < 4; i++) {
         g_mask[i] = 0xFFFF;  // whatever is held now (the button that closed it) stays with the menu
@@ -440,6 +444,23 @@ static void draw_setting(settings::Setting& s, float scale) {
     ImGui::PopID();
 }
 
+// A yes/no question's text and buttons, in the window just begun. Yes gets the focus when `focus`
+// is set, so A and Enter answer yes. True once it is answered: No, B and Esc leave `yes` false.
+static bool question_body(const char* text, bool focus, bool& yes) {
+    // A long question takes more lines, not a box wider than the window.
+    const float wrap = std::min(ImGui::GetFontSize() * 46.0f, ImGui::GetIO().DisplaySize.x * 0.8f);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    yes = ImGui::Button("Yes");
+    if (focus) ImGui::SetKeyboardFocusHere(-1);
+    ImGui::SameLine();
+    const bool no = ImGui::Button("No") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) ||
+                    ImGui::IsKeyPressed(ImGuiKey_Escape);
+    return yes || no;
+}
+
 static void draw_button(const menu::Button& b) {
     ImGui::PushID(b.label);
     if (ImGui::Button(b.label)) {
@@ -448,15 +469,9 @@ static void draw_button(const menu::Button& b) {
     }
     note_status(b.help);
     if (ImGui::BeginPopupModal("##confirm", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-        ImGui::TextUnformatted(b.confirm);
-        ImGui::Spacing();
-        if (ImGui::Button("Yes")) {
-            ImGui::CloseCurrentPopup();
-            b.fn();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("No") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) ImGui::CloseCurrentPopup();
-        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere(-1);
+        bool yes;
+        if (question_body(b.confirm, ImGui::IsWindowAppearing(), yes)) ImGui::CloseCurrentPopup();
+        if (yes) b.fn();
         ImGui::EndPopup();
     }
     ImGui::PopID();
@@ -489,19 +504,39 @@ static void draw_question() {
     ImGui::Begin("##question", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextUnformatted(g_question.text);
-    ImGui::Spacing();
-    if (ImGui::Button("Yes")) {
-        void (*yes)() = g_question.yes;
+    bool yes;
+    if (question_body(g_question.text, g_focus, yes)) {
+        void (*fn)() = g_question.yes;
         close();
-        if (yes) yes();
+        if (yes && fn) fn();
     }
-    if (g_focus) ImGui::SetKeyboardFocusHere(-1);
-    ImGui::SameLine();
-    if (ImGui::Button("No") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) close();
     ImGui::TextDisabled("A: yes   B: no");
     ImGui::End();
     g_focus = false;
+}
+
+// A question that a menu page asked while it was drawn just now (menu::ask), over the menu, which
+// is there again after the answer. Returns what to run, once the answer is yes.
+static void (*draw_page_question())() {
+    menu::Question q;
+    if (menu::take_question(q)) {
+        g_question = q;
+        g_page_asking = true;
+        ImGui::OpenPopup("##page_question");
+    }
+    if (!g_page_asking) return nullptr;
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    bool yes = false, answered = true;
+    if (ImGui::BeginPopupModal("##page_question", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
+                                   ImGuiWindowFlags_NoMove)) {
+        answered = question_body(g_question.text, ImGui::IsWindowAppearing(), yes);
+        if (answered) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    if (answered) g_page_asking = false;
+    return yes ? g_question.yes : nullptr;
 }
 
 // A game's hint (menu::hint), at the bottom right while the menu is closed.
@@ -621,8 +656,10 @@ static void draw_menu(float scale) {
     if (changed) ImGui::SetScrollY(0.0f);
     ImGui::TextWrapped("%s", g_status.c_str());
     ImGui::EndChild();
+    void (*yes)() = draw_page_question();
     ImGui::End();
     g_focus = false;
+    if (yes) yes();
 }
 
 static void draw_hint() {
@@ -913,6 +950,9 @@ static void frame_common() {
     }
     pages_frame();
     take_notice();
+    // A question from the game. With the menu open it is dropped: the game's pad filters run
+    // before the menu takes the pad, so it can come from a press meant for the menu. A page's own
+    // question never gets here: draw_menu takes it in the frame that asks it.
     menu::Question q;
     if (menu::take_question(q) && !g_open) {
         g_question = q;

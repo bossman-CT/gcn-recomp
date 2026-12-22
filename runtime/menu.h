@@ -59,10 +59,13 @@ void labels(void (*fn)(std::vector<Label>& out));
 // game adapts at run time. `fn` appends to `out` each frame drawn, on the main thread, while
 // the overlay shows Full; keep it cheap (a few reads). Register from a static initializer.
 void perf_lines(void (*fn)(std::vector<std::string>& out));
-// Asks the player a yes/no question in the menu's place: the game paused and its pad at rest,
-// as with the menu open (even with "Let the game keep the controller"). Yes (A, Enter or a
-// click) calls `yes` on the main thread; No, B or Esc just closes it. Main thread: a game's
-// pad filter (input_ports::add_filter), say. A question not yet shown is replaced.
+// Asks the player a yes/no question: the game paused and its pad at rest, as with the menu
+// open (even with "Let the game keep the controller"). Yes (A, Enter or a click) calls `yes` on
+// the main thread; No, B or Esc just closes it. `question` must stay valid until then. From:
+// - the game, on the main thread (its pad filter, input_ports::add_filter, say): in the menu's
+//   place. While the menu is open the question is dropped, as the press was the menu's.
+// - a menu page, while it draws (overlay::add_draw): over the menu, which stays.
+// A question not yet shown is replaced.
 void ask(const char* question, void (*yes)());
 // Ends the run as the menu's Quit does: settings.txt and the input log are saved. Main
 // thread. Does nothing where no frontend has said how (the benchmark).

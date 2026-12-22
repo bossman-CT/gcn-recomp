@@ -178,7 +178,10 @@ picture is; a frame shown wide narrows a label toward the middle as it does the 
 centred 2D draws); and a yes/no question (`menu::ask`), which opens the menu window in its
 place with the game paused and its pad at rest, as the menu does, even with "Let the game
 keep the controller" on. Yes (A, Enter, a click) runs the game's function; No, B, Esc,
-Start and Back close it. `menu::quit` ends the run as the menu's Quit does. A question
+Start and Back close it. A page of the menu can ask with the same call while it draws: the
+question is then a box over the menu, and the menu stays after No, B or Esc. A game's question
+while the menu is open is dropped, because the game's pad filters run before the menu takes the
+pad. `menu::quit` ends the run as the menu's Quit does. A question
 shows in `GCN_MENU_SHOT`'s pictures like the menu.
 
 ## Scripted input
