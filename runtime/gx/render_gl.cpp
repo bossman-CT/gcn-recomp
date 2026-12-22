@@ -611,6 +611,15 @@ static GLuint start_program(const std::string& src, GLuint* fs_out) {
     if (getenv("GCN_DUMP_SHADERS")) fprintf(stderr, "---- shader %zu ----\n%s\n", g_programs.size(), src.c_str());
     GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
     const char* text = src.c_str();
+    // PROTOTYPE, for measuring only: GCN_SHADER_SALT=<number> makes every program's source new
+    // to the driver, so that its own disk cache cannot answer and the compile is a cold one.
+    static const char* salt = getenv("GCN_SHADER_SALT");
+    std::string salted;
+    if (salt) {
+        const size_t eol = src.find('\n') + 1;
+        salted = src.substr(0, eol) + "uniform float u_salt" + salt + ";\n" + src.substr(eol);
+        text = salted.c_str();
+    }
     glShaderSource(fs, 1, &text, nullptr);
     glCompileShader(fs);
     GLuint p = glCreateProgram();
