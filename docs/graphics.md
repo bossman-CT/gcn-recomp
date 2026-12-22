@@ -1333,6 +1333,9 @@ log2(k) levels above the game's top one, so the game's LOD limits move by that m
 game has no mipmaps but filters, the picture's levels are used down to the game's own size, so a
 large picture drawn small does not shimmer.
 
+**Mods** (mods.md) can have textures too. They are in the same index and win over the pack's, so all of
+this applies to them. With such a mod on, the loader works with Original picked too.
+
 **What cannot be replaced:** copies of the screen, which have no texels in memory, and the
 palettes they are read through. A swapped picture (above) wins over a pack's.
 

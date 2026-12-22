@@ -2,6 +2,7 @@
 //
 //     mods/<folder>/mod.txt             the description (mods_file.h)
 //     mods/<folder>/files/<disc path>   a file of the disc, replaced as a whole
+//     mods/<folder>/textures/...        pictures in place of the game's (gx/texture_pack.h)
 //
 // mods/ is looked for beside the executable and in the working directory, once, by start(). The
 // setting mods.enabled names the folders that are on, the first applied first: where two mods
@@ -21,6 +22,9 @@
 // Mods change what the guest reads, so they are part of what a run is. digest() covers the paths
 // and the contents of every replaced file. The input log records it with the mods' names, a
 // replay starts the mods its log names, and netplay compares it (netplay::add_check).
+//
+// Textures do not: the guest never sees them. So they are in neither the digest nor the log, and
+// they come from the mods that the player has on, in a replay too, as a texture pack does.
 #pragma once
 #include "mods_file.h"
 #include <atomic>
@@ -37,6 +41,7 @@ struct Mod {
     std::string problem;             // why it cannot be used, or empty
     bool running = false;            // on in this run
     int used = 0;                    // files of it the game gets in this run
+    int textures = -1;               // its place in texpack::set_mods, or -1: none in this run
     std::vector<std::string> notes;  // what was refused, and what another mod replaces
 };
 
@@ -54,7 +59,7 @@ bool read(uint64_t offset, void* dst, uint32_t len, bool (*disc)(uint64_t, void*
 uint64_t digest();
 // The digest and the names of the mods in use, for a comparison and for people: "none" with none.
 std::string summary();
-// The lines the input log gets for them, each with its newline; empty with none.
+// The lines the input log gets for the mods whose files are used, each with its newline; empty with none.
 std::string log_lines();
 
 // ---- for the menu (mods_page.cpp, main thread) ----

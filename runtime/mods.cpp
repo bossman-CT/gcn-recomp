@@ -1,6 +1,6 @@
 // Mods: which are on, and the files the game reads from them. See mods.h.
 #include "mods.h"
-#include "gx/texture_pack.h"  // xxh64
+#include "gx/texture_pack.h"
 #include "input_log.h"
 #include "platform.h"
 #include "runtime.h"
@@ -228,13 +228,11 @@ static void set_up(const char* iso_path) {
         int lines = 0;
         const fs::path dir = m.dir / "files";
         std::error_code ec;
-        if (fs::exists(fs::symlink_status(m.dir / "textures", ec))) {
-            m.notes.push_back("Its textures folder is not used: this version replaces only files of the disc.");
-            fprintf(stderr, "[mods] %s: its textures folder is not used by this version\n", m.folder.c_str());
-        }
         if (!fs::exists(fs::symlink_status(dir, ec))) {
-            m.notes.push_back("It has no files folder.");
-            fprintf(stderr, "[mods] %s: it has no files folder, so it replaces nothing\n", m.folder.c_str());
+            if (fs::exists(fs::symlink_status(m.dir / "textures", ec))) continue;
+            m.notes.push_back("It has no files folder and no textures folder.");
+            fprintf(stderr, "[mods] %s: it has no files folder and no textures folder, so it replaces nothing\n",
+                    m.folder.c_str());
             continue;
         }
         if (!is_own_place(dir) || !fs::is_directory(dir, ec)) {
@@ -310,6 +308,26 @@ static void set_up(const char* iso_path) {
             (double)bytes / (1 << 20), ms, summary().c_str());
 }
 
+// The textures folders of the mods in `want`, for the renderer.
+static void set_up_textures(const std::vector<std::string>& want) {
+    std::vector<texpack::ModFolder> folders;
+    for (const std::string& folder : want) {
+        Mod* m = find(folder);
+        if (!m || !m->problem.empty()) continue;
+        const fs::path dir = m->dir / "textures";
+        std::error_code ec;
+        if (!fs::exists(fs::symlink_status(dir, ec))) continue;
+        if (int lines = 0; !is_own_place(dir) || !fs::is_directory(dir, ec)) {
+            refuse(*m, "textures", "it is not a plain folder", lines);
+            continue;
+        }
+        m->running = true;
+        m->textures = (int)folders.size();
+        folders.push_back({m->folder, dir});
+    }
+    texpack::set_mods(std::move(folders));
+}
+
 void start(const char* iso_path) {
     find_mods();
     std::vector<std::string> want = chosen();
@@ -327,6 +345,7 @@ void start(const char* iso_path) {
         }
     }
     if (!g_running.empty()) set_up(iso_path);
+    set_up_textures(chosen());
     if (replay && g_digest != logged_digest) {
         std::string names;
         for (const std::string& n : logged) names += (names.empty() ? "" : ", ") + printable(n);
@@ -353,7 +372,8 @@ std::string log_lines() {
     char line[64];
     snprintf(line, sizeof line, "# mods %016llx %zu\n", (unsigned long long)g_digest, g_pieces.size());
     std::string s = line;
-    for (const std::string& folder : g_running) s += "# mod " + folder + "\n";
+    for (const std::string& folder : g_running)
+        if (find(folder)->used) s += "# mod " + folder + "\n";
     return s;
 }
 

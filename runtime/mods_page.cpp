@@ -2,6 +2,7 @@
 // mods.h's. A change applies at the next start, which the page offers (overlay::reset_console).
 #include "menu.h"
 #include "mods.h"
+#include "gx/texture_pack.h"
 #include "netplay.h"
 #include "input_log.h"
 #include "overlay.h"
@@ -23,6 +24,17 @@ void bad_text(const std::string& text) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.55f, 0.45f, 1.0f));
     ImGui::TextWrapped("%s", text.c_str());
     ImGui::PopStyleColor();
+}
+
+void draw_textures(const texpack::ModTextures& t) {
+    if (!t.read) {
+        ImGui::TextDisabled("Its textures are being read.");
+        return;
+    }
+    ImGui::TextDisabled("Textures: %d", t.files);  // each is read, and can fail, when it is first drawn
+    if (t.lost) ImGui::TextWrapped("A later mod has %d of its textures too, and wins.", t.lost);
+    if (t.refused == 1) ImGui::TextWrapped("Not used: %s", t.why.c_str());
+    else if (t.refused) ImGui::TextWrapped("%d textures are not used. The first: %s", t.refused, t.why.c_str());
 }
 
 // One mod's row. `at` is its place among the mods that are on, or -1.
@@ -49,7 +61,9 @@ void draw_row(const std::string& folder, const mods::Mod* m, int at, std::vector
         if (!m->about.author.empty()) ImGui::TextDisabled("by %s", m->about.author.c_str());
         if (!m->about.text.empty()) ImGui::TextWrapped("%s", m->about.text.c_str());
         if (!m->problem.empty()) bad_text("It cannot be used: " + m->problem + ".");
-        if (m->running) ImGui::TextDisabled("In use now: %d %s", m->used, m->used == 1 ? "file" : "files");
+        if (m->running && (m->used || m->textures < 0))
+            ImGui::TextDisabled("In use now: %d %s", m->used, m->used == 1 ? "file" : "files");
+        if (m->textures >= 0) draw_textures(texpack::mod_textures((size_t)m->textures));
         for (const std::string& n : m->notes) ImGui::TextWrapped("%s", n.c_str());
     }
     ImGui::TableNextColumn();
@@ -72,7 +86,7 @@ void draw_row(const std::string& folder, const mods::Mod* m, int at, std::vector
 }
 
 void draw_mods() {
-    ImGui::TextWrapped("A mod replaces files of the game's disc. To add one, put its folder in the folder named mods "
+    ImGui::TextWrapped("A mod replaces files of the game's disc, or the pictures that the game draws. To add one, put its folder in the folder named mods "
                        "beside the game, and start the game again. Use mods only from people "
                        "you trust, and do not share a mod made from the game's own files.");
     if (mods::all().empty() && mods::chosen().empty()) {
@@ -93,8 +107,8 @@ void draw_mods() {
         ImGui::EndTable();
     }
     if (changed) mods::choose(on);
-    ImGui::TextWrapped("The mods that are on come first, in their order. If two replace the same file, the lower one "
-                       "wins.");
+    ImGui::TextWrapped("The mods that are on come first, in their order. If two replace the same file or picture, "
+                       "the lower one wins.");
     if (netplay::active() || input_replay_active()) {
         ImGui::TextWrapped("This run uses the mods of its replay or online session. A change is for your next own run.");
         return;

@@ -7,9 +7,14 @@
 // was. This part has no GL: it finds the packs, names textures, and reads and decodes files
 // on its own threads. The renderer (render_gl.cpp, "Texture packs") asks for a file when a
 // draw needs it, uploads it a slice at a time, and draws the game's texture until then.
+//
+// A mod (mods.h) can have textures too, with the same names. They go into the same index, so all
+// of this applies to them. A mod's texture wins over the pack's, and a later mod's over an
+// earlier one's. They change the picture only: they are no part of what a run is.
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -61,13 +66,29 @@ constexpr uint32_t kMaxSide = 8192;  // a larger picture is refused before it is
 // memory. False, with why, for anything else and for a file that is cut short.
 bool decode(const uint8_t* file, size_t n, Image& out, std::string& why);
 
-// ---- the pack in use (render thread) ----
+// ---- the textures of mods ----
+struct ModFolder {
+    std::string mod;            // the mod's folder, for messages
+    std::filesystem::path dir;  // its textures folder, not a link
+};
+// The ones in use, the first applied first. At most once, before the first frame.
+void set_mods(std::vector<ModFolder> v);
+struct ModTextures {
+    bool read = false;      // false: the folder has not been read yet
+    int files = 0;          // textures it has
+    int lost = 0;           // of them, the ones that a later mod has too
+    int refused = 0;        // files that are not used
+    std::string why;        // the first of those, and why
+};
+ModTextures mod_textures(size_t i);  // of set_mods' folder i. Any thread
+
+// ---- the files in use: the pack's and the mods' (render thread) ----
 // Follows the menu's choice. True when what find() answers has changed: a pack was picked or
-// dropped, or its folder has been read. Every id from before is then void.
+// dropped, or the folders have been read. Every id from before is then void.
 bool poll();
-bool active();                    // a pack is picked and its folder has been read
-int find(const Name& n);          // the pack's file for a texture, or -1
-std::string file_name(int id);    // for messages, relative to the pack
+bool active();                    // there is a pack or a mod with textures, and it has been read
+int find(const Name& n);          // the file for a texture, or -1
+std::string file_name(int id);    // for messages, relative to the pack or to mods/
 bool arbitrary_mips(int id);      // the file's name ends in _arb
 void request(int id);             // read and decode it, off this thread
 struct Loaded {

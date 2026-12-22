@@ -1,6 +1,7 @@
 // Texture packs and the texture dump: the folders, the menu and the threads. See texture_pack.h.
 #include "texture_pack.h"
 #include "../menu.h"
+#include "../mods_file.h"
 #include "../platform.h"
 #include "../runtime.h"
 #include "../settings.h"
@@ -89,6 +90,8 @@ static const Packs& packs() {
     return *all;
 }
 
+static std::atomic<bool> g_with_mods{false};  // set_mods gave folders
+
 static auto& s_pack =
     settings::choice("graphics.texture_pack", "Graphics/Textures", "Texture pack", packs().labels)
         .help("Draws the pictures of a texture pack in place of the game's. Packs in Dolphin's format work. "
@@ -96,9 +99,10 @@ static auto& s_pack =
 static auto& s_memory =
     settings::slider("graphics.texture_memory", "Graphics/Textures", "Texture pack memory", 1024, 256, 8192)
         .format("%d MB")
-        .help("How much graphics memory the pack's textures may use. Past it, the ones not seen for longest go, "
-              "and the game's own are drawn if there is still no room.")
-        .enabled_if([] { return s_pack.value() != 0; }, "Pick a texture pack first.");
+        .help("How much graphics memory the textures of the pack and of mods may use. Past it, the ones "
+              "not seen for longest go, and the game's own are drawn if there is still no room.")
+        .enabled_if([] { return s_pack.value() != 0 || g_with_mods; },
+                    "Pick a texture pack first, or turn on a mod that has textures.");
 static auto& s_dump =
     settings::toggle("dev.dump_textures", "Developer/Textures", "Dump textures")
         .flags(settings::Developer)
@@ -117,18 +121,24 @@ static const bool s_notes = [] {
 
 struct File {
     fs::path path;
-    std::string name;  // relative to the pack
+    std::string name;  // for messages (file_name)
     std::vector<std::pair<int, fs::path>> mips;  // level, file; in order
     bool dds = false, arb = false;
+    int rank = 0;      // the higher wins: 0 the pack, then the mods in their order
 };
 struct Index {
     std::vector<File> files;
-    std::unordered_map<std::string, int> by_key;
+    std::unordered_map<std::string, int> by_key;  // for each key, the file with the highest rank
+    int top = 0;                                  // the highest rank there is
+};
+struct Folder {
+    fs::path dir;
+    std::string mod;  // the mod's folder, or empty: a pack
 };
 struct Job {
     uint32_t gen = 0;
     int id = -1;                         // the file to load, or -1: read the folder
-    fs::path root;
+    std::vector<Folder> folders;         // to read, by rank
     std::shared_ptr<const Index> index;
     std::shared_ptr<gx::TexData> tex;    // to dump, instead
 };
@@ -142,6 +152,8 @@ struct Shared {
     std::shared_ptr<const Index> index;  // of the pack in use
     bool index_new = false;
     int threads = 0;
+    std::vector<ModFolder> mods;         // set_mods
+    std::vector<ModTextures> found;      // what each has, once it is read
 };
 static Shared& sh() { static auto* s = new Shared; return *s; }
 static std::atomic<uint32_t> g_gen{0};  // counts the choices: work for an earlier one is dropped
@@ -157,9 +169,29 @@ static double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-static std::shared_ptr<const Index> read_folder(const fs::path& root) {
-    const auto t0 = std::chrono::steady_clock::now();
-    auto ix = std::make_shared<Index>();
+// The pictures of a mod's folder. Nothing outside it is read: a link is refused.
+static std::vector<fs::path> mod_pictures(const Folder& from, ModTextures& has) {
+    std::vector<fs::path> paths;
+    std::vector<mods::Found> found;
+    std::vector<mods::Refused> refused;
+    mods::list_files(from.dir, found, refused);
+    for (const mods::Found& f : found) {
+        const std::string ext = lower(utf8(f.file.extension()));
+        if (ext == ".png" || ext == ".dds") paths.push_back(f.file);
+    }
+    constexpr size_t kMaxLines = 20;
+    for (size_t i = 0; i < refused.size(); i++) {
+        const std::string rel = mods::printable(refused[i].rel);
+        if (!has.refused++) has.why = rel + ": " + refused[i].why;
+        if (i < kMaxLines)
+            fprintf(stderr, "[textures] %s: not used: %s: %s\n", from.mod.c_str(), rel.c_str(), refused[i].why.c_str());
+        else if (i == kMaxLines)
+            fprintf(stderr, "[textures] %s: more files are not used; only the first %zu are listed\n", from.mod.c_str(), kMaxLines);
+    }
+    return paths;
+}
+
+static std::vector<fs::path> pack_pictures(const fs::path& root) {
     std::vector<fs::path> paths;
     std::error_code ec;
     for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end;
@@ -168,6 +200,14 @@ static std::shared_ptr<const Index> read_folder(const fs::path& root) {
         if (ext == ".png" || ext == ".dds") paths.push_back(it->path());
     }
     if (ec) fprintf(stderr, "[textures] cannot read %s: %s\n", utf8(root).c_str(), ec.message().c_str());
+    return paths;
+}
+
+static Index read_folder(const Folder& from, ModTextures& has) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const fs::path& root = from.dir;
+    Index index, *ix = &index;
+    std::vector<fs::path> paths = from.mod.empty() ? pack_pictures(root) : mod_pictures(from, has);
     std::sort(paths.begin(), paths.end());
     struct Mip { std::string key; int level; bool dds; const fs::path* path; };
     std::vector<Mip> mips;
@@ -189,6 +229,10 @@ static std::shared_ptr<const Index> read_folder(const fs::path& root) {
         File f;
         f.path = p;
         f.name = utf8(p.lexically_relative(root));
+        if (!from.mod.empty()) {
+            std::replace(f.name.begin(), f.name.end(), '\\', '/');
+            f.name = from.mod + "/textures/" + f.name;
+        }
         f.dds = dds;
         f.arb = arb;
         const auto [at, fresh] = ix->by_key.emplace(key, (int)ix->files.size());
@@ -205,12 +249,50 @@ static std::shared_ptr<const Index> read_folder(const fs::path& root) {
             ix->files[at->second].mips.emplace_back(m.level, *m.path);
     }
     for (File& f : ix->files) std::sort(f.mips.begin(), f.mips.end());
-    fprintf(stderr, "[textures] pack %s: %zu textures, read in %.0f ms\n", utf8(root.filename()).c_str(), ix->files.size(),
-            ms_since(t0));
+    fprintf(stderr, "[textures] %s %s: %zu textures, read in %.0f ms\n", from.mod.empty() ? "pack" : "mod",
+            from.mod.empty() ? utf8(root.filename()).c_str() : from.mod.c_str(), ix->files.size(), ms_since(t0));
     if (misnamed)
         fprintf(stderr, "[textures] %d files are left out: their names are not a texture's (%s)\n", misnamed, example.c_str());
     if (twice) fprintf(stderr, "[textures] %d files are left out: another file is for the same texture\n", twice);
-    return ix;
+    if (misnamed && !has.refused) has.why = mods::printable(example) + ": its name is not a texture's";
+    has.refused += misnamed;
+    has.files = (int)ix->files.size();
+    return index;
+}
+
+// All the folders as one index, in which a later folder's file takes the place of an earlier
+// one's. `has` gets what each mod has.
+static std::shared_ptr<const Index> read_folders(const std::vector<Folder>& folders, std::vector<ModTextures>& has) {
+    auto all = std::make_shared<Index>();
+    std::vector<size_t> mod_of;  // by rank: the mod's place in `has`
+    size_t mod = 0;
+    for (const Folder& from : folders) {
+        const int rank = (int)mod_of.size();
+        ModTextures h;
+        Index one = read_folder(from, h);
+        for (auto& [key, id] : one.by_key) {
+            const auto [at, fresh] = all->by_key.emplace(key, (int)all->files.size());
+            if (!fresh) {
+                const size_t loser = mod_of[(size_t)all->files[(size_t)at->second].rank];
+                if (loser != SIZE_MAX) has[loser].lost++;
+                at->second = (int)all->files.size();
+            }
+            File& f = one.files[(size_t)id];
+            f.rank = rank;
+            all->files.push_back(std::move(f));
+        }
+        mod_of.push_back(from.mod.empty() ? SIZE_MAX : mod++);
+        all->top = rank;
+        if (from.mod.empty()) continue;
+        h.read = true;
+        has.push_back(std::move(h));
+    }
+    mod = 0;
+    for (const Folder& from : folders)
+        if (!from.mod.empty() && has[mod++].lost)
+            fprintf(stderr, "[textures] mod %s: a later mod has %d of its textures too, and wins\n", from.mod.c_str(),
+                    has[mod - 1].lost);
+    return all;
 }
 
 static bool read_picture(const fs::path& p, Image& out, std::string& why) {
@@ -301,10 +383,12 @@ static void worker() {
         }
         if (j.id < 0) {
             lock.unlock();
-            auto ix = read_folder(j.root);
+            std::vector<ModTextures> has;
+            auto ix = read_folders(j.folders, has);
             lock.lock();
             if (j.gen != g_gen) continue;
             s.index = ix;
+            s.found = std::move(has);
             s.index_new = true;
             continue;
         }
@@ -341,14 +425,29 @@ static void queue(Shared& s, std::deque<Job>& q, Job&& j) {
 
 static std::shared_ptr<const Index> g_index;  // the render thread's: what its ids mean
 
-bool poll() {
-    static int picked = 0;
-    static bool reading = false;
-    const int want = s_pack.get();
-    if (want == picked && !reading) return false;
+void set_mods(std::vector<ModFolder> v) {
     Shared& s = sh();
     std::lock_guard<std::mutex> lock(s.m);
-    if (want != picked) {
+    g_with_mods = !v.empty();
+    s.mods = std::move(v);
+}
+
+ModTextures mod_textures(size_t i) {
+    Shared& s = sh();
+    std::lock_guard<std::mutex> lock(s.m);
+    return i < s.found.size() ? s.found[i] : ModTextures();
+}
+
+bool poll() {
+    static int picked = 0;
+    static bool reading = false, first = true;
+    const int want = s_pack.get();
+    const bool begin = first && g_with_mods;  // the mods' textures are read with no pack too
+    first = false;
+    if (want == picked && !reading && !begin) return false;
+    Shared& s = sh();
+    std::lock_guard<std::mutex> lock(s.m);
+    if (want != picked || begin) {
         picked = want;
         const uint32_t gen = ++g_gen;
         s.jobs.clear();
@@ -357,11 +456,12 @@ bool poll() {
         s.index.reset();
         s.index_new = false;
         s.room.notify_all();
-        reading = want > 0;
+        reading = want > 0 || !s.mods.empty();
         if (reading) {
             Job j;
             j.gen = gen;
-            j.root = packs().dirs[(size_t)want];
+            if (want > 0) j.folders.push_back({packs().dirs[(size_t)want], ""});
+            for (const ModFolder& m : s.mods) j.folders.push_back({m.dir, m.mod});
             queue(s, s.jobs, std::move(j));
         }
         g_index.reset();
@@ -377,13 +477,19 @@ bool active() { return g_index != nullptr; }
 
 int find(const Name& n) {
     if (!g_index || !n.valid) return -1;
-    auto look = [&](bool any_texels, bool any_palette) {
+    // The highest rank wins, also with a "$" against an exact name below it. In one folder an
+    // exact name wins, then a "$" for the palette, then one for the texels.
+    int id = -1, rank = -1;
+    const auto look = [&](bool any_texels, bool any_palette) {
+        if (rank == g_index->top) return;
         const auto it = g_index->by_key.find(key_of(n, any_texels, any_palette));
-        return it == g_index->by_key.end() ? -1 : it->second;
+        if (it == g_index->by_key.end()) return;
+        const int r = g_index->files[(size_t)it->second].rank;
+        if (r > rank) id = it->second, rank = r;
     };
-    int id = look(false, false);
-    if (id < 0 && n.has_palette) id = look(false, true);
-    if (id < 0 && n.has_palette) id = look(true, false);
+    look(false, false);
+    if (n.has_palette) look(false, true);
+    if (n.has_palette) look(true, false);
     return id;
 }
 
@@ -427,10 +533,12 @@ void set_stats(const Stats& s) {
 }
 static const bool s_perf = [] {
     menu::perf_lines([](std::vector<std::string>& out) {
-        if (!s_pack.value()) return;
+        const bool pack = s_pack.value() != 0;
+        if (!pack && !g_with_mods) return;
         char s[96];
-        snprintf(s, sizeof s, "texture pack: %d loaded, %d waiting, %zu of %d MB", g_shown.load(), g_loading.load(),
-                 g_bytes.load() >> 20, (int)s_memory.value());
+        snprintf(s, sizeof s, "%s: %d loaded, %d waiting, %zu of %d MB",
+                 !g_with_mods ? "texture pack" : pack ? "texture pack and mods" : "textures of mods", g_shown.load(),
+                 g_loading.load(), g_bytes.load() >> 20, (int)s_memory.value());
         out.push_back(s);
     });
     return true;

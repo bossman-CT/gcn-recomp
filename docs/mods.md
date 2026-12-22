@@ -1,6 +1,7 @@
 # Mods
 
-A player can have files of the disc replaced by files from folders on their PC. The code is
+A player can have files of the disc, and the textures the game draws, replaced by files from folders
+on their PC. The code is
 `runtime/mods.cpp` (which mods are on, and the reads), `runtime/mods_file.cpp` (the checks on what
 is in a mod's folder) and `runtime/mods_page.cpp` (the menu). `runtime/mods.h` says what each part
 offers. Only the desktop frontend calls `mods::start`; the benchmark and the headset builds run
@@ -10,6 +11,7 @@ without mods.
 
     mods/<folder>/mod.txt            name (required), version, author, description, game
     mods/<folder>/files/<disc path>  replaces that file of the disc
+    mods/<folder>/textures/...       replaces textures, by the names of a texture pack
 
 `mods/` is looked for beside the executable, then in the working directory. `mods.enabled` in
 `settings.txt` holds the folders that are on, in order, with ` | ` between them. Where two replace
@@ -36,6 +38,24 @@ An offset in the table has 32 bits, so all the replaced files together can have 
 A game that has a file's offset or size in its own code or data, and does not read the table, would
 not see the change.
 
+## Textures
+
+The PNG and DDS files below a mod's `textures` have the names of a texture pack's files, and the
+texture packs' loader draws them ([graphics.md](graphics.md), "Texture packs"). `mods::start` gives it
+the folders of the mods that are on (`texpack::set_mods`). It reads them with the pack's into one
+index, in which each file has a rank: 0 for the pack, then the mods in their order.
+
+- The highest rank wins. So a mod wins over the pack, and a later mod over an earlier one, also with
+  a `$` name against an exact name of a lower rank. Within one folder, the pack's rules apply.
+- A damaged picture gives a line in the log, and the game's own texture is drawn. The file of a
+  lower rank is not tried.
+- Links and unsafe names are refused as below, and the limit of 20,000 files applies to the folder.
+- The memory limit (`graphics.texture_memory`) is for the pack and the mods together.
+
+The guest never sees these pictures, so they are in neither the digest nor the input log, and netplay
+does not compare them. In a replay they come from `mods.enabled` as it is now, not from the log, as
+the texture pack does.
+
 ## What is refused
 
 Each with a line that starts with `[mods]`, and the disc's own file is used:
@@ -61,8 +81,8 @@ Mods change what the guest reads. The digest (`mods::digest`) covers the path, s
 every replaced file, but not the mods' names or the files that lost to another mod. So two runs with
 the same digest give the guest the same disc.
 
-- **The input log** gets `# mods <digest> <files>` and a `# mod <folder>` line for each mod, in
-  order. With no mods it gets nothing, so such a log is as it was before. An older build passes
+- **The input log** gets `# mods <digest> <files>` and a `# mod <folder>` line for each mod whose
+  files are used, in order. With no mods it gets nothing, so such a log is as it was before. An older build passes
   them by, as comments.
 - **A replay** starts with the mods of its log, not those of `settings.txt`. `--set=mods.enabled=...`
   wins over the log, to try a mod on a recording. If the digest is not the log's, the run says so
