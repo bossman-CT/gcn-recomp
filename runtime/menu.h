@@ -44,10 +44,17 @@ void hint(const char* (*text)());
 // main thread each frame drawn. A label is placed by its centre in the guest picture's
 // pixels (the XFB: 640 across), and its text height is in those pixels too, so it keeps its
 // place and size on the picture at any window size; in a frame shown wide
-// (render_set_aspect) it is narrowed toward the middle as the game's centred 2D draws are.
+// (render_set_aspect) it is narrowed toward the middle as the game's centred 2D draws are
+// (unless it is pinned to an edge: see Label::pin).
 // Register from a static initializer.
 struct Label {
     float x = 0, y = 0;     // the centre, in guest picture pixels from the top left
+    // Where x is measured from: Centre (as above: it narrows toward the middle in a frame shown
+    // wide), or the picture's left or right edge, as far from that edge as `x` guest pixels of
+    // the picture's height. An edge label stays at the edge of the whole wide picture, past the
+    // game's centred 2D draws, and at the edge of the picture in a frame shown 4:3.
+    enum Pin : uint8_t { Centre = 0, LeftEdge = 1, RightEdge = 2 };
+    Pin pin = Centre;
     float size = 14;        // the text's height, in guest picture pixels
     std::string text;
     uint32_t color = 0xFFFFFFFFu;  // the text, 0xAARRGGBB

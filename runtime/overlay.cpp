@@ -847,7 +847,9 @@ static void draw_labels() {
     ImFont* font = ImGui::GetFont();
     const float k = (float)s.h / (float)s.guest_h;  // window pixels per guest line
     for (const menu::Label& l : g_labels) {
-        const float cx = (float)s.x + (float)s.w * (0.5f + (l.x / (float)s.guest_w - 0.5f) * s.narrow);
+        const float cx = l.pin == menu::Label::LeftEdge    ? (float)s.x + l.x * k
+                         : l.pin == menu::Label::RightEdge ? (float)(s.x + s.w) - l.x * k
+                                                           : (float)s.x + (float)s.w * (0.5f + (l.x / (float)s.guest_w - 0.5f) * s.narrow);
         const float cy = (float)s.y + l.y * k;
         const float size = std::max(1.0f, l.size * k);
         const ImVec2 t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, l.text.c_str());
