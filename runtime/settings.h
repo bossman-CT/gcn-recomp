@@ -158,6 +158,9 @@ Typed<float>& slider(const char* key, const char* path, const char* label, float
 // file means: lowercase, with spaces as underscores ("Borderless window" -> borderless_window).
 Typed<int>& choice(const char* key, const char* path, const char* label, std::initializer_list<const char*> names,
                    int def = 0);
+// The same with names found at startup (folders, say). They must stay for the whole run.
+Typed<int>& choice(const char* key, const char* path, const char* label, const std::vector<const char*>& names,
+                   int def = 0);
 
 // Every setting, in the order they were made; and one by its key, or null.
 const std::vector<Setting*>& all();

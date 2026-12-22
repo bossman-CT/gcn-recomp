@@ -643,6 +643,15 @@ function(gcn_add_game)
     target_compile_options(gcn_psq_test PRIVATE -O2 -fno-strict-aliasing -fwrapv -ffp-contract=off)
   endif()
 
+  # tests/texture_pack_test.cpp: texture packs' names, hashes and decoders, with damaged files.
+  # `ninja gcn_texture_pack_test`, then run it.
+  if(NOT ANDROID AND NOT GCN_VISIONOS AND NOT TARGET gcn_texture_pack_test)
+    add_executable(gcn_texture_pack_test EXCLUDE_FROM_ALL ${GCN_RECOMP_DIR}/tests/texture_pack_test.cpp
+      ${RT}/gx/texture_pack_file.cpp)
+    _gcn_set_standards(gcn_texture_pack_test)
+    target_include_directories(gcn_texture_pack_test PRIVATE ${RT})
+  endif()
+
   if(HAVE_GAME_ISO AND NOT GCN_BENCH_ONLY AND NOT GCN_VISIONOS)
     set(_desktop_sources ${RUNTIME_SOURCES})
     list(REMOVE_ITEM _desktop_sources ${GCN_CORE_OBJ_SOURCES})

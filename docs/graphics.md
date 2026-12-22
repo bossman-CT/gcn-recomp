@@ -1253,6 +1253,67 @@ Only what the GPU samples changes. The guest's memory, the texture cache and its
 they were, so a replay is the same with any answer from `pick`, and with 0 the draw is the one
 the renderer always made. Only the flat pass swaps. The eye passes draw the game's textures.
 
+## Texture packs
+
+A player can have the game's textures drawn from the files of a texture pack in Dolphin's
+format (Graphics > Textures > Texture pack, `graphics.texture_pack`). Original, the default,
+is the renderer without any of this. `runtime/gx/texture_pack.h` says what each part offers.
+
+**Packs.** Each folder in `textures/` is a pack, with any folders inside it. `textures/` is
+looked for beside the executable, then in the working directory, once, at the start: the menu's
+choices are fixed from then on. When a pack is picked, a thread reads its file names.
+
+**Names.** `tex1_<w>x<h>[_m]_<texels>[_<palette>]_<format>[_mip<N>][_arb]`, `.png` or `.dds`:
+
+- the size is the game's texture's, not the file's. The file can have any size up to 8192;
+- `_m` says the game's texture has mipmaps. The loader ignores it, since an emulator that
+  counts levels a little differently would otherwise miss;
+- `<texels>` is xxHash64, seed 0, of the top level as the game holds it, in 16 hex digits;
+- `<palette>`, for the indexed formats, is the same of the palette from the lowest entry the top
+  level uses to the highest. A `$` in the place of either hash stands for any. An exact name
+  wins, then `$` for the palette, then `$` for the texels;
+- `<format>` is the GX format's number (0 I4, 1 I8, 2 IA4, 3 IA8, 4 RGB565, 5 RGB5A3, 6 RGBA8,
+  8 CI4, 9 CI8, 10 CI14, 14 CMPR);
+- `_mip<N>` is a smaller level in a file of its own, and `_arb` says that the levels are
+  pictures of their own, so none are made for it.
+
+The texture cache keys a palette by the entries the texels use, one by one. The name's hash
+also covers unused entries between them. If a game changes only those, the cached texture keeps
+its first name; a `$` is the way round that.
+
+**Files.** PNG through stb_image, and DDS with BC1, BC2, BC3, BC7 or 32-bit RGBA and its
+mipmaps. The GPU takes the compressed forms as they are, so they need no decoding, and less
+memory: a DDS is used if both are there. A PNG with no smaller levels gets them from the GPU.
+
+**Loading.** The first draw of a texture that has a file asks for it, and one to three threads
+read and decode. The renderer uploads what is ready in slices of about 1 MB, for 2 ms a frame,
+between frames (`pack_frame`). Until all of a picture is there, the draws take the game's
+texture, so no frame waits for a pack. The threads stay at most 256 MB ahead of the renderer.
+
+**Memory.** Textures are kept by file, so one the game drops and decodes again is not read
+again. `graphics.texture_memory` (1024 MB) limits what they take on the GPU. At the limit,
+the ones not drawn for longest go, but none drawn in the last 60 frames. If there is still no
+room, the game's texture stays, with one line in the log, and it is tried again after 600 frames.
+
+**Sampling.** The game's wrap modes, filters and LOD bias apply. A picture k times as large has
+log2(k) levels above the game's top one, so the game's LOD limits move by that many. Where the
+game has no mipmaps but filters, the picture's levels are used down to the game's own size, so a
+large picture drawn small does not shimmer.
+
+**What cannot be replaced:** copies of the screen, which have no texels in memory, and the
+palettes they are read through. A swapped picture (above) wins over a pack's.
+
+**Failures.** A file that is missing, damaged, too large or in a format that the driver lacks
+gets one line in the log, and the game's texture stays.
+
+**The dump** (Developer > Textures, `dev.dump_textures`) writes each texture that the game draws
+as `<save folder>/texture-dump/<disc ID>/<name>.png`, each level a file, and leaves a file that
+is there alone. It leaves out films: texels that the game writes again and again, a few frames
+apart (the first frames of one are written, before it shows as a film). The dump is the game's
+artwork. `tools/test_texture_pack.py` makes a test pack
+from a dump, tinted by the kind of file. `tests/texture_pack_test.cpp` tests the names, the hash
+and the decoders.
+
 ## Depth peeks
 
 A game can read the EFB's depth from the CPU: a load from the EFB window (`0xC8000000`, x in

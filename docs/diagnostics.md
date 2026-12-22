@@ -971,6 +971,12 @@ zero) from one the shader mishandles. For an indexed texture it adds the palette
 texels use, decoded, and which palette variant this is. `GCN_TEXDUMP=<dir>` writes each
 texture's top level as `<dir>/tex_<id>.png`, alpha forced opaque.
 
+`GCN_TEXPACK_LOG=1` prints, with a texture pack picked (`graphics.md`), a line per file that the
+pack puts on the GPU: frame, name, size, format, levels, memory, and how long the thread took to
+read it and the renderer to upload it. When nothing is left to load, a line has the totals, with
+the longest time that one frame spent on the pack. `GCN_TEXLOG`'s lines have each texture's
+name in a pack (`name=`).
+
 The texture cache checks a texture's texels once per frame, assuming a game does not rewrite
 a texture between two draws of one frame. `GCN_TEXHASH_ALWAYS=1` checks on every lookup; if
 an artifact goes away under it, the game is doing exactly that. (Palettes are not subject to
