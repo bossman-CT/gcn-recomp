@@ -112,7 +112,31 @@ void plat_watchdog(int seconds, int exit_code) {
 }
 
 void plat_exit_now(int code) { _exit(code); }
-void plat_relaunch(char** argv) { fflush(nullptr); _execv(argv[0], argv); }
+
+// _execv joins the arguments with spaces and no quotes, so one with a space in it, such as the
+// program's own path, would reach the new process in pieces. Quoted as its argv parser reads it.
+static std::string quote_arg(const char* a) {
+    if (*a && !strpbrk(a, " \t\"")) return a;
+    std::string out = "\"";
+    size_t slashes = 0;
+    for (; *a; a++) {
+        if (*a == '"') out.append(slashes + 1, '\\');
+        slashes = *a == '\\' ? slashes + 1 : 0;
+        out += *a;
+    }
+    out.append(slashes, '\\');
+    return out + '"';
+}
+
+void plat_relaunch(char** argv) {
+    fflush(nullptr);
+    std::vector<std::string> quoted;
+    for (char** a = argv; *a; a++) quoted.push_back(quote_arg(*a));
+    std::vector<const char*> args;
+    for (const std::string& q : quoted) args.push_back(q.c_str());
+    args.push_back(nullptr);
+    _execv(argv[0], args.data());
+}
 
 bool plat_spawn(const std::string& command, const std::string& dir, bool window) {
     auto widen = [](const std::string& s) {
