@@ -203,6 +203,22 @@ static bool lag_on() {
     }();
     return env >= 0 ? env != 0 : g_lag_on;
 }
+
+// Draw-sync wait. The wait at a token read keeps the token's promise: the game may write what the
+// GPU has read by then. A game that sends one token at the end of a frame and only takes the time
+// from it makes no use of the promise. It works on the next frame while the GPU draws, writes only
+// what that frame does not read, and waits for a draw-done before it sends the next one, as the
+// hardware makes it. Such a game can turn the wait off (gx::set_draw_sync_wait): the read returns
+// the same value at the same instruction, so replays stay exact, and the draw-done still waits.
+static bool g_token_wait = true;
+void gx::set_draw_sync_wait(bool on) { g_token_wait = on; }
+static bool token_wait_on() {
+    static const int env = [] {
+        const char* e = getenv("GCN_GX_TOKEN_WAIT");
+        return e ? atoi(e) : -1;
+    }();
+    return env >= 0 ? env != 0 : g_token_wait;
+}
 static constexpr size_t kFeMaxBytes = 8u << 20;
 // Latency. Every queue between the guest and the display fills when the stage after it is
 // the slow one, and what the viewer sees is then as many frames late as the queues hold.
@@ -356,6 +372,10 @@ static void fe_wait_until(uint64_t at, gx::Stall kind = gx::Stall::Token) {
     gx::StallTimer stall(kind);
     std::unique_lock<std::mutex> lk(g_fe_mutex);
     guest_wait(lk, [at] { return g_fe_done >= at; });
+}
+
+void gx::wait_draw_sync() {
+    if (fe_threaded() && g_token_at) fe_wait_until(g_token_at);
 }
 
 // A draw-sync token is how a game learns that the GPU has got past a point in the
@@ -834,7 +854,7 @@ uint16_t pe_read16(uint32_t off) {
             return g_tok_frame;
         }
         if (lag_on() && g_tok_reads_since_issue > kLagSpin) g_tok_spun++;
-        fe_wait_until(g_token_at);
+        if (token_wait_on()) fe_wait_until(g_token_at);
         return g_pe_token;
     }
     return g_pe_regs[(off & 0x3F) >> 1];

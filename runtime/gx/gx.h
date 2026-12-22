@@ -96,6 +96,16 @@ struct StallTimer {
 // GCN_GX_TOKEN_LAG=0 or 1 overrides the game.
 void set_draw_sync_lag(bool on);
 
+// Whether a draw-sync token read waits until the front end has got as far as the token (fifo.cpp,
+// "draw-sync wait"). On unless a game turns it off: one that reads the token of a whole frame and
+// reuses nothing on the strength of it, since it waits for a draw-done before the next frame, need
+// not stand still while the front end decodes the frame. The value read is the same either way.
+// GCN_GX_TOKEN_WAIT=0 or 1 overrides the game.
+void set_draw_sync_wait(bool on);
+// Waits until the front end has got as far as the latest token, for a hook of a game that has the
+// wait off, before it writes what the frame may still read.
+void wait_draw_sync();
+
 // Texture copies a game's CPU reads. An EFB copy is made on the GPU and never reaches RAM,
 // which is all a game drawing with it needs; one that copies the frame out and then moves
 // or reads the bytes with the CPU -- to find what is under a crosshair from ids drawn into

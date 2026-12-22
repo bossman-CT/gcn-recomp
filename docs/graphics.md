@@ -31,8 +31,14 @@ Four threads share a frame, besides the renderer's:
   has nearly always passed, so the read does not wait; a game that reads one over and over
   without issuing another is waiting for the GPU to free something, and after eight reads
   gets the latest. Both are functions of what the guest did, so replays stay exact.
-  `GCN_GX_TOKEN_EAGER=1` waits at every token as before; `GCN_GX_TOKEN_LAG=0` or `1`
-  overrides the game. `GCN_STALLS=1` prints how long each thread waits on the others.
+  A game that sends one token at the end of a frame, reuses nothing because of it and waits for
+  a draw-done before it sends the next frame can turn the wait off instead
+  (`gx::set_draw_sync_wait`): the read returns the same value at once, and the front end decodes
+  the frame while the game works on the next one, as the GPU does.
+  A hook of such a game that writes memory the frame may still read calls `gx::wait_draw_sync()`
+  first. `GCN_GX_TOKEN_EAGER=1` waits at every token as before; `GCN_GX_TOKEN_LAG=0` or `1` and
+  `GCN_GX_TOKEN_WAIT=0` or `1` override the game. `GCN_STALLS=1` prints how long each thread
+  waits on the others.
 - **The front end** (`gx/fifo.cpp`) runs `gx::process` on the queue: register loads,
   vertex decoding, pixel-state snapshots, textures. Vertex arrays and textures are read when
   it reaches the draw, as the hardware reads them.
