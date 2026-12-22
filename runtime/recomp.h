@@ -155,24 +155,40 @@ void mmio_write8(uint32_t a, uint8_t v);
 #define LIKELY(x) GCN_LIKELY(x)
 #define UNLIKELY(x) GCN_UNLIKELY(x)
 
+/* Nearly every access is to cached RAM (0x80000000 up), so that is the one test made at each
+   of them, and the offset it leaves is the place in the reservation. Everything else -- the
+   uncached mirror, the locked cache, the hardware registers, physical addresses and a page
+   table's window -- is worked out in one place out of line (runtime/mem.cpp); a store looks
+   for the write-gather pipe first. */
+#define GCN_CACHED(a) ((uint32_t)((a) - 0x80000000u) < 0x10000000u)
+#define GCN_CACHED_HOST(a) (GCN_MEM + (uint32_t)((a) - 0x80000000u))
+uint32_t gcn_ld32_other(uint32_t a);
+uint32_t gcn_ld16_other(uint32_t a);
+uint32_t gcn_ld8_other(uint32_t a);
+uint64_t gcn_ld64_other(uint32_t a);
+void gcn_st32_other(uint32_t a, uint32_t v);
+void gcn_st16_other(uint32_t a, uint32_t v);
+void gcn_st8_other(uint32_t a, uint32_t v);
+void gcn_st64_other(uint32_t a, uint64_t v);
+
 static inline uint32_t LD32(uint32_t a) {
-    if (UNLIKELY(IS_MMIO(a))) return mmio_read32(a);
-    uint32_t v; memcpy(&v, HOST(a), 4); return GCN_BSWAP32(v);
+    if (UNLIKELY(!GCN_CACHED(a))) return gcn_ld32_other(a);
+    uint32_t v; memcpy(&v, GCN_CACHED_HOST(a), 4); return GCN_BSWAP32(v);
 }
 static inline uint32_t LD16(uint32_t a) {
-    if (UNLIKELY(IS_MMIO(a))) return mmio_read16(a);
-    uint16_t v; memcpy(&v, HOST(a), 2); return GCN_BSWAP16(v);
+    if (UNLIKELY(!GCN_CACHED(a))) return gcn_ld16_other(a);
+    uint16_t v; memcpy(&v, GCN_CACHED_HOST(a), 2); return GCN_BSWAP16(v);
 }
 static inline uint32_t LDS16(uint32_t a) { return (uint32_t)(int32_t)(int16_t)LD16(a); }
 static inline uint32_t LD8(uint32_t a) {
-    if (UNLIKELY(IS_MMIO(a))) return mmio_read8(a);
-    return *HOST(a);
+    if (UNLIKELY(!GCN_CACHED(a))) return gcn_ld8_other(a);
+    return *GCN_CACHED_HOST(a);
 }
 static inline uint32_t LD32BR(uint32_t a) { return GCN_BSWAP32(LD32(a)); }
 static inline uint32_t LD16BR(uint32_t a) { return GCN_BSWAP16((uint16_t)LD16(a)); }
 static inline uint64_t LD64(uint32_t a) {
-    if (UNLIKELY(IS_MMIO(a))) return ((uint64_t)mmio_read32(a) << 32) | mmio_read32(a + 4);
-    uint64_t v; memcpy(&v, HOST(a), 8); return GCN_BSWAP64(v);
+    if (UNLIKELY(!GCN_CACHED(a))) return gcn_ld64_other(a);
+    uint64_t v; memcpy(&v, GCN_CACHED_HOST(a), 8); return GCN_BSWAP64(v);
 }
 /* The write-gather pipe. A game's CPU-skinning loops can store every vertex they produce
    through it, and taking each of those stores through mmio_write32's register decode was a
@@ -219,22 +235,22 @@ static inline int gp_store8(uint32_t a, uint32_t v) {
 }
 
 static inline void ST32(uint32_t a, uint32_t v) {
-    if (UNLIKELY(IS_MMIO(a))) { if (gp_store32(a, v)) return; mmio_write32(a, v); return; }
-    v = GCN_BSWAP32(v); memcpy(HOST_W(a), &v, 4);
+    if (UNLIKELY(!GCN_CACHED(a))) { if (!gp_store32(a, v)) gcn_st32_other(a, v); return; }
+    v = GCN_BSWAP32(v); memcpy(GCN_CACHED_HOST(a), &v, 4);
 }
 static inline void ST16(uint32_t a, uint32_t v) {
-    if (UNLIKELY(IS_MMIO(a))) { if (gp_store16(a, v)) return; mmio_write16(a, (uint16_t)v); return; }
-    uint16_t h = GCN_BSWAP16((uint16_t)v); memcpy(HOST_W(a), &h, 2);
+    if (UNLIKELY(!GCN_CACHED(a))) { if (!gp_store16(a, v)) gcn_st16_other(a, v); return; }
+    uint16_t h = GCN_BSWAP16((uint16_t)v); memcpy(GCN_CACHED_HOST(a), &h, 2);
 }
 static inline void ST8(uint32_t a, uint32_t v) {
-    if (UNLIKELY(IS_MMIO(a))) { if (gp_store8(a, v)) return; mmio_write8(a, (uint8_t)v); return; }
-    *HOST_W(a) = (uint8_t)v;
+    if (UNLIKELY(!GCN_CACHED(a))) { if (!gp_store8(a, v)) gcn_st8_other(a, v); return; }
+    *GCN_CACHED_HOST(a) = (uint8_t)v;
 }
 static inline void ST32BR(uint32_t a, uint32_t v) { ST32(a, GCN_BSWAP32(v)); }
 static inline void ST16BR(uint32_t a, uint32_t v) { ST16(a, GCN_BSWAP16((uint16_t)v)); }
 static inline void ST64(uint32_t a, uint64_t v) {
-    if (UNLIKELY(IS_MMIO(a))) { mmio_write32(a, (uint32_t)(v >> 32)); mmio_write32(a + 4, (uint32_t)v); return; }
-    v = GCN_BSWAP64(v); memcpy(HOST_W(a), &v, 8);
+    if (UNLIKELY(!GCN_CACHED(a))) { gcn_st64_other(a, v); return; }
+    v = GCN_BSWAP64(v); memcpy(GCN_CACHED_HOST(a), &v, 8);
 }
 static inline double LDF32(uint32_t a) {
     uint32_t v = LD32(a); float f; memcpy(&f, &v, 4); return (double)f;
