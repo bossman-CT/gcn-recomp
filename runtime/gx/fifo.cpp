@@ -68,6 +68,8 @@ void cp_init() {}
 
 static gx::GuestFrameHook g_guest_frame_hook;
 void gx::set_guest_frame_hook(GuestFrameHook hook) { g_guest_frame_hook = hook; }
+static std::atomic<gx::GuestFrameHook> g_frame_hold;
+void gx::set_frame_hold(GuestFrameHook hold) { g_frame_hold = hold; }
 
 // GCN_RAM_DUMP_AT=<frame>,... writes the guest RAM at the end of each of those submitted
 // frames (the count scripted input keys on) to GCN_RAM_DUMP_DIR (default .) as
@@ -435,6 +437,7 @@ static void skim_sync(gx::SkimSync kind, uint32_t value, std::vector<uint8_t>&) 
         // frame's work is done.
         settings::guest_frame(gx::g_frames_submitted.load());
         if (g_guest_frame_hook) g_guest_frame_hook(gx::g_frames_submitted.load());
+        if (const auto hold = g_frame_hold.load()) hold(gx::g_frames_submitted.load());
         guest_pause_gate();
         break;
     }

@@ -470,6 +470,7 @@ function(gcn_add_game)
   list(REMOVE_ITEM CORE_SOURCES
     ${RT}/main.cpp ${RT}/input_map.cpp ${RT}/input_ports.cpp ${RT}/ffb.cpp ${RT}/audio.cpp ${RT}/audio_sdl.cpp ${RT}/png.cpp ${RT}/record.cpp
     ${RT}/overlay.cpp ${RT}/overlay_pages.cpp ${RT}/perf_overlay.cpp ${RT}/controls_page.cpp ${RT}/save_data_page.cpp
+    ${RT}/present.cpp
     ${RT}/mods_page.cpp
     ${RT}/gx/render_gl.cpp ${RT}/gx/gl_load.cpp ${RT}/gx/shadergen.cpp)
   list(APPEND CORE_SOURCES ${RT}/audio_stub.cpp ${RT}/input_ports_stub.cpp)

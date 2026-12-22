@@ -12,6 +12,10 @@
 //              to the host's swap of it returning: the front end, the transform, the
 //              renderer and the swap call.
 //   swap       the swap call alone, part of the above.
+//   gpu        from the guest's frame end to the GPU getting past the swap (a timestamp query
+//              after it): what the driver had queued before the frame is in it.
+//   shown      from the guest's frame end to the refresh that the display took it at, where
+//              the system says so (present.cpp's Direct).
 //   vblank     from the guest's frame end to the first vertical blank of the compositor after
 //              the swap returned: the soonest the frame can be on screen where a compositor
 //              takes it (Windows' DWM; there only). The scanout follows.
@@ -56,7 +60,7 @@ std::atomic<uint32_t> g_last_frame{0};
 std::atomic<int64_t> g_last_swapped{0};
 std::atomic<int64_t> g_frame_end[256];
 std::mutex g_mutex;  // the stats: the age is the guest's, the rest the host's
-Stat g_age, g_loop, g_frame, g_swap, g_vblank;
+Stat g_age, g_loop, g_frame, g_swap, g_gpu, g_shown, g_vblank;
 int64_t g_second_start;
 
 }  // namespace
@@ -88,6 +92,15 @@ void frame_end(uint32_t frame) {
     g_frame_end[frame & 255].store(now_ns(), std::memory_order_relaxed);
 }
 
+static void since_end(Stat& s, uint32_t frame, int64_t ns) {
+    const int64_t end = g_frame_end[frame & 255].load(std::memory_order_relaxed);
+    if (!end || ns < end) return;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    s.add((ns - end) / 1e6);
+}
+void gpu_past(uint32_t frame, int64_t ns) { since_end(g_gpu, frame, ns); }
+void shown(uint32_t frame, int64_t ns) { since_end(g_shown, frame, ns); }
+
 void last_presented(uint32_t* frame, int64_t* swapped_ns) {
     *swapped_ns = g_last_swapped.load(std::memory_order_acquire);
     *frame = g_last_frame.load(std::memory_order_acquire);
@@ -114,9 +127,12 @@ void presented(uint32_t frame, double swap_ms, int64_t swapped_ns) {
     g_loop.print("loop");
     g_frame.print("frame");
     g_swap.print("swap");
+    g_gpu.print("gpu");
+    g_shown.print("shown");
     g_vblank.print("vblank");
+    if (g_shown.n) fprintf(stderr, "  (%u shown)", g_shown.n);
     fprintf(stderr, "\n");
-    g_age = g_loop = g_frame = g_swap = g_vblank = Stat{};
+    g_age = g_loop = g_frame = g_swap = g_gpu = g_shown = g_vblank = Stat{};
     g_second_start = t;
 }
 

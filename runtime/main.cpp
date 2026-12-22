@@ -13,6 +13,7 @@
 #include "telemetry.h"
 #include "record.h"
 #include "overlay.h"
+#include "present.h"
 #include "settings.h"
 #include "netplay.h"
 #include "mods.h"
@@ -557,9 +558,10 @@ int main(int argc, char** argv) {
         int dw, dh;
         SDL_GL_GetDrawableSize(win, &dw, &dh);
         gx::render_set_window_size(dw, dh);
+        present::begin(win, dw, dh);
         auto b = gx::take_batch(4);
         if (!b) {
-            if (overlay::redraw(dw, dh)) SDL_GL_SwapWindow(win);  // the menu, over a paused game
+            if (overlay::redraw(dw, dh)) present::swap(win);  // the menu, over a paused game
             continue;
         }
         // GCN_STEREOLOG=1: what the game's stereo hook (vr_game.h) would have a headset
@@ -583,7 +585,7 @@ int main(int argc, char** argv) {
             eye_frames++;
             if (gx::g_dump_dir && gx::g_dump_every && eye_frames % gx::g_dump_every == 0) eye_dump(eye_frames);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, g_eye_fbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, present::framebuffer());
             glBlitFramebuffer(0, 0, kEyeW, kEyeH, 0, 0, dw, dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         } else if (theater_stereo_m > 0.0f &&
                    (!vr::game_hooks().wants_panel_pair || vr::game_hooks().wants_panel_pair(*b))) {
@@ -598,17 +600,17 @@ int main(int argc, char** argv) {
                 gx::render_set_panel_band(d.panel_band);
                 return d.units_per_metre;
             }();
-            presented = gx::render_execute_stereo_pair(*b, 0, 0, theater_stereo_m * u, 3.2f * u);
+            presented = gx::render_execute_stereo_pair(*b, present::framebuffer(), present::framebuffer(), theater_stereo_m * u, 3.2f * u);
         } else {
             presented = gx::render_execute(*b);
         }
         if (presented) {
             // macOS (GL on Metal) only presents correctly with the window framebuffer bound.
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, present::framebuffer());
             if (record::active()) {
                 int rw, rh;
                 SDL_GL_GetDrawableSize(win, &rw, &rh);
-                record::frame(0, rw, rh);
+                record::frame(present::framebuffer(), rw, rh);
             }
             overlay::draw(dw, dh);  // after the recording, which leaves the menu out
             // Unpaced (--fast, or --fast-forward until its replay ends), only every 8th frame
@@ -619,13 +621,15 @@ int main(int argc, char** argv) {
             static uint32_t unpaced_frames = 0;
             if (clock_scale() > 0 || ++unpaced_frames % 8 == 0) {
                 const auto swap_start = std::chrono::steady_clock::now();
-                SDL_GL_SwapWindow(win);
+                const bool shown = present::swap(win);
                 const auto swapped = std::chrono::steady_clock::now();
                 const int64_t swapped_ns =
                     std::chrono::duration_cast<std::chrono::nanoseconds>(swapped.time_since_epoch()).count();
-                latency::presented(gx::present_count(),
-                                   std::chrono::duration<double, std::milli>(swapped - swap_start).count(), swapped_ns);
+                if (shown)
+                    latency::presented(gx::present_count(),
+                                       std::chrono::duration<double, std::milli>(swapped - swap_start).count(), swapped_ns);
             }
+            present::frame_done(gx::present_count());
             frames++;
             auto now = std::chrono::steady_clock::now();
             double secs = std::chrono::duration<double>(now - t0).count();
@@ -639,6 +643,7 @@ int main(int argc, char** argv) {
         }
     }
     quit_note("the main loop ended");
+    present::shutdown();
     overlay::shutdown();
     record::finish();
     netplay::shutdown();

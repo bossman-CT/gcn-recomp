@@ -756,7 +756,11 @@ by replay:
 - **loop:** how often the host refreshed the controllers.
 - **frame:** from the guest's frame end (its copy to the display) to the host's swap of
   that frame returning.
-- **swap:** the swap call alone.
+- **swap:** the swap call alone, with what the present option below adds to it.
+- **gpu:** from the frame end to the GPU getting past the swap, by a timestamp query after it.
+  What the driver had queued before the frame is in it. Desktop GL only.
+- **shown:** from the frame end to the refresh that the display took the frame at. Only the
+  `Direct` option below knows it. The number of such frames in the second follows the line.
 - **vblank:** from the frame end to the compositor's first vertical blank after the swap
   returned: the soonest the frame can be on screen. Windows' DWM only
   (`plat_compositor_timing`).
@@ -774,8 +778,32 @@ a borderless fullscreen one) gets one frame a refresh. When frames come as fast 
 display refreshes, the swap blocks for a refresh behind the frame before it: `swap` near a
 refresh, and `frame` near two. Asking the compositor to flush after each swap
 (`DwmFlush`), to keep that line empty, was tried. Where the compositor ran at another rate
-than the frames, it collapsed the frame rate, so it is not done. A present that never
-queues needs a swap chain the app controls (DXGI's flip model, with a waitable object).
+than the frames, it collapsed the frame rate, so it is not done.
+
+**Ways round the queue.** `graphics.frame_queue` (Developer/Tools, Frame queue;
+`runtime/present.cpp`) picks how a frame is handed over. All of them show only frames that the
+game made, in order:
+
+- **Driver:** the swap call alone. The default.
+- **Wait:** waits after each swap until the GPU has done it. At the end of each frame it holds the
+  guest until the frame before is through (25 ms at most), so the guest reads the controller
+  later. This can cost frame rate where the guest and the renderer need to work side by side.
+- **Direct:** Windows. A DXGI flip-model swap chain in a child window. The renderer draws into a
+  texture, and `WGL_NV_DX_interop2` hands it to D3D11. A new frame takes the place of one that
+  still waits, so nothing blocks. Without the extension, or after an error, the driver's swap is
+  used, and a `[present]` line on stderr says so.
+
+Look for a frame limit in the graphics driver first. A driver that lets through fewer frames than
+the guest makes (players set it a little under the refresh, for variable refresh) fills every queue
+between the guest and the display, not only its own. The signs are a `loop` that is a little longer
+than the guest's frame, a long `swap`, and the same rate with every option. `Direct` does not help
+then, since the frames wait before the swap. `Wait` does help, since it holds the guest itself. To
+leave out the present after a swap that blocked was tried too. It did not empty the queues, so it
+is not an option.
+
+Compare them at a frame rate near the display's: below it, no queue forms. A hidden window queues
+as well, so `--hidden` replays with `GCN_LATENCYLOG=1` show the queue. What only a visible window
+shows: how the compositor treats each (a borderless window, variable refresh), tearing and judder.
 
 ## The clock
 

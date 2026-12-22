@@ -334,5 +334,8 @@ extern std::atomic<uint32_t> g_frames_submitted;
 // from a static initializer in its SOURCES; one hook.
 using GuestFrameHook = void (*)(uint32_t frame);
 void set_guest_frame_hook(GuestFrameHook hook);
+// The frontend's: called there after the game's hook, and may hold the guest thread for a moment,
+// before the next frame reads the controllers (present.cpp). Null for none. Any thread sets it.
+void set_frame_hold(GuestFrameHook hold);
 
 }  // namespace gx

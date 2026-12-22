@@ -1,6 +1,7 @@
 // The in-game menu: input, pausing, drawing. See overlay.h; the generic pages are in
 // overlay_pages.cpp, the entries they show in settings.h and menu.h.
 #include "overlay.h"
+#include "present.h"
 #include "menu.h"
 #include "settings.h"
 #include "runtime.h"
@@ -759,10 +760,10 @@ static void capture_frozen(int w, int h) {
     }
     const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
     glDisable(GL_SCISSOR_TEST);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, present::framebuffer());
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_frozen_fbo);
     glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, present::framebuffer());
     if (scissor) glEnable(GL_SCISSOR_TEST);
     g_have_frozen = true;
 }
@@ -779,7 +780,7 @@ static void show_frozen(GLuint fbo, int w, int h) {
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, present::framebuffer());
     if (scissor) glEnable(GL_SCISSOR_TEST);
 }
 
@@ -801,7 +802,7 @@ static void shot_step(int w, int h) {
         glBindTexture(GL_TEXTURE_2D, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, present::framebuffer());
         fw = w;
         fh = h;
     }
@@ -811,7 +812,7 @@ static void shot_step(int w, int h) {
     std::vector<uint8_t> px((size_t)w * h * 4), flip(px.size());
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, present::framebuffer());
     const size_t stride = (size_t)w * 4;
     for (int y = 0; y < h; y++) memcpy(&flip[(size_t)y * stride], &px[(size_t)(h - 1 - y) * stride], stride);
     for (size_t i = 3; i < flip.size(); i += 4) flip[i] = 255;
@@ -870,7 +871,7 @@ static void dump_window(int w, int h) {
     static const bool on = [] { const char* v = getenv("GCN_DUMP_WINDOW"); return v && atoi(v); }();
     if (!on || !gx::g_dump_dir || !gx::render_last_dumped() || w <= 0 || h <= 0) return;
     std::vector<uint8_t> px((size_t)w * h * 4), flip(px.size());
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, present::framebuffer());
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     const size_t stride = (size_t)w * 4;
@@ -881,7 +882,7 @@ static void dump_window(int w, int h) {
     write_png(path, flip.data(), w, h);
 }
 
-// One ImGui frame into framebuffer 0, if anything is to be shown.
+// One ImGui frame into the window's framebuffer, if anything is to be shown.
 static void render(int w, int h) {
     const char* game_hint = nullptr;
     if (!g_open)
@@ -917,7 +918,7 @@ static void render(int w, int h) {
     if (banner) draw_netplay_banner();
     if (perf_on) perf::draw(scale);
     ImGui::Render();
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, present::framebuffer());
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     shot_step(w, h);
 }
@@ -993,7 +994,7 @@ bool redraw(int w, int h) {
     frame_common();
     // Not while the game runs: a frame shown again between the game's own would judder.
     if (!g_open && !netplay::holding()) return false;
-    show_frozen(0, w, h);
+    show_frozen(present::framebuffer(), w, h);
     render(w, h);
     return true;
 }
