@@ -110,7 +110,8 @@ thing, since a draw's layout either carries normals or does not.
 loading `g_mem`: compiled without strict aliasing, it had to reload the pointer after every
 store. That made 6% of the guest thread's time in a heavy room and under 1% in a
 particle-bound cutscene. `mem_init` stops with a message if the address is taken. Other
-platforms keep the variable.
+platforms keep the variable, but the generated code declares it const (`GCN_GENERATED_CODE`):
+`mem_init` sets it once, before any guest code runs, so a store does not make it load again.
 
 ## Shader cache
 

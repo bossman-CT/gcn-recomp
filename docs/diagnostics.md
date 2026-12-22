@@ -674,6 +674,51 @@ doubles: `ninja gcn_psq_test` in a game's build folder, then run `gcn_psq_test`,
 prints the checks made and fails on any difference. Run it after any change to these
 helpers, and compare the guest-state hash (above) of a long replay before and after too.
 
+### Guest registers in locals
+
+The translation keeps the guest's registers in the CPU struct. Each instruction then loads its
+operands and stores its result, and a guest store makes the compiler load them all again,
+because the code is compiled without strict aliasing. With `GUEST_REGISTERS_LOCAL` in
+`gcn_add_game()`, `recomp/regs.py` rewrites each function on C locals:
+
+- The function loads at its entry the registers it can read before it writes them.
+- Before a call, a return, a clock poll that is due, or a patch, it stores the registers that
+  may have changed.
+- After it, the function loads the registers that it can still read.
+
+So all code that reads the struct finds the values that it found before. Two cases need care:
+
+- **Page faults.** A page fault delivered to the guest in the middle of a function sees the
+  registers of the last store. Do not use the option for a game that maps memory through page
+  tables.
+- **Diagnostics.** A report made in the middle of a function (`GCN_WATCH_ADDR`, a crash dump,
+  the profiler) also shows the registers of the last store. `LR` and the call stack are right,
+  because each call stores them. For exact registers, build without the option.
+
+`tests/regs_test.py <C compiler> [functions] [seed]` makes random functions from real
+translations, compiles both forms, and compares the struct, the memory and every call. It
+needs no game. Run it after any change to `regs.py` or to the statements `ppc.py` makes, with
+several seeds. `regs.py` reads those statements as text: a macro that writes a register without
+naming it as a target must become one that returns the value.
+
+### Guest loads and stores
+
+A load or a store makes one compare, which finds cached RAM through `0x80000000`
+(`GCN_CACHED`). All other addresses go to `runtime/mem.cpp`: the hardware registers, the gather
+pipe, the uncached mirror, the locked cache and the page-table window. A store tests for the
+gather pipe first, because display lists are written through it.
+
+### Multiply-adds: inline is not faster
+
+The x86-64 baseline has no fused multiply-add, so `fma()` is a call into the C library for each
+lane, and a profile shows that library near the top. An inline form was tried: a multiply and an
+add in double, which round once when both factors are single-precision values, with a check that
+sends every other case to `fma()`. It was bit-exact, but two paired tests showed no gain, also
+with the check left out where the recompiler can prove the factors to be singles. The
+probable cause: the library uses the processor's own instruction when there is one, and the
+inline form makes the code larger. Compiling for a processor that has the instruction would save
+the call; that is not tried.
+
 ## Input latency
 
 From a press on the controller to the frame that shows it there are three shares, and
