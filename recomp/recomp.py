@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Static recompiler: GameCube main.dol -> C.
 
-Usage: recomp.py <main.dol> <dtk symbols.txt> <outdir> <tables dir>
+Usage: recomp.py <main.dol> <dtk symbols.txt> <outdir> <tables dir> [--local-registers]
+
+--local-registers keeps the guest registers in C locals inside each function (regs.py).
 
 The tables directory holds the per-game steering files: names.txt, hle.txt,
 patches.txt, special_calls.txt, idle.txt and steps.txt (any may be absent).
@@ -14,6 +16,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 from dol import Dol, load_symbols  # noqa: E402
 import ppc  # noqa: E402
+import regs  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FUNCS_PER_FILE = 150
@@ -200,6 +203,7 @@ def translate_reloc(pc, i, reloc):
 
 def main():
     dol_path, sym_path, outdir, tables = sys.argv[1:5]
+    local_registers = '--local-registers' in sys.argv[5:]
     dol = Dol(dol_path)
     modules = load_modules(dol_path + '.modules')
     rels, relocs = load_rels(dol_path)
@@ -408,28 +412,28 @@ def main():
         if a in patches:
             print(f'warning: steps.txt {a:08X} is also patched; the patch wins', file=sys.stderr)
 
-    def emit_body(f, out):
+    def body_of(f):
+        """The function's instructions (regs.Ins), in order."""
         in_range = lambda t: f.addr <= t < f.end
         jt_sorted = sorted(f.jt_targets)
-        last_uncond = False
+        body = []
         for pc in range(f.addr, f.end, 4):
             i = dol.read32(pc)
-            if pc in f.labels:
-                out.append(f'L_{pc:08X}:')
+
+            def add(kind, note='', **kw):
+                body.append(regs.Ins(pc, pc in f.labels, f'{pc:08X} {i:08X}{note}', kind, **kw))
             if pc in patches:
-                out.append(f'\t/* {pc:08X} {i:08X} PATCHED */ {patches[pc]}')
-                last_uncond = False
+                add('barrier', ' PATCHED', code=patches[pc])
                 continue
             if pc in steps:
-                out.append(f'\t/* {pc:08X} {i:08X} STEP */ {ppc.translate_step(pc, i, *steps[pc])}')
-                last_uncond = False
+                add('plain', ' STEP', code=ppc.translate_step(pc, i, *steps[pc]))
                 continue
             br = ppc.decode_branch(pc, i)
-            last_uncond = False
             if br is None and pc in relocs:
-                out.append(f'\t/* {pc:08X} {i:08X} RELOC */ {translate_reloc(pc, i, relocs[pc])}')
+                add('plain', ' RELOC', code=translate_reloc(pc, i, relocs[pc]))
                 continue
             if br is None:
+                ends = False
                 try:
                     code = ppc.translate(pc, i)
                 except ppc.Unimpl as e:
@@ -439,79 +443,73 @@ def main():
                     # rfi: an unconditional transfer to SRR0. See hle_rfi for the two
                     # idioms the SDK uses it for; either way this function is done.
                     code += ' RET();'
-                    last_uncond = True
+                    ends = True
                 if (i >> 26) == 31 and ((i >> 1) & 0x3FF) == 146:
                     code += ' IRQ_CHECK();'
                 if is_store(i):
                     code += f' WATCH_STORE(0x{pc:08X}u, {store_ea(i)});'
                 if is_load(i):
                     code = f'WATCH_LOAD(0x{pc:08X}u, {load_ea(i)}); ' + code
-                out.append(f'\t/* {pc:08X} {i:08X} */ {code}')
+                add('plain', code=code, ends=ends)
                 continue
 
             pre = (br.ctr_dec + ' ') if br.ctr_dec else ''
             cond = br.cond
-            s = pre
+            link = f'c->lr = 0x{pc + 4:08X}u;'
             if br.kind in ('b', 'bc'):
                 t = br.target
                 if br.link:
                     if t in special_calls:
                         # setjmp-style call site (OSSaveContext)
-                        call = (f'c->lr = 0x{pc + 4:08X}u; if (GCN_SETJMP(*hle_context_jmpbuf(c)) == 0) {cname(t)}(c);')
+                        call = f'{link} if (GCN_SETJMP(*hle_context_jmpbuf(c)) == 0) {cname(t)}(c);'
                     else:
                         call = emit_call(pc, t, True)
-                    if cond:
-                        s += f'if ({cond}) {{ {call} }} else c->lr = 0x{pc + 4:08X}u;'
-                    else:
-                        s += call
+                    add('branch', pre=pre, cond=cond, act=('call', call, True), other=link if cond else '')
                 elif in_range(t):
-                    irq = ('IDLE_CHECK(); ' if pc in idle_loops else 'IRQ_CHECK(); ') if t <= pc else ''
-                    if cond:
-                        s += f'if ({cond}) {{ {irq}goto L_{t:08X}; }}'
-                    else:
-                        s += f'{irq}goto L_{t:08X};'
-                        last_uncond = True
+                    irq = ('IDLE_CHECK();' if pc in idle_loops else 'IRQ_CHECK();') if t <= pc else ''
+                    add('branch', pre=pre, cond=cond, act=('goto', t, irq), ends=not cond)
                 else:
-                    call = emit_call(pc, t, False) + ' RET();'
-                    if cond:
-                        s += f'if ({cond}) {{ {call} }}'
-                    else:
-                        s += call
-                        last_uncond = True
+                    add('branch', pre=pre, cond=cond, act=('call', emit_call(pc, t, False), False), ends=not cond)
             elif br.kind == 'blr':
                 if br.link:
-                    s += f'{{ uint32_t t = c->lr; c->lr = 0x{pc + 4:08X}u; '
+                    s = pre + f'{{ uint32_t t = c->lr; {link} '
                     s += f'if ({cond}) call_indirect(c, t); }}' if cond else 'call_indirect(c, t); }'
-                elif cond:
-                    s += f'if ({cond}) RET();'
+                    add('barrier', code=s)
                 else:
-                    s += 'RET();'
-                    last_uncond = True
+                    add('branch', pre=pre, cond=cond, act=('ret',), ends=not cond)
             elif br.kind == 'bctr':
                 if br.link:
-                    body = f'{{ uint32_t t = c->ctr; c->lr = 0x{pc + 4:08X}u; call_indirect(c, t); }}'
+                    act = ('call', f'{{ uint32_t t = c->ctr; {link} call_indirect(c, t); }}', True)
                 else:
                     # A module's own labels are at canonical addresses; the game's ctr holds
                     # the address where it loaded the module.
                     target = ('modules_canon(c->ctr)' if in_module(f.addr) else
                               'rels_canon(c->ctr)' if in_rel(f.addr) else 'c->ctr')
                     if jt_sorted:
-                        cases = ' '.join(f'case 0x{t:08X}u: goto L_{t:08X};' for t in jt_sorted)
-                        body = (f'switch ({target}) {{ {cases} default: call_indirect(c, c->ctr); RET(); }}')
+                        act = ('switch', target, jt_sorted, 'call_indirect(c, c->ctr);')
                     else:
-                        body = 'call_indirect(c, c->ctr); RET();'
-                if cond:
-                    s += f'if ({cond}) {{ {body} }}'
-                else:
-                    s += body
-                    last_uncond = not br.link
-            out.append(f'\t/* {pc:08X} {i:08X} */ {s}')
-        if not last_uncond:
+                        act = ('call', 'call_indirect(c, c->ctr);', False)
+                add('branch', pre=pre, cond=cond, act=act, ends=not cond and not br.link)
+        if not body[-1].ends:
             if f.end in by_addr:
-                out.append(f'\t{cname(f.end)}(c); RET(); /* fallthrough */')
+                code = f'{cname(f.end)}(c); RET(); /* fallthrough */'
             else:
-                out.append(f'\tunimpl(c, 0x{f.end:08X}u, 0); /* fell off end */')
+                code = f'unimpl(c, 0x{f.end:08X}u, 0); /* fell off end */'
+            body.append(regs.Ins(f.end, False, None, 'barrier', code=code, ends=True))
             stats['fallthrough'] += 1
+        return body
+
+    def emit_body(f, out, enter):
+        body = body_of(f)
+        if local_registers:
+            head, lines = regs.localise(body, f.entries)
+            out += head + enter + lines
+            return
+        out += enter
+        for x in body:
+            if x.label:
+                out.append(f'L_{x.pc:08X}:')
+            out.append('\t' + (f'/* {x.note} */ ' if x.note else '') + regs.struct_text(x))
 
     # Emit files
     header = ['#pragma once', '#include "recomp.h"', '']
@@ -533,16 +531,15 @@ def main():
             out.append(f'/* {f.name}  size 0x{f.size:X} */')
             if multi:
                 out.append(f'static void body_{f.addr:08X}(CPU* c, uint32_t entry) {{')
-                out.append('\tENTER(entry);')
-                out.append('\tswitch (entry) {')
+                enter = ['\tENTER(entry);', '\tswitch (entry) {']
                 for e in f.entries:
-                    out.append(f'\tcase 0x{e:08X}u: goto L_{e:08X};')
-                out.append('\t}')
+                    enter.append(f'\tcase 0x{e:08X}u: goto L_{e:08X};')
+                enter.append('\t}')
                 f.labels.add(f.addr)
             else:
                 out.append(f'void {body_name}(CPU* c) {{')
-                out.append(f'\tENTER(0x{f.addr:08X}u);')
-            emit_body(f, out)
+                enter = [f'\tENTER(0x{f.addr:08X}u);']
+            emit_body(f, out, enter)
             out.append('}')
             if multi:
                 for e in f.entries:

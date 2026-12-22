@@ -250,6 +250,10 @@ static inline void STF32(uint32_t a, double d) {
 #define CMPS(a, b) ((uint8_t)(((a) < (b) ? 8 : (a) > (b) ? 4 : 2) | c->xer_so))
 #define CMPU(a, b) ((uint8_t)(((uint32_t)(a) < (uint32_t)(b) ? 8 : (uint32_t)(a) > (uint32_t)(b) ? 4 : 2) | c->xer_so))
 #define SET_CR0(v) (c->cr[0] = CMPS((int32_t)(v), 0))
+/* The same for a function whose registers are C locals (recomp/regs.py). */
+#define LOCAL_CMPS(a, b) ((uint8_t)(((a) < (b) ? 8 : (a) > (b) ? 4 : 2) | SO))
+#define LOCAL_CMPU(a, b) ((uint8_t)(((uint32_t)(a) < (uint32_t)(b) ? 8 : (uint32_t)(a) > (uint32_t)(b) ? 4 : 2) | SO))
+#define LOCAL_CR0(v) LOCAL_CMPS((int32_t)(v), 0)
 #define SET_OV(x) do { c->xer_ov = (uint8_t)(x); c->xer_so |= c->xer_ov; } while (0)
 #define ROTL(x, n) (((uint32_t)(x) << (n)) | ((uint32_t)(x) >> ((32 - (n)) & 31)))
 
@@ -416,7 +420,8 @@ void hle_stswi(CPU* c, uint32_t ea, int rs, int n);
 extern const float g_psq_dequant_scale[64];
 extern const float g_psq_quant_scale[64];
 /* The integer formats: the compiler may keep one copy per file. */
-static inline void psq_load_int(CPU* c, uint32_t ea, int frd, int w, uint32_t g) {
+typedef struct { double p0, p1; } PsqPair;
+static inline PsqPair psq_load_int(uint32_t ea, int w, uint32_t g) {
     const uint32_t type = (g >> 16) & 7;
     const float s = g_psq_dequant_scale[(g >> 24) & 63];
     float p0, p1 = 0.0f;
@@ -438,55 +443,65 @@ static inline void psq_load_int(CPU* c, uint32_t ea, int frd, int w, uint32_t g)
         if (!w) p1 = (float)(int16_t)LD16(ea + 2) * s;
         break;
     }
-    c->f[frd].d = (double)p0;
-    c->ps1[frd] = w ? 1.0 : (double)p1;
+    PsqPair q;
+    q.p0 = (double)p0;
+    q.p1 = w ? 1.0 : (double)p1;
+    return q;
 }
-/* The float formats inline at every site: the call cost more than the load. */
-static GCN_ALWAYS_INLINE void psq_load(CPU* c, uint32_t ea, int frd, int w, int gqr) {
-    const uint32_t g = c->gqr[gqr];
+/* The float formats inline at every site: the call cost more than the load. The pair form
+   takes the GQR's value and gives the values, for registers that are C locals. */
+static GCN_ALWAYS_INLINE PsqPair psq_load_pair(uint32_t ea, int w, uint32_t g) {
     if (LIKELY(((g >> 16) & 7) < 4)) {
-        c->f[frd].d = LDF32(ea);
-        c->ps1[frd] = w ? 1.0 : LDF32(ea + 4);
-        return;
+        PsqPair q;
+        q.p0 = LDF32(ea);
+        q.p1 = w ? 1.0 : LDF32(ea + 4);
+        return q;
     }
-    psq_load_int(c, ea, frd, w, g);
+    return psq_load_int(ea, w, g);
+}
+static GCN_ALWAYS_INLINE void psq_load(CPU* c, uint32_t ea, int frd, int w, int gqr) {
+    const PsqPair q = psq_load_pair(ea, w, c->gqr[gqr]);
+    c->f[frd].d = q.p0;
+    c->ps1[frd] = q.p1;
 }
 /* A scaled value clamped to [lo, hi] and truncated toward zero; NaN gives 0. */
 static inline int32_t psq_quant_clamp(float f, float lo, float hi) {
     if (UNLIKELY(f != f)) return 0;
     return (int32_t)(f < lo ? lo : (f > hi ? hi : f));
 }
-static inline void psq_store_int(CPU* c, uint32_t ea, int frs, int w, uint32_t g) {
+static inline void psq_store_int(uint32_t ea, double p0, double p1, int w, uint32_t g) {
     const uint32_t type = g & 7;
     const float s = g_psq_quant_scale[(g >> 8) & 63];
-    const float f0 = (float)c->f[frs].d * s;
+    const float f0 = (float)p0 * s;
     switch (type) {
     case 4:
         ST8(ea, (uint8_t)psq_quant_clamp(f0, 0.0f, 255.0f));
-        if (!w) ST8(ea + 1, (uint8_t)psq_quant_clamp((float)c->ps1[frs] * s, 0.0f, 255.0f));
+        if (!w) ST8(ea + 1, (uint8_t)psq_quant_clamp((float)p1 * s, 0.0f, 255.0f));
         break;
     case 5:
         ST16(ea, (uint16_t)psq_quant_clamp(f0, 0.0f, 65535.0f));
-        if (!w) ST16(ea + 2, (uint16_t)psq_quant_clamp((float)c->ps1[frs] * s, 0.0f, 65535.0f));
+        if (!w) ST16(ea + 2, (uint16_t)psq_quant_clamp((float)p1 * s, 0.0f, 65535.0f));
         break;
     case 6:
         ST8(ea, (uint8_t)psq_quant_clamp(f0, -128.0f, 127.0f));
-        if (!w) ST8(ea + 1, (uint8_t)psq_quant_clamp((float)c->ps1[frs] * s, -128.0f, 127.0f));
+        if (!w) ST8(ea + 1, (uint8_t)psq_quant_clamp((float)p1 * s, -128.0f, 127.0f));
         break;
     default:
         ST16(ea, (uint16_t)psq_quant_clamp(f0, -32768.0f, 32767.0f));
-        if (!w) ST16(ea + 2, (uint16_t)psq_quant_clamp((float)c->ps1[frs] * s, -32768.0f, 32767.0f));
+        if (!w) ST16(ea + 2, (uint16_t)psq_quant_clamp((float)p1 * s, -32768.0f, 32767.0f));
         break;
     }
 }
-static GCN_ALWAYS_INLINE void psq_store(CPU* c, uint32_t ea, int frs, int w, int gqr) {
-    const uint32_t g = c->gqr[gqr];
+static GCN_ALWAYS_INLINE void psq_store_pair(uint32_t ea, double p0, double p1, int w, uint32_t g) {
     if (LIKELY((g & 7) < 4)) {
-        STF32(ea, c->f[frs].d);
-        if (!w) STF32(ea + 4, c->ps1[frs]);
+        STF32(ea, p0);
+        if (!w) STF32(ea + 4, p1);
         return;
     }
-    psq_store_int(c, ea, frs, w, g);
+    psq_store_int(ea, p0, p1, w, g);
+}
+static GCN_ALWAYS_INLINE void psq_store(CPU* c, uint32_t ea, int frs, int w, int gqr) {
+    psq_store_pair(ea, c->f[frs].d, c->ps1[frs], w, c->gqr[gqr]);
 }
 jmp_buf* hle_context_jmpbuf(CPU* c);
 
@@ -499,7 +514,8 @@ jmp_buf* hle_context_jmpbuf(CPU* c);
 extern volatile uint64_t g_vcount;
 extern volatile uint64_t g_vlimit;
 void irq_poll(CPU* c);
-#define IRQ_CHECK() do { if (UNLIKELY(++g_vcount >= g_vlimit)) irq_poll(c); } while (0)
+#define IRQ_DUE() UNLIKELY(++g_vcount >= g_vlimit)
+#define IRQ_CHECK() do { if (IRQ_DUE()) irq_poll(c); } while (0)
 /* The OS idle spin (tables/idle.txt): nothing will change until the next event, so the
    runtime may skip guest time forward to it, and sleep the host meanwhile. */
 void idle_hint(CPU* c);
