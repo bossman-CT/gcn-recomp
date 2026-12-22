@@ -218,9 +218,21 @@ static uint64_t hash_bytes(const uint8_t* p, size_t n, uint64_t seed) {
     return h;
 }
 
+// PROTOTYPE, for measuring: GCN_TEX_PALMEMO=1 keeps each indexed texture's palette hash for as
+// long as the contents of the palette's 512-byte line (a whole CI8 palette) are the same, rather
+// than making it again, entry by entry, at every draw. The hash and so the picture are the same.
+static uint64_t g_tlut_id[sizeof(g_tlut_mem) / 512];  // the contents of each line
+static bool palmemo() {
+    static const bool on = getenv("GCN_TEX_PALMEMO") != nullptr;
+    return on;
+}
+
 void tlut_load(uint32_t src_addr, uint32_t tmem_off, uint32_t bytes) {
     if (tmem_off + bytes > sizeof(g_tlut_mem)) bytes = sizeof(g_tlut_mem) - tmem_off;
     memcpy(g_tlut_mem + tmem_off, phys_ptr(src_addr), bytes);
+    if (palmemo() && bytes)
+        for (uint32_t l = tmem_off / 512; l <= (tmem_off + bytes - 1) / 512; l++)
+            g_tlut_id[l] = hash_bytes(g_tlut_mem + l * 512, 512, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +259,8 @@ struct CacheEntry {
     uint64_t used[4];          // palette indices the texels reference (CI4, CI8)
     uint32_t rewritten;        // the frame the texels last changed, and how many times running
     uint32_t rewrites;         // they have done so within kFilmFrames of the time before
+    uint64_t memo_id;          // PROTOTYPE: the palette line pal_memo was made from (0: none)
+    uint64_t pal_memo;
     std::vector<Variant> variants;
 };
 constexpr uint32_t kFilmFrames = 8;
@@ -460,12 +474,16 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
             drop_variants(e);
             e.hash = hsh;
             if (indexed) scan_used_indices(src, total, p.fmt, e.used);
+            e.memo_id = 0;
         }
     }
 
     // The palette, as far as these texels can see it.
     uint64_t pal_hash = 0;
-    if (indexed) {
+    const uint64_t line = indexed && p.fmt != TF_CI14X2 && palmemo() ? g_tlut_id[tlut_off / 512] : 0;
+    if (line && line == e.memo_id) {
+        pal_hash = e.pal_memo;
+    } else if (indexed) {
         if (p.fmt == TF_CI14X2) {
             pal_hash = hash_bytes(pal, tlut_entries * 2, 0);
         } else {
@@ -473,6 +491,8 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
                 if (e.used[i >> 6] & (1ull << (i & 63))) pal_hash = hash_bytes(pal + i * 2, 2, pal_hash ^ i);
         }
     }
+    e.memo_id = line;
+    e.pal_memo = pal_hash;
     // A film's frames are not dumped: texels the game writes again and again, a few frames
     // apart. There are thousands, and each would be a file.
     auto dump = [&e](const std::shared_ptr<TexData>& t) {
