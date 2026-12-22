@@ -180,7 +180,8 @@ frame (`menu::labels`): each is a line of text in a box, placed by its centre in
 picture's pixels, with its text height in those pixels too, so that it stays on what the
 game drew there at any window size and aspect (`gx::render_shown_picture` says where the
 picture is; a frame shown wide narrows a label toward the middle as it does the game's
-centred 2D draws); and a yes/no question (`menu::ask`), which opens the menu window in its
+centred 2D draws, unless its `pin` is an edge: then it stays at the left or right edge of the whole
+shown picture); and a yes/no question (`menu::ask`), which opens the menu window in its
 place with the game paused and its pad at rest, as the menu does, even with "Let the game
 keep the controller" on. Yes (A, Enter, a click) runs the game's function; No, B, Esc,
 Start and Back close it. A page of the menu can ask with the same call while it draws: the
