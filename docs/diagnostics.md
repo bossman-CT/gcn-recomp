@@ -953,7 +953,8 @@ until every worker has left. What the worker's pipe sends to the guest's FIFO is
 worker redirects into memory (a display list) lands in its own memory, and
 `guest_worker_copy_out(w, addr, len)` copies a range of it (in the host block, say) into main
 memory. `guest_worker_diff(w, fn, user)` reports the runs of RAM in which the worker differs
-from main RAM, as `mem_journal_end_undone` reports a journal's. Any other hardware access (the
+from main RAM, as `mem_journal_end_undone` reports a journal's, and `guest_worker_read()` reads
+its RAM: a byte it wrote back to its old value shows no difference. Any other hardware access (the
 command processor's registers, any other device) does nothing and is counted
 (`guest_worker_unsupported(w, &first)`), as is setting the time base, the decrementer or the
 page table: its work is then to be thrown away and done again on

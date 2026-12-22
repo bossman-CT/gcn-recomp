@@ -174,6 +174,8 @@ void guest_worker_leave(GuestWorker* w);
 void guest_worker_copy_out(GuestWorker* w, uint32_t addr, uint32_t len);
 // What its pipe sent to the guest's FIFO since it entered, in order, for the frontend to send on.
 const std::vector<uint8_t>& guest_worker_pipe(GuestWorker* w);
+// RAM as the worker has it, after it has left.
+void guest_worker_read(GuestWorker* w, uint32_t addr, void* out, uint32_t len);
 // Hardware accesses it could not do since it entered (nonzero: its results are not to be
 // used), and the first one's address.
 uint64_t guest_worker_unsupported(GuestWorker* w, uint32_t* first);
