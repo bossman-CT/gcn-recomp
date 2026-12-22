@@ -1,6 +1,7 @@
 // DVD Interface: command execution against the ISO image, incl. audio stream commands.
 #include "../runtime.h"
 #include "../platform.h"
+#include "../mods.h"
 
 static PlatFile* g_iso;
 static uint32_t g_disr, g_dicvr, g_cmd[3], g_dimar, g_dilen, g_dicr, g_diimm, g_dicfg;
@@ -17,7 +18,7 @@ static bool g_busy;
 static uint32_t g_ciso_block;             // 0 for a plain .iso
 static std::vector<int32_t> g_ciso_map;   // disc block -> stored block, -1 if absent
 
-bool iso_read(uint64_t offset, void* dst, uint32_t len) {
+static bool disc_read(uint64_t offset, void* dst, uint32_t len) {
     if (!g_ciso_block) return plat_read_at(g_iso, offset, dst, len);
     uint8_t* p = (uint8_t*)dst;
     while (len) {
@@ -34,7 +35,13 @@ bool iso_read(uint64_t offset, void* dst, uint32_t len) {
     return true;
 }
 
+// The disc as the game sees it: the image, with the files of the mods that are on.
+bool iso_read(uint64_t offset, void* dst, uint32_t len) {
+    return mods::active() ? mods::read(offset, dst, len, disc_read) : disc_read(offset, dst, len);
+}
+
 void di_init(const char* iso_path) {
+    if (g_iso) return;  // mods::start opened it
     g_iso = plat_open_read(iso_path);
     if (!g_iso) fatal("cannot open disc image %s", iso_path);
     uint8_t hdr[0x8000];

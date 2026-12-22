@@ -146,6 +146,9 @@ static std::vector<std::string> changed_settings() {
         if (s->overridden()) line += "  (command line)";
         out.push_back(line);
     }
+    for (const settings::Text* t : settings::texts())
+        if (!t->get().empty())
+            out.push_back(std::string(t->key()) + " = " + t->get() + (t->overridden() ? "  (command line)" : ""));
     std::sort(out.begin(), out.end());
     return out;
 }

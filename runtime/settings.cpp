@@ -49,6 +49,8 @@ struct Access {
     static void set_overridden(Setting& s, bool on) { s.overridden_ = on; }
     static void set_value_quiet(Setting& s, double v) { s.value_.store(v, std::memory_order_relaxed); }
     static std::string& file_text(Setting& s) { return s.file_text_; }
+    static std::string& file_text(Text& t) { return t.file_text_; }
+    static void set_text(Text& t, const std::string& v, bool overridden) { t.value_ = v; t.overridden_ = overridden; }
 };
 
 uint32_t next_order() {
@@ -169,6 +171,27 @@ Typed<int>& choice(const char* key, const char* path, const char* label, std::in
     return choice(key, path, label, std::vector<const char*>(names), def);
 }
 
+static std::vector<Text*>& text_registry() { static auto* v = new std::vector<Text*>; return *v; }
+const std::vector<Text*>& texts() { return text_registry(); }
+static Text* find_text(const std::string& key) {
+    for (Text* t : text_registry())
+        if (key == t->key()) return t;
+    return nullptr;
+}
+Text& text(const char* key, const char* help) {
+    if (g_frozen) fatal("settings: %s was made after the settings were loaded", key);
+    if (find(key) || find_text(key)) fatal("settings: %s is registered twice", key);
+    auto* t = new Text(key, help);
+    text_registry().push_back(t);
+    return *t;
+}
+void Text::set(const std::string& v) {
+    overridden_ = false;
+    if (v == value_) return;
+    value_ = v;
+    g_dirty = true;
+}
+
 const std::vector<Setting*>& all() { return registry(); }
 
 Setting* find(const char* key) {
@@ -223,6 +246,7 @@ int list(FILE* out) {
         fprintf(out, "\n    %s: %s\n", s->path(), s->label());
         if (s->help_text()) fprintf(out, "    %s\n", s->help_text());
     }
+    for (const Text* t : text_registry()) fprintf(out, "%s = (text, empty)\n    %s\n", t->key(), t->help_text());
     return 0;
 }
 
@@ -245,7 +269,7 @@ void load() {
     FILE* f = fopen(path_ref().c_str(), "rb");
     g_first_start = !f && !g_no_first_start && !first_start_fns().empty();
     if (f) {
-        char line[1024];
+        char line[8192];  // a Text can be long
         int n = 0;
         while (fgets(line, sizeof line, f)) {
             n++;
@@ -261,7 +285,10 @@ void load() {
             if (key == "version") continue;  // 1: nothing to migrate yet
             Setting* s = find(key.c_str());
             double v;
-            if (!s) {
+            if (Text* t = s ? nullptr : find_text(key)) {
+                Access::set_text(*t, unquote(value), false);
+                Access::file_text(*t) = value;
+            } else if (!s) {
                 unknown_lines().emplace_back(key, value);
             } else if (s->parse(unquote(value).c_str(), v)) {
                 Access::set_value_quiet(*s, clamp_for(*s, v));
@@ -294,6 +321,10 @@ void no_first_start() { g_no_first_start = true; }
 bool set_override(const char* key, const char* text) {
     Setting* s = find(key);
     double v;
+    if (Text* t = s ? nullptr : find_text(key)) {
+        Access::set_text(*t, unquote(text), true);
+        return true;
+    }
     if (!s) {
         fprintf(stderr, "[settings] there is no setting %s (--list-settings lists them)\n", key);
         return false;
@@ -325,6 +356,11 @@ bool save() {
         std::string& kept = Access::file_text(*s);
         if (!s->overridden()) kept = s->is_default() ? std::string() : s->text();
         if (!kept.empty()) fprintf(f, "%s = %s\n", s->key(), kept.c_str());
+    }
+    for (Text* t : text_registry()) {
+        std::string& kept = Access::file_text(*t);
+        if (!t->overridden()) kept = t->get();
+        if (!kept.empty()) fprintf(f, "%s = %s\n", t->key(), kept.c_str());
     }
     if (!unknown_lines().empty()) {
         fprintf(f, "\n# Not known to this build, kept as they were:\n");

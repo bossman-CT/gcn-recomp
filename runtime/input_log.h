@@ -20,6 +20,7 @@
 #include "hw/pad.h"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // Start recording into `dir` (created). `memcard_path` is copied in as the snapshot when
 // it exists. Returns false, and records nothing, if the directory cannot be made. The run's
@@ -31,6 +32,10 @@ bool input_log_start(const std::string& dir, const std::string& memcard_path, lo
 // and `memcard_out` receives that path; the frontend points the EXI card at it before
 // boot. Returns false if there is no inputs.txt.
 bool input_replay_load(const std::string& dir, std::string& memcard_out);
+
+// The mods a replay's log was recorded with (mods.h): their folders in order, and the digest of
+// their files, which is 0 for a run without mods. False when no replay is loaded.
+bool input_replay_mods(std::vector<std::string>& folders, uint64_t& digest);
 
 // Marks where the run ended: the log's last line is otherwise the last *change*, and a
 // replay would hand control back to the live pad there, which can be well before the end.
