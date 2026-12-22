@@ -4,6 +4,7 @@
 //     mods/<folder>/files/<disc path>   a file of the disc, replaced as a whole
 //     mods/<folder>/files/<disc path>/  what is in a packed file, in the way the game's project
 //                                       gives (mods_pack.h); without that, refused
+//     mods/<folder>/<name>/...          for a folder that the game's project has a use for (mods_pack.h)
 //     mods/<folder>/textures/...        pictures in place of the game's (gx/texture_pack.h)
 //
 // mods/ is looked for beside the executable and in the working directory, once, by start(). The

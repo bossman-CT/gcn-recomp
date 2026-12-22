@@ -10,6 +10,9 @@
 // can then take `files/<path of the pack>/<entry>`, put it in the pack, and refuse what the game
 // has no room for, before the game starts.
 //
+// A maker can also have a folder of its own beside `files`, for what is not in the form of a file of
+// the disc. Every file in it is a change too, with kNoFile as the disc's file.
+//
 // No state but the maker, and nothing of the runtime, so that a test can run a maker on its own.
 #pragma once
 #include "mods_file.h"
@@ -17,10 +20,13 @@
 
 namespace mods {
 
-// One file of a mod, whose path starts with that of a file of the disc.
+constexpr size_t kNoFile = (size_t)-1;
+
+// One file of a mod: one whose path starts with that of a file of the disc, or one of the maker's
+// own folder.
 struct Change {
     int mod;             // the mod's place in the order: a later one wins
-    size_t file;         // the disc's file, in Work::disc
+    size_t file;         // the disc's file, in Work::disc, or kNoFile
     std::string inside;  // the rest of the path, "" for a file that replaces the whole
     uint32_t size;       // of the mod's file, 1 or more
     std::string rel;     // the path as the mod has it
@@ -37,6 +43,7 @@ struct Part {
 struct Made {
     size_t file;
     std::vector<Part> parts;
+    std::vector<size_t> also;  // the changes that the bytes in memory were made from
 };
 
 struct Work {
@@ -59,13 +66,15 @@ struct Work {
     std::vector<Note> refused;  // not used, or not in one place: why
     std::vector<Note> warned;   // used, but the game may have no room for it
     std::vector<Lost> lost;
+    std::vector<Note> noted;    // used, and something that the mod's author should know
 };
 
 using Maker = void (*)(Work&);
 void make_whole_files(Work& w);
-// From a static initializer of the game's project.
-void set_maker(Maker m);
+// From a static initializer of the game's project. `folder` is the name of the maker's own folder.
+void set_maker(Maker m, const char* folder = nullptr);
 Maker maker();
+const char* maker_folder();  // or null
 
 // The disc's file that `rel` names, or whose path is the start of it: its place in `disc`, with
 // the rest of the path in `inside`. -1 if there is none. Letter case does not count.

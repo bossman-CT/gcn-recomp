@@ -114,13 +114,14 @@ static void test_paths_on_disc() {
 static void test_whole_files() {
     std::vector<DiscFile> f;
     CHECK(read_file_table(table(), f));
-    const std::vector<Change> changes = {{0, 0, "", 5, "a"}, {0, 1, "3.bin", 6, "dir/b/3.bin"}, {1, 0, "", 7, "a"}, {1, 3, "", 8, "d"}};
+    const std::vector<Change> changes = {{0, 0, "", 5, "a"}, {0, 1, "3.bin", 6, "dir/b/3.bin"}, {1, 0, "", 7, "a"}, {1, 3, "", 8, "d"},
+                                         {1, kNoFile, "", 9, "own/x"}};
     Work w{f, changes, {}, {}, {}, {}, {}, {}};
     make_whole_files(w);
-    CHECK(maker() == make_whole_files);
+    CHECK(maker() == make_whole_files && !maker_folder());
     CHECK(w.made.size() == 2 && w.made[0].file == 0 && w.made[0].parts[0].of == 2 && made_size(w, w.made[0]) == 7);
     CHECK(w.lost.size() == 1 && w.lost[0].change == 0 && w.lost[0].to == 2 && w.lost[0].place == "a");
-    CHECK(w.refused.size() == 1 && w.refused[0].change == 1 && w.warned.empty());
+    CHECK(w.refused.size() == 2 && w.refused[0].change == 1 && w.refused[1].change == 4 && w.warned.empty());
     CHECK(made_size(w, {0, {{Part::kDisc, 0, 0, 10, {}}, {Part::kBytes, 0, 0, 2, {1, 2}}, {Part::kMod, 3, 1, 7, {}}}}) == 19);
     CHECK(!made_size(w, {0, {{Part::kDisc, 0, 1, 10, {}}}}) && !made_size(w, {0, {{Part::kMod, 9, 0, 1, {}}}}));
     CHECK(!made_size(w, {0, {{Part::kDisc, 0, 0xFFFFFFFF, 2, {}}}}) && !made_size(w, {0, {}}));

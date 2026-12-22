@@ -13,6 +13,7 @@ without mods.
     mods/<folder>/mod.txt            name (required), version, author, description, game
     mods/<folder>/files/<disc path>  replaces that file of the disc
     mods/<folder>/files/<disc path>/<entry>   replaces an entry of a packed file (see below)
+    mods/<folder>/<name>/...         a folder that only the game's project knows (see below)
     mods/<folder>/textures/...       replaces textures, by the names of a texture pack
 
 `mods/` is looked for beside the executable, then in the working directory. `mods.enabled` in
@@ -52,6 +53,13 @@ project can give it a maker from a static initializer (`mods::set_maker`, `runti
   pack with one changed entry needs little memory.
 - It can also refuse a change, say that a change lost to another, or give a warning. The log and the Mods
   page show all three. A warning is for data that the game may have no room for.
+
+- It can note something for the mod's author, for data that is used. The log and the page show it.
+
+A maker can have a folder of its own in a mod, beside `files` (the second argument of `set_maker`). Its files
+have no place on the disc: each one is a change with `kNoFile`, and the maker decides what it changes. When the
+maker makes bytes in memory from a mod's file, it names that change in `Made::also`. Then the loader knows that
+the mod is in use. The digest covers these bytes as it covers all parts.
 
 Without a maker, `make_whole_files` is used: a file replaces the disc's file, the later mod wins, and a path
 that goes on after a file is refused.

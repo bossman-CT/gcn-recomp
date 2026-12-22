@@ -6,14 +6,19 @@
 namespace mods {
 
 static Maker g_maker;  // set before main, so it must need no initializer of its own
-void set_maker(Maker m) { g_maker = m; }
+static const char* g_folder;
+void set_maker(Maker m, const char* folder) {
+    g_maker = m;
+    g_folder = folder;
+}
+const char* maker_folder() { return g_folder; }
 Maker maker() { return g_maker ? g_maker : make_whole_files; }
 
 void make_whole_files(Work& w) {
     std::map<size_t, size_t> last;  // the disc's file, and the change that has it
     for (size_t i = 0; i < w.changes.size(); i++) {
         const Change& c = w.changes[i];
-        if (!c.inside.empty()) {
+        if (!c.inside.empty() || c.file == kNoFile) {
             w.refused.push_back({i, "the disc has no file with this path"});
             continue;
         }

@@ -92,7 +92,7 @@ void draw_row(const std::string& folder, const mods::Mod* m, int at, std::vector
 void draw_mods() {
     ImGui::TextWrapped("A mod replaces files of the game's disc, or the pictures that the game draws. To add one, put its folder in the folder named mods "
                        "beside the game, and start the game again. Use mods only from people "
-                       "you trust, and do not share a mod made from the game's own files.");
+                       "you trust. A mod that is made from the game's files or its text is for your own use only: you must not share it.");
     if (mods::all().empty() && mods::chosen().empty()) {
         ImGui::TextDisabled("There are no mods.");
         return;

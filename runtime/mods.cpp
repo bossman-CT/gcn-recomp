@@ -298,49 +298,55 @@ static void set_up(const char* iso_path) {
     std::map<const Mod*, int> lines, lost;
     for (size_t place = 0; place < g_running.size(); place++) {
         Mod& m = *find(g_running[place]);
-        const fs::path dir = m.dir / "files";
+        const char* const own = maker_folder();
         std::error_code ec;
-        if (!fs::exists(fs::symlink_status(dir, ec))) {
-            if (fs::exists(fs::symlink_status(m.dir / "textures", ec))) continue;
-            m.notes.push_back("It has no files folder and no textures folder.");
-            fprintf(stderr, "[mods] %s: it has no files folder and no textures folder, so it replaces nothing\n",
-                    m.folder.c_str());
-            continue;
-        }
-        if (!is_own_place(dir) || !fs::is_directory(dir, ec)) {
-            refuse(m, "files", "it is not a plain folder", lines[&m]);
-            continue;
-        }
-        std::vector<Found> found;
-        std::vector<Refused> refused;
-        list_files(dir, found, refused);
-        for (const Refused& r : refused) refuse(m, r.rel, r.why, lines[&m]);
-        std::set<std::string> mine;
-        for (const Found& f : found) {
-            std::string inside;
-            const long file = on_disc.find(f.rel, inside);
-            const char* why = nullptr;
-            ModFile opened;
-            if (is_code(f.rel) || (file >= 0 && is_code(files[file].path))) why = "it is the game's code, which a mod cannot replace";
-            else if (file < 0) why = "the disc has no file with this path";
-            else if (!f.size) why = "it is empty";
-            else if (f.size > kMaxFile) why = "it is larger than 1 GB";
-            else if (!mine.insert(lower(f.rel)).second) why = "the mod has this path twice";
-            else if (!open_file(f, !inside.empty(), opened)) why = "it cannot be read";
-            if (why) {
-                drop(opened);
-                refuse(m, f.rel, why, lines[&m]);
+        bool any = fs::exists(fs::symlink_status(m.dir / "textures", ec));
+        for (const char* const folder : {"files", own}) {
+            if (!folder) continue;
+            const bool of_disc = folder != own;
+            const std::string prefix = of_disc ? "" : std::string(folder) + "/";
+            const fs::path dir = m.dir / folder;
+            if (!fs::exists(fs::symlink_status(dir, ec))) continue;
+            any = true;
+            if (!is_own_place(dir) || !fs::is_directory(dir, ec)) {
+                refuse(m, folder, "it is not a plain folder", lines[&m]);
                 continue;
             }
-            changes.push_back({(int)place, (size_t)file, inside, (uint32_t)f.size, f.rel});
-            g_files.push_back(std::move(opened));
+            std::vector<Found> found;
+            std::vector<Refused> refused;
+            list_files(dir, found, refused);
+            for (const Refused& r : refused) refuse(m, prefix + r.rel, r.why, lines[&m]);
+            std::set<std::string> mine;
+            for (const Found& f : found) {
+                std::string inside;
+                const long file = of_disc ? on_disc.find(f.rel, inside) : -1;
+                const char* why = nullptr;
+                ModFile opened;
+                if (of_disc && (is_code(f.rel) || (file >= 0 && is_code(files[file].path)))) why = "it is the game's code, which a mod cannot replace";
+                else if (of_disc && file < 0) why = "the disc has no file with this path";
+                else if (!f.size) why = "it is empty";
+                else if (f.size > kMaxFile) why = "it is larger than 1 GB";
+                else if (!mine.insert(lower(f.rel)).second) why = "the mod has this path twice";
+                else if (!open_file(f, !of_disc || !inside.empty(), opened)) why = "it cannot be read";
+                if (why) {
+                    drop(opened);
+                    refuse(m, prefix + f.rel, why, lines[&m]);
+                    continue;
+                }
+                changes.push_back({(int)place, of_disc ? (size_t)file : kNoFile, inside, (uint32_t)f.size, prefix + f.rel});
+                g_files.push_back(std::move(opened));
+            }
         }
+        if (any) continue;
+        const std::string names = own ? std::string("files, textures or ") + own : "files or textures";
+        m.notes.push_back("It has no folder named " + names + ".");
+        fprintf(stderr, "[mods] %s: it has no folder named %s, so it replaces nothing\n", m.folder.c_str(), names.c_str());
     }
 
     Work w{files, changes,
            [&](size_t file, uint32_t in, void* dst, uint32_t n) { return iso_read((uint64_t)files[file].offset + in, dst, n); },
            [&](size_t change, uint32_t in, void* dst, uint32_t n) { return read_mod_file(g_files[change], in, dst, n); },
-           {}, {}, {}, {}};
+           {}, {}, {}, {}, {}};
     if (!changes.empty()) maker()(w);
     const auto mod_of = [&](size_t change) -> Mod& { return *find(g_running[changes[change].mod]); };
     for (const Work::Note& n : w.refused) refuse(mod_of(n.change), changes[n.change].rel, n.text, lines[&mod_of(n.change)]);
@@ -369,6 +375,7 @@ static void set_up(const char* iso_path) {
         size_t first = changes.size();
         for (const Part& p : made.parts)
             if (p.from == Part::kMod) first = std::min(first, p.of);
+        for (const size_t c : made.also) first = std::min(first, c);
         if (first == changes.size()) continue;  // nothing of a mod in it
         uint64_t h = 0;
         const char* why = nullptr;
@@ -384,6 +391,7 @@ static void set_up(const char* iso_path) {
         set_file_table_entry(fst, d.entry, (uint32_t)start, (uint32_t)size);
         Piece piece{start, (uint32_t)size, {}, d.path};
         uint32_t in = 0;
+        for (const size_t c : made.also) used[c] = true;
         for (Part& p : made.parts) {
             if (p.from == Part::kMod) used[p.of] = true;
             const uint32_t n = p.size;
@@ -410,6 +418,19 @@ static void set_up(const char* iso_path) {
                     n.text.c_str());
         } else if (k == kMaxLines + 1) {
             m.warnings.push_back("There are more warnings like these.");
+        }
+    }
+    std::map<const Mod*, int> notes;
+    for (const Work::Note& n : w.noted) {
+        Mod& m = mod_of(n.change);
+        if (!used[n.change]) continue;
+        const std::string note = printable(changes[n.change].rel) + ": " + n.text;
+        if (const int k = ++notes[&m]; k <= kMaxLines) {
+            m.notes.push_back(note + ".");
+            fprintf(stderr, "[mods] %s: note: %s\n", m.folder.c_str(), note.c_str());
+        } else if (k == kMaxLines + 1) {
+            m.notes.push_back("There are more notes like these.");
+            fprintf(stderr, "[mods] %s: more notes; only the first %d are listed\n", m.folder.c_str(), kMaxLines);
         }
     }
     if (g_pieces.empty()) return;
