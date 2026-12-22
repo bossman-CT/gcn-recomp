@@ -65,6 +65,10 @@ void draw_row(const std::string& folder, const mods::Mod* m, int at, std::vector
             ImGui::TextDisabled("In use now: %d %s", m->used, m->used == 1 ? "file" : "files");
         if (m->textures >= 0) draw_textures(texpack::mod_textures((size_t)m->textures));
         for (const std::string& n : m->notes) ImGui::TextWrapped("%s", n.c_str());
+        if (!m->warnings.empty()) {
+            bad_text("The game can stop with this mod: the loader cannot check if these files fit in its memory.");
+            for (const std::string& n : m->warnings) ImGui::TextWrapped("%s", n.c_str());
+        }
     }
     ImGui::TableNextColumn();
     if (at >= 0) {

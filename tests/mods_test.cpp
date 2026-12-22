@@ -1,7 +1,8 @@
 // What the mod loader reads from a player's folder, and what it refuses (runtime/mods_file.h):
 // descriptions, the list of mods, the disc's file table, paths that try to leave the folder, and
-// links, made here in a folder of the test's own. Random damage must never crash it.
-#include "mods_file.h"
+// links, made here in a folder of the test's own. Random damage must never crash it. Then what the
+// maker that knows no formats answers (runtime/mods_pack.h).
+#include "mods_pack.h"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -98,6 +99,33 @@ static void test_table() {
     printf("200000 damaged file tables, %d still a table\n", still);
 }
 
+static void test_paths_on_disc() {
+    std::vector<DiscFile> f;
+    CHECK(read_file_table(table(), f));
+    const DiscPaths paths(f);
+    std::string in;
+    CHECK(paths.find("a", in) == 0 && in.empty());
+    CHECK(paths.find("DIR/Sub/C", in) == 2 && in.empty());
+    CHECK(paths.find("dir/B/12/My File.bin", in) == 1 && in == "12/My File.bin");
+    CHECK(paths.find("A/1", in) == 0 && in == "1");
+    for (const char* s : {"", "dir", "dir/sub", "dir/sub/x", "b", "ab", "x/a"}) CHECK(paths.find(s, in) == -1);
+}
+
+static void test_whole_files() {
+    std::vector<DiscFile> f;
+    CHECK(read_file_table(table(), f));
+    const std::vector<Change> changes = {{0, 0, "", 5, "a"}, {0, 1, "3.bin", 6, "dir/b/3.bin"}, {1, 0, "", 7, "a"}, {1, 3, "", 8, "d"}};
+    Work w{f, changes, {}, {}, {}, {}, {}, {}};
+    make_whole_files(w);
+    CHECK(maker() == make_whole_files);
+    CHECK(w.made.size() == 2 && w.made[0].file == 0 && w.made[0].parts[0].of == 2 && made_size(w, w.made[0]) == 7);
+    CHECK(w.lost.size() == 1 && w.lost[0].change == 0 && w.lost[0].to == 2 && w.lost[0].place == "a");
+    CHECK(w.refused.size() == 1 && w.refused[0].change == 1 && w.warned.empty());
+    CHECK(made_size(w, {0, {{Part::kDisc, 0, 0, 10, {}}, {Part::kBytes, 0, 0, 2, {1, 2}}, {Part::kMod, 3, 1, 7, {}}}}) == 19);
+    CHECK(!made_size(w, {0, {{Part::kDisc, 0, 1, 10, {}}}}) && !made_size(w, {0, {{Part::kMod, 9, 0, 1, {}}}}));
+    CHECK(!made_size(w, {0, {{Part::kDisc, 0, 0xFFFFFFFF, 2, {}}}}) && !made_size(w, {0, {}}));
+}
+
 static void test_folder(const fs::path& root) {
     const fs::path mod = root / "mod";
     write(root / "outside" / "secret.bin", "secret");
@@ -141,6 +169,8 @@ int main() {
     test_list();
     test_paths();
     test_table();
+    test_paths_on_disc();
+    test_whole_files();
     std::error_code ec;
     const fs::path root = fs::absolute("mods_test_folder");
     fs::remove_all(root, ec);  // removes a link, not what it points to

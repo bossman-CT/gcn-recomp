@@ -1,6 +1,7 @@
 // Mods: which are on, and the files the game reads from them. See mods.h.
 #include "mods.h"
 #include "gx/texture_pack.h"
+#include "mods_pack.h"
 #include "input_log.h"
 #include "platform.h"
 #include "runtime.h"
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 
 namespace fs = std::filesystem;
 
@@ -27,15 +29,35 @@ static std::vector<std::string> g_running;
 // The replaced files
 // ---------------------------------------------------------------------------
 
+// A mod's file. Opened at the start and kept: one that changes later would part the run from its
+// digest. A small one that goes into a pack is in memory instead, since a mod can have thousands.
+struct ModFile {
+    PlatFile* file = nullptr;
+    std::vector<uint8_t> bytes;
+    uint32_t size = 0;
+};
+static bool read_mod_file(const ModFile& f, uint64_t at, void* dst, uint32_t n) {
+    if (at + n > f.size) return false;
+    if (f.file) return plat_read_at(f.file, at, dst, n);
+    memcpy(dst, f.bytes.data() + at, n);
+    return true;
+}
+
+struct Span {
+    uint32_t in = 0;  // where it is in the file that the game sees
+    Part part;
+};
 struct Piece {
     uint64_t start = 0;  // its offset on the disc the game sees
     uint32_t size = 0;
-    PlatFile* file = nullptr;
+    std::vector<Span> spans;  // by `in`, with no space between them
     std::string path;
 };
 static bool g_active;
-static std::vector<Piece> g_pieces;  // by start
-static uint64_t g_first;             // the lowest start: everything below is the disc's
+static std::vector<Piece> g_pieces;    // by start
+static std::vector<ModFile> g_files;   // by change (mods_pack.h)
+static std::vector<DiscFile> g_disc;
+static uint64_t g_first;               // the lowest start: everything below is the disc's
 static std::vector<uint8_t> g_fst;
 static uint64_t g_fst_off;
 static uint64_t g_digest;
@@ -43,24 +65,40 @@ static uint64_t g_digest;
 bool active() { return g_active; }
 uint64_t digest() { return g_digest; }
 
-// Any thread: nothing here changes once start() is done.
-static void read_piece(uint64_t offset, uint8_t* p, uint32_t len) {
+using DiscRead = bool (*)(uint64_t, void*, uint32_t);
+
+// Any thread: nothing here changes once start() is done. False only if the disc cannot be read.
+static bool read_piece(uint64_t offset, uint8_t* p, uint32_t len, DiscRead disc) {
     auto it = std::upper_bound(g_pieces.begin(), g_pieces.end(), offset,
                                [](uint64_t o, const Piece& x) { return o < x.start; });
     memset(p, 0, len);  // past a file's end: the game rounds a read up to 32 bytes
-    if (it == g_pieces.begin()) return;
+    if (it == g_pieces.begin()) return true;
     const Piece& f = *--it;
-    const uint64_t in = offset - f.start;
-    if (in >= f.size) return;
-    const uint32_t n = (uint32_t)std::min<uint64_t>(len, f.size - in);
-    if (plat_read_at(f.file, in, p, n)) return;
-    memset(p, 0, len);
-    static std::atomic<bool> said{false};
-    if (!said.exchange(true))
-        fprintf(stderr, "[mods] %s can no longer be read; the game gets zeros for it\n", f.path.c_str());
+    uint64_t in = offset - f.start;
+    if (in >= f.size) return true;
+    len = (uint32_t)std::min<uint64_t>(len, f.size - in);
+    auto s = std::upper_bound(f.spans.begin(), f.spans.end(), in, [](uint64_t o, const Span& x) { return o < x.in; });
+    for (--s; len; ++s) {
+        const Part& part = s->part;
+        const uint32_t skip = (uint32_t)(in - s->in), n = std::min(len, part.size - skip);
+        if (part.from == Part::kBytes) {
+            memcpy(p, part.bytes.data() + skip, n);
+        } else if (part.from == Part::kDisc) {
+            if (!disc((uint64_t)g_disc[part.of].offset + part.at + skip, p, n)) return false;
+        } else if (!read_mod_file(g_files[part.of], (uint64_t)part.at + skip, p, n)) {
+            memset(p, 0, n);
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                fprintf(stderr, "[mods] %s can no longer be read; the game gets zeros for it\n", f.path.c_str());
+        }
+        in += n;
+        p += n;
+        len -= n;
+    }
+    return true;
 }
 
-bool read(uint64_t offset, void* dst, uint32_t len, bool (*disc)(uint64_t, void*, uint32_t)) {
+bool read(uint64_t offset, void* dst, uint32_t len, DiscRead disc) {
     uint8_t* p = (uint8_t*)dst;
     while (len) {
         uint32_t n = len;
@@ -70,7 +108,7 @@ bool read(uint64_t offset, void* dst, uint32_t len, bool (*disc)(uint64_t, void*
             auto next = std::upper_bound(g_pieces.begin(), g_pieces.end(), offset,
                                          [](uint64_t o, const Piece& x) { return o < x.start; });
             if (next != g_pieces.end()) upto(next->start);
-            read_piece(offset, p, n);
+            if (!read_piece(offset, p, n, disc)) return false;
         } else if (offset >= g_fst_off && offset < fst_end) {
             upto(fst_end);
             memcpy(p, g_fst.data() + (offset - g_fst_off), n);
@@ -168,12 +206,8 @@ static Mod* find(const std::string& folder) {
 // one, whichever is further. A file's offset has 32 bits in the table.
 constexpr uint64_t kDiscSize = 0x57058000, kAlign = 0x8000, kEnd = 0xFFFF8000;
 constexpr uint64_t kMaxFile = 1u << 30;  // the SDK keeps a length in a signed 32-bit number
-constexpr int kMaxLines = 20;            // of refusals, and of lost files, in the log for one mod
-
-struct Pick {
-    Mod* mod;
-    Found found;
-};
+constexpr uint32_t kSmall = 4u << 20;     // a file for a pack is read into memory up to this size
+constexpr int kMaxLines = 20;            // of refusals, of lost files and of warnings, in the log for one mod
 
 static void refuse(Mod& m, const std::string& rel, const std::string& why, int& lines) {
     const std::string note = printable(rel) + ": " + why;
@@ -186,14 +220,56 @@ static void refuse(Mod& m, const std::string& rel, const std::string& why, int& 
     }
 }
 
-static bool hash_file(PlatFile* f, uint64_t size, uint64_t& out) {
-    std::vector<uint8_t> buf((size_t)std::min<uint64_t>(size, 4u << 20));
+static bool open_file(const Found& found, bool in_pack, ModFile& out) {
+    out.file = plat_open_read_utf8(to_utf8(found.file));
+    std::error_code ec;
+    if (!out.file || fs::file_size(found.file, ec) != found.size || ec) return false;
+    out.size = (uint32_t)found.size;
+    if (!in_pack || out.size > kSmall) return true;
+    out.bytes.resize(out.size);
+    const bool ok = plat_read_at(out.file, 0, out.bytes.data(), out.size);
+    plat_close(out.file);
+    out.file = nullptr;
+    return ok;
+}
+static void drop(ModFile& f) {
+    if (f.file) plat_close(f.file);
+    f = {};
+}
+
+static bool hash_file(const ModFile& f, uint64_t& out) {
+    std::vector<uint8_t> buf(std::min(f.size, 4u << 20));
     out = 0;
-    for (uint64_t at = 0; at < size;) {
-        const uint32_t n = (uint32_t)std::min<uint64_t>(size - at, buf.size());
-        if (!plat_read_at(f, at, buf.data(), n)) return false;
+    for (uint32_t at = 0; at < f.size;) {
+        const uint32_t n = (uint32_t)std::min<size_t>(f.size - at, buf.size());
+        if (!read_mod_file(f, at, buf.data(), n)) return false;
         out = texpack::xxh64(buf.data(), n, out);
         at += n;
+    }
+    return true;
+}
+
+// The digest of a made file. That of one mod's file as a whole is the hash of its contents; of
+// other files, each part counts with where it is from, and only a mod's file is read for it.
+static bool hash_made(const Made& m, std::vector<uint64_t>& hashes, std::vector<bool>& hashed, size_t& bad, uint64_t& out) {
+    for (const Part& p : m.parts) {
+        if (p.from != Part::kMod || hashed[p.of]) continue;
+        bad = p.of;
+        if (!hash_file(g_files[p.of], hashes[p.of])) return false;
+        hashed[p.of] = true;
+    }
+    const Part& first = m.parts.front();
+    if (m.parts.size() == 1 && first.from == Part::kMod && !first.at && first.size == g_files[first.of].size) {
+        out = hashes[first.of];
+        return true;
+    }
+    out = 0;
+    for (const Part& p : m.parts) {
+        const std::string path = p.from == Part::kDisc ? lower(g_disc[p.of].path) : std::string();
+        const uint64_t v[4] = {(uint64_t)p.from, p.at, p.size, p.from == Part::kMod ? hashes[p.of] : path.size()};
+        out = texpack::xxh64(v, sizeof v, out);
+        out = texpack::xxh64(path.data(), path.size(), out);
+        out = texpack::xxh64(p.bytes.data(), p.bytes.size(), out);
     }
     return true;
 }
@@ -208,24 +284,20 @@ static void set_up(const char* iso_path) {
     if (!iso_read(0, hdr, sizeof hdr)) return;  // boot_load says so
     const uint32_t fst_off = be(0x424), fst_size = be(0x428);
     std::vector<uint8_t> fst;
-    std::vector<DiscFile> files;
+    std::vector<DiscFile>& files = g_disc;
     if (fst_size <= (64u << 20)) fst.resize(fst_size);
     if (fst.empty() || !iso_read(fst_off, fst.data(), fst_size) || !read_file_table(fst, files)) {
         fprintf(stderr, "[mods] no mod is used: the disc's file table cannot be read\n");
         return;
     }
-    std::map<std::string, size_t> on_disc;
+    const DiscPaths on_disc(files);
     uint64_t at = kDiscSize;
-    for (size_t i = 0; i < files.size(); i++) {
-        on_disc.emplace(lower(files[i].path), i);
-        at = std::max(at, (uint64_t)files[i].offset + files[i].size);
-    }
+    for (const DiscFile& f : files) at = std::max(at, (uint64_t)f.offset + f.size);
 
-    std::map<size_t, Pick> picks;  // by the disc file's index, so in the table's order
-    std::map<const Mod*, int> lost;
-    for (const std::string& folder : g_running) {
-        Mod& m = *find(folder);
-        int lines = 0;
+    std::vector<Change> changes;
+    std::map<const Mod*, int> lines, lost;
+    for (size_t place = 0; place < g_running.size(); place++) {
+        Mod& m = *find(g_running[place]);
         const fs::path dir = m.dir / "files";
         std::error_code ec;
         if (!fs::exists(fs::symlink_status(dir, ec))) {
@@ -236,66 +308,109 @@ static void set_up(const char* iso_path) {
             continue;
         }
         if (!is_own_place(dir) || !fs::is_directory(dir, ec)) {
-            refuse(m, "files", "it is not a plain folder", lines);
+            refuse(m, "files", "it is not a plain folder", lines[&m]);
             continue;
         }
         std::vector<Found> found;
         std::vector<Refused> refused;
         list_files(dir, found, refused);
-        for (const Refused& r : refused) refuse(m, r.rel, r.why, lines);
-        std::map<std::string, bool> mine;
-        for (Found& f : found) {
-            const auto it = on_disc.find(lower(f.rel));
-            if (is_code(f.rel)) refuse(m, f.rel, "it is the game's code, which a mod cannot replace", lines);
-            else if (it == on_disc.end()) refuse(m, f.rel, "the disc has no file with this path", lines);
-            else if (!f.size) refuse(m, f.rel, "it is empty", lines);
-            else if (f.size > kMaxFile) refuse(m, f.rel, "it is larger than 1 GB", lines);
-            else if (!mine.emplace(it->first, true).second) refuse(m, f.rel, "the mod has this path twice", lines);
-            else {
-                const auto [p, fresh] = picks.try_emplace(it->second, Pick{&m, f});
-                if (fresh) continue;
-                Mod& loser = *p->second.mod;
-                p->second = Pick{&m, f};
-                if (const int n = ++lost[&loser]; n <= kMaxLines) {
-                    loser.notes.push_back(files[it->second].path + ": " + m.about.name + " replaces it too, and wins.");
-                    fprintf(stderr, "[mods] %s: both %s and %s replace it; %s wins\n", files[it->second].path.c_str(),
-                            loser.folder.c_str(), m.folder.c_str(), m.folder.c_str());
-                } else if (n == kMaxLines + 1) {
-                    loser.notes.push_back("Later mods replace more of its files.");
-                    fprintf(stderr, "[mods] %s: later mods replace more of its files; only the first %d are listed\n",
-                            loser.folder.c_str(), kMaxLines);
-                }
+        for (const Refused& r : refused) refuse(m, r.rel, r.why, lines[&m]);
+        std::set<std::string> mine;
+        for (const Found& f : found) {
+            std::string inside;
+            const long file = on_disc.find(f.rel, inside);
+            const char* why = nullptr;
+            ModFile opened;
+            if (is_code(f.rel) || (file >= 0 && is_code(files[file].path))) why = "it is the game's code, which a mod cannot replace";
+            else if (file < 0) why = "the disc has no file with this path";
+            else if (!f.size) why = "it is empty";
+            else if (f.size > kMaxFile) why = "it is larger than 1 GB";
+            else if (!mine.insert(lower(f.rel)).second) why = "the mod has this path twice";
+            else if (!open_file(f, !inside.empty(), opened)) why = "it cannot be read";
+            if (why) {
+                drop(opened);
+                refuse(m, f.rel, why, lines[&m]);
+                continue;
             }
+            changes.push_back({(int)place, (size_t)file, inside, (uint32_t)f.size, f.rel});
+            g_files.push_back(std::move(opened));
+        }
+    }
+
+    Work w{files, changes,
+           [&](size_t file, uint32_t in, void* dst, uint32_t n) { return iso_read((uint64_t)files[file].offset + in, dst, n); },
+           [&](size_t change, uint32_t in, void* dst, uint32_t n) { return read_mod_file(g_files[change], in, dst, n); },
+           {}, {}, {}, {}};
+    if (!changes.empty()) maker()(w);
+    const auto mod_of = [&](size_t change) -> Mod& { return *find(g_running[changes[change].mod]); };
+    for (const Work::Note& n : w.refused) refuse(mod_of(n.change), changes[n.change].rel, n.text, lines[&mod_of(n.change)]);
+    std::set<std::pair<size_t, size_t>> told;  // a change can be in many packs, and lose in each
+    for (const Work::Lost& l : w.lost) {
+        if (!told.insert({l.change, l.to}).second) continue;
+        Mod &loser = mod_of(l.change), &winner = mod_of(l.to);
+        if (const int n = ++lost[&loser]; n <= kMaxLines) {
+            loser.notes.push_back(printable(l.place) + ": " + winner.about.name + " replaces it too, and wins.");
+            fprintf(stderr, "[mods] %s: both %s and %s replace it; %s wins\n", printable(l.place).c_str(),
+                    loser.folder.c_str(), winner.folder.c_str(), winner.folder.c_str());
+        } else if (n == kMaxLines + 1) {
+            loser.notes.push_back("Later mods replace more of its files.");
+            fprintf(stderr, "[mods] %s: later mods replace more of its files; only the first %d are listed\n",
+                    loser.folder.c_str(), kMaxLines);
         }
     }
 
     uint64_t digest = 0, bytes = 0;
-    for (auto& [i, pick] : picks) {
-        const DiscFile& d = files[i];
-        int lines = 0;
-        // Opened now and kept open: a file that changes later would part the run from its digest.
-        PlatFile* f = plat_open_read_utf8(to_utf8(pick.found.file));
-        std::error_code ec;
-        const uint64_t size = f ? fs::file_size(pick.found.file, ec) : 0;
+    std::vector<uint64_t> hashes(changes.size());
+    std::vector<bool> hashed(changes.size()), used(changes.size());
+    std::sort(w.made.begin(), w.made.end(), [](const Made& a, const Made& b) { return a.file < b.file; });
+    for (Made& made : w.made) {
+        const DiscFile& d = files[made.file];
+        const uint64_t size = made_size(w, made), start = (at + kAlign - 1) / kAlign * kAlign;
+        size_t first = changes.size();
+        for (const Part& p : made.parts)
+            if (p.from == Part::kMod) first = std::min(first, p.of);
+        if (first == changes.size()) continue;  // nothing of a mod in it
         uint64_t h = 0;
         const char* why = nullptr;
-        if (!f || ec || !size || size > kMaxFile || !hash_file(f, size, h)) why = "it cannot be read";
-        const uint64_t start = (at + kAlign - 1) / kAlign * kAlign;
-        if (!why && start + size > kEnd) why = "the mods' files are too large together";
+        if (!size || size > kMaxFile) why = "it cannot be put together";
+        else if (start + size > kEnd) why = "the mods' files are too large together";
+        else if (!hash_made(made, hashes, hashed, first, h)) why = "it cannot be read";
         if (why) {
-            if (f) plat_close(f);
-            refuse(*pick.mod, pick.found.rel, why, lines);
+            refuse(mod_of(first), changes[first].rel, why, lines[&mod_of(first)]);
             continue;
         }
         at = start + size;
         bytes += size;
         set_file_table_entry(fst, d.entry, (uint32_t)start, (uint32_t)size);
-        g_pieces.push_back({start, (uint32_t)size, f, d.path});
-        pick.mod->used++;
+        Piece piece{start, (uint32_t)size, {}, d.path};
+        uint32_t in = 0;
+        for (Part& p : made.parts) {
+            if (p.from == Part::kMod) used[p.of] = true;
+            const uint32_t n = p.size;
+            piece.spans.push_back({in, std::move(p)});
+            in += n;
+        }
+        g_pieces.push_back(std::move(piece));
         const std::string path = lower(d.path);
         digest = texpack::xxh64(path.data(), path.size(), digest);
         digest = texpack::xxh64(&size, sizeof size, digest);
         digest = texpack::xxh64(&h, sizeof h, digest);
+    }
+    for (size_t i = 0; i < changes.size(); i++) {
+        if (used[i]) mod_of(i).used++;
+        else drop(g_files[i]);
+    }
+    std::map<const Mod*, int> warnings;
+    for (const Work::Note& n : w.warned) {
+        Mod& m = mod_of(n.change);
+        if (!used[n.change]) continue;
+        if (const int k = ++warnings[&m]; k <= kMaxLines) {
+            m.warnings.push_back(printable(changes[n.change].rel) + ": " + n.text + ".");
+            fprintf(stderr, "[mods] %s: warning: %s: %s\n", m.folder.c_str(), printable(changes[n.change].rel).c_str(),
+                    n.text.c_str());
+        } else if (k == kMaxLines + 1) {
+            m.warnings.push_back("There are more warnings like these.");
+        }
     }
     if (g_pieces.empty()) return;
     g_fst = std::move(fst);

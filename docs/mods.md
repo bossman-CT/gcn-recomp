@@ -3,7 +3,8 @@
 A player can have files of the disc, and the textures the game draws, replaced by files from folders
 on their PC. The code is
 `runtime/mods.cpp` (which mods are on, and the reads), `runtime/mods_file.cpp` (the checks on what
-is in a mod's folder) and `runtime/mods_page.cpp` (the menu). `runtime/mods.h` says what each part
+is in a mod's folder), `runtime/mods_pack.cpp` (what the game gets for each changed file) and
+`runtime/mods_page.cpp` (the menu). `runtime/mods.h` says what each part
 offers. Only the desktop frontend calls `mods::start`; the benchmark and the headset builds run
 without mods.
 
@@ -11,6 +12,7 @@ without mods.
 
     mods/<folder>/mod.txt            name (required), version, author, description, game
     mods/<folder>/files/<disc path>  replaces that file of the disc
+    mods/<folder>/files/<disc path>/<entry>   replaces an entry of a packed file (see below)
     mods/<folder>/textures/...       replaces textures, by the names of a texture pack
 
 `mods/` is looked for beside the executable, then in the working directory. `mods.enabled` in
@@ -37,6 +39,22 @@ An offset in the table has 32 bits, so all the replaced files together can have 
 
 A game that has a file's offset or size in its own code or data, and does not read the table, would
 not see the change.
+
+## Packed files
+
+Many games pack files into one file of the disc. The loader does not know such formats. The game's
+project can give it a maker from a static initializer (`mods::set_maker`, `runtime/mods_pack.h`):
+
+- The maker gets every change of every mod, in order. A change is a mod's file with the disc's file that its
+  path starts with, and the rest of the path. It can read all of them, and the disc.
+- It answers with the files of the disc that differ. Each is a list of parts: bytes in memory, a range of
+  a file of the disc, or a range of a mod's file. `iso_read` reads each part from where it is, so a large
+  pack with one changed entry needs little memory.
+- It can also refuse a change, say that a change lost to another, or give a warning. The log and the Mods
+  page show all three. A warning is for data that the game may have no room for.
+
+Without a maker, `make_whole_files` is used: a file replaces the disc's file, the later mod wins, and a path
+that goes on after a file is refused.
 
 ## Textures
 
@@ -78,8 +96,8 @@ Nothing in a mod is loaded into the program or run.
 ## Replays and netplay
 
 Mods change what the guest reads. The digest (`mods::digest`) covers the path, size and contents of
-every replaced file, but not the mods' names or the files that lost to another mod. So two runs with
-the same digest give the guest the same disc.
+every replaced file, and for one made of parts, each part. It does not cover the mods' names or the
+files that lost to another mod. So two runs with the same digest give the guest the same disc.
 
 - **The input log** gets `# mods <digest> <files>` and a `# mod <folder>` line for each mod whose
   files are used, in order. With no mods it gets nothing, so such a log is as it was before. An older build passes
@@ -95,4 +113,5 @@ systems a file that changes during a run gives the game the new bytes, and the d
 
 ## Tests
 
-`ninja gcn_mods_test`, then run it: descriptions, the list, damaged file tables, paths and links.
+`ninja gcn_mods_test`, then run it: descriptions, the list, damaged file tables, paths, links and
+`make_whole_files`.

@@ -2,6 +2,8 @@
 //
 //     mods/<folder>/mod.txt             the description (mods_file.h)
 //     mods/<folder>/files/<disc path>   a file of the disc, replaced as a whole
+//     mods/<folder>/files/<disc path>/  what is in a packed file, in the way the game's project
+//                                       gives (mods_pack.h); without that, refused
 //     mods/<folder>/textures/...        pictures in place of the game's (gx/texture_pack.h)
 //
 // mods/ is looked for beside the executable and in the working directory, once, by start(). The
@@ -13,15 +15,16 @@
 // puts in memory. start() makes a copy of the table in which each replaced file has its own
 // length and an offset past the end of the disc, and iso_read (hw/di.cpp) answers reads of the
 // table and of those offsets from here. The game's own reads do the rest, so a file can have
-// another size, and the disc image is never written. With no mod on, active() is false and
-// iso_read is what it was.
+// another size, and the disc image is never written. A file can also be made of parts of the disc
+// and of mods. With no mod on, active() is false and iso_read is what it was.
 //
 // A mod is data. Nothing in it is loaded into this program or run, and a file of the disc that
 // holds code (.rel, .dol) is refused: the recompiled program could not run a changed copy.
 //
 // Mods change what the guest reads, so they are part of what a run is. digest() covers the paths
-// and the contents of every replaced file. The input log records it with the mods' names, a
-// replay starts the mods its log names, and netplay compares it (netplay::add_check).
+// and the contents of every replaced file, and of each part of a made one. The input log records it
+// with the mods' names, a replay starts the mods its log names, and netplay compares it
+// (netplay::add_check).
 //
 // Textures do not: the guest never sees them. So they are in neither the digest nor the log, and
 // they come from the mods that the player has on, in a replay too, as a texture pack does.
@@ -40,9 +43,10 @@ struct Mod {
     Description about;
     std::string problem;             // why it cannot be used, or empty
     bool running = false;            // on in this run
-    int used = 0;                    // files of it the game gets in this run
+    int used = 0;                    // files of it the game gets in this run, as a whole or in a pack
     int textures = -1;               // its place in texpack::set_mods, or -1: none in this run
     std::vector<std::string> notes;  // what was refused, and what another mod replaces
+    std::vector<std::string> warnings;  // what is used, but the game may have no room for
 };
 
 // Finds the mods and sets up the ones that are on. Once, on the main thread, before the input log

@@ -676,7 +676,7 @@ function(gcn_add_game)
   # tests/mods_test.cpp: what the mod loader refuses, on a folder it makes itself.
   # `ninja gcn_mods_test`, then run it.
   if(NOT ANDROID AND NOT GCN_VISIONOS AND NOT TARGET gcn_mods_test)
-    add_executable(gcn_mods_test EXCLUDE_FROM_ALL ${GCN_RECOMP_DIR}/tests/mods_test.cpp ${RT}/mods_file.cpp)
+    add_executable(gcn_mods_test EXCLUDE_FROM_ALL ${GCN_RECOMP_DIR}/tests/mods_test.cpp ${RT}/mods_file.cpp ${RT}/mods_pack.cpp)
     _gcn_set_standards(gcn_mods_test)
     target_include_directories(gcn_mods_test PRIVATE ${RT})
   endif()
