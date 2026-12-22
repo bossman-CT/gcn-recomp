@@ -15,7 +15,10 @@ the memory card beside it. The path is printed at startup. `--no-input-log` turn
 one until the log runs out, then the live controller takes over. The run uses a scratch copy
 of the logged card (`memcard_replay.raw` in the log directory), so the real card is never
 touched and the replay sees the same saves the original did. A replay is still recorded as a
-new log, so a route can be extended by replaying it and then playing on.
+new log, so a route can be extended by replaying it and then playing on. The new log holds the
+replayed part in full: the pads, the clock jumps, the poses, the settings and the start time.
+Logs that older builds made during a replay lack the replayed part's jumps, poses and settings
+and start at another time, so they do not replay exactly.
 
 A replay is exact. Guest time is virtual (see "The clock" below): it is a function of what
 the guest executes, not of the host's clock, so the Nth pad poll of the replay is the same
@@ -123,7 +126,9 @@ every such setting at its default, applies the log's lines at their frames, and 
 live values (the menu, `settings.txt`) until it ends. A log from before version 5 has none,
 which is right: it was recorded before any setting existed. Settings only the host reads
 (the window, the internal scale, the aspect ratio, the volume) are not logged and never
-change a replay.
+change a replay. A menu button that changes guest memory is input as well: a game makes it a
+hidden `AffectsGuest` setting that holds the request, and acts on the latched value. With the
+flag `RunOnly`, `settings.txt` never holds it, so a request is not made again in the next run.
 
 ## Settings and the menu
 

@@ -59,6 +59,7 @@ bool g_replay_by_frame;          // a v1 log
 uint32_t g_replay_last_key;      // the last change, or the end marker when the log has one
 bool g_replay_has_ticks;         // a v6 log: every pad line carries its poll's virtual time
 uint64_t g_replay_last_tick;     // the virtual time of g_replay_last_key
+long long g_replay_epoch;        // when the recording started (0: not in the log): the RTC's start
 bool g_by_time_wanted;           // input_replay_by_time, GCN_REPLAY_BY_TIME
 
 uint32_t replay_key() { return g_replay_by_frame ? gx_frames_submitted() : g_poll_seq; }
@@ -96,6 +97,9 @@ struct PoseChannel {
     bool have = false;                 // a state is in force (replayed or recorded)
     bool valid = false;
     std::vector<float> v;              // the state in force
+    bool logged = false;               // this run's log holds a record: the last one, below
+    bool logged_valid = false;
+    std::vector<float> logged_v;
 };
 std::vector<PoseChannel> g_poses;
 
@@ -149,6 +153,9 @@ bool input_log_start(const std::string& dir, const std::string& memcard_path, lo
         return false;
     }
     char stamp[64] = "";
+    // A replay's own log starts where the recording did: the RTC the guest reads is the
+    // recording's (input_replay_load), and setting it to the present here would change it.
+    if (!epoch) epoch = g_replay_epoch;
     time_t now = epoch ? (time_t)epoch : time(nullptr);
     strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", localtime(&now));
     rtc_set_base(now);
@@ -221,7 +228,10 @@ bool input_replay_load(const std::string& dir, std::string& memcard_out) {
             unsigned end_poll, end_frame;
             unsigned long long etick;
             if (sscanf(line, "# gcn-recomp input log v%d", &version) == 1) continue;
-            if (sscanf(line, "# epoch %lld", &epoch) == 1) rtc_set_base((time_t)epoch);
+            if (sscanf(line, "# epoch %lld", &epoch) == 1) {
+                g_replay_epoch = epoch;
+                rtc_set_base((time_t)epoch);
+            }
             unsigned long long mdigest;
             if (sscanf(line, "# mods %16llx", &mdigest) == 1) g_replay_mods_digest = mdigest;
             if (!strncmp(line, "# mod ", 6)) {
@@ -420,12 +430,14 @@ bool input_pose(const char* kind, bool* valid, float* v, int n) {
         }
     }
     if (g_out) {
-        bool changed = !ch.have || ch.valid != *valid || (int)ch.v.size() != n;
-        for (int i = 0; !changed && *valid && i < n; i++) changed = ch.v[i] != v[i];
+        // Against the last record written, not the state in force: a replayed state is in
+        // force already, and this run's log needs it as much.
+        bool changed = !ch.logged || ch.logged_valid != *valid || (*valid && (int)ch.logged_v.size() != n);
+        for (int i = 0; !changed && *valid && i < n; i++) changed = ch.logged_v[i] != v[i];
         if (changed) {
-            ch.have = true;
-            ch.valid = *valid;
-            ch.v.assign(v, v + n);
+            ch.logged = true;
+            ch.logged_valid = *valid;
+            ch.logged_v.assign(v, v + (*valid ? n : 0));
             fprintf(g_out, "pose %s %u %d", kind, ch.reads, *valid ? 1 : 0);
             if (*valid) for (int i = 0; i < n; i++) fprintf(g_out, " %.9g", v[i]);
             fputc('\n', g_out);

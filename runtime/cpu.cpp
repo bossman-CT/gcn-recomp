@@ -735,6 +735,7 @@ void clock_pace() {
     clock_log();
     if (!g_virtual_clock) return;
     if (const uint64_t edges = input_replay_take_jump(g_vcount)) {
+        input_log_jump(g_vcount, edges);  // this run's own log needs it to replay exactly
         clock_jump(edges);
         // GCN_REPLAY_FREE_JUMPS=1: a paced replay makes the recorded jump (the guest sees
         // the same time) but moves the pacer's anchor with it, so it does not sleep out the

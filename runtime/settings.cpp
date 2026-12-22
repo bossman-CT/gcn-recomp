@@ -290,6 +290,8 @@ void load() {
                 Access::file_text(*t) = value;
             } else if (!s) {
                 unknown_lines().emplace_back(key, value);
+            } else if (s->flag_bits() & RunOnly) {
+                continue;  // not kept from run to run
             } else if (s->parse(unquote(value).c_str(), v)) {
                 Access::set_value_quiet(*s, clamp_for(*s, v));
                 Access::file_text(*s) = value;
@@ -353,6 +355,7 @@ bool save() {
                "# Edit this only while the game isn't running: the menu writes over it.\n"
                "version = 1\n\n");
     for (Setting* s : v) {
+        if (s->flag_bits() & RunOnly) continue;
         std::string& kept = Access::file_text(*s);
         if (!s->overridden()) kept = s->is_default() ? std::string() : s->text();
         if (!kept.empty()) fprintf(f, "%s = %s\n", s->key(), kept.c_str());
@@ -434,6 +437,8 @@ void start_guest() {
         // was recorded with it at its default.
         for (Setting* s : g_guest) Access::latch(*s, s->default_value());
         input_replay_settings(0, apply_logged);
+        // Into the log of this run too (a replay played on from), which replays from them.
+        for (Setting* s : g_guest) input_log_setting(0, s->key(), s->text_of(Access::latched(*s)).c_str());
         return;
     }
     // Every one, changed or not: a replay starts from the defaults, which may have moved.
@@ -446,7 +451,13 @@ void start_guest() {
 void guest_frame(uint32_t frame) {
     if (!g_guest.empty()) {
         if (input_replay_active()) {
+            static std::vector<double> before;
+            before.clear();
+            for (Setting* s : g_guest) before.push_back(Access::latched(*s));
             input_replay_settings(frame, apply_logged);
+            for (size_t i = 0; i < g_guest.size(); i++)
+                if (Access::latched(*g_guest[i]) != before[i])
+                    input_log_setting(frame, g_guest[i]->key(), g_guest[i]->text_of(Access::latched(*g_guest[i])).c_str());
         } else if (netplay::active()) {
             // Fixed for the session: the other player's guest would not take the change.
             static bool said;

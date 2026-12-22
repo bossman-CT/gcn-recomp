@@ -42,6 +42,7 @@ enum Flags : uint32_t {
     AffectsGuest = 1 << 1,  // the guest reads it: latched at each guest frame boundary, logged for replays
     Cheat = 1 << 2,         // changes the game's rules: a run with one on is a modified run
     Developer = 1 << 3,     // shown only with Developer > Show developer options
+    RunOnly = 1 << 4,       // never read from settings.txt or written to it: a request the menu makes of the guest, say
 };
 
 enum class Type : uint8_t { Bool, Int, Float, Choice };
