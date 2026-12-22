@@ -664,6 +664,15 @@ function(gcn_add_game)
     target_include_directories(gcn_texture_pack_test PRIVATE ${RT})
   endif()
 
+  # tests/texture_cache_test.cpp: a texture follows its palette. `ninja gcn_texture_cache_test`,
+  # then run it.
+  if(NOT ANDROID AND NOT GCN_VISIONOS AND NOT TARGET gcn_texture_cache_test)
+    add_executable(gcn_texture_cache_test EXCLUDE_FROM_ALL ${GCN_RECOMP_DIR}/tests/texture_cache_test.cpp
+      ${RT}/gx/texture.cpp ${RT}/gx/texture_pack_file.cpp)
+    _gcn_set_standards(gcn_texture_cache_test)
+    target_include_directories(gcn_texture_cache_test PRIVATE ${RT})
+  endif()
+
   # tests/mods_test.cpp: what the mod loader refuses, on a folder it makes itself.
   # `ninja gcn_mods_test`, then run it.
   if(NOT ANDROID AND NOT GCN_VISIONOS AND NOT TARGET gcn_mods_test)

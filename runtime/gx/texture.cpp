@@ -218,9 +218,20 @@ static uint64_t hash_bytes(const uint8_t* p, size_t n, uint64_t seed) {
     return h;
 }
 
+// The palette memory in lines of 512 bytes, the step a palette's address is given in: a line
+// holds a whole CI4 or CI8 palette. g_tlut_line is the hash of what each line holds, made when a
+// load writes it (0 before the first), so that a lookup can tell whether the palette is the one
+// it last saw without reading it (CacheEntry::pal_line). This is the only writer of g_tlut_mem.
+constexpr uint32_t kTlutLine = 512;
+static uint64_t g_tlut_line[sizeof(g_tlut_mem) / kTlutLine];
+
 void tlut_load(uint32_t src_addr, uint32_t tmem_off, uint32_t bytes) {
-    if (tmem_off + bytes > sizeof(g_tlut_mem)) bytes = sizeof(g_tlut_mem) - tmem_off;
+    if (tmem_off >= sizeof(g_tlut_mem)) return;
+    if (bytes > sizeof(g_tlut_mem) - tmem_off) bytes = sizeof(g_tlut_mem) - tmem_off;
+    if (!bytes) return;
     memcpy(g_tlut_mem + tmem_off, phys_ptr(src_addr), bytes);
+    for (uint32_t l = tmem_off / kTlutLine; l <= (tmem_off + bytes - 1) / kTlutLine; l++)
+        g_tlut_line[l] = hash_bytes(g_tlut_mem + l * kTlutLine, kTlutLine, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +256,9 @@ struct CacheEntry {
     uint32_t last_frame;
     uint32_t checked_frame;
     uint64_t used[4];          // palette indices the texels reference (CI4, CI8)
+    uint64_t pal_line;         // g_tlut_line when the next two were made with `used`; 0 for not yet
+    uint64_t pal_hash;         // the palette's hash then (Variant::pal_hash)
+    uint64_t pal_name;         // and its part of TexData::hash
     uint32_t rewritten;        // the frame the texels last changed, and how many times running
     uint32_t rewrites;         // they have done so within kFilmFrames of the time before
     std::vector<Variant> variants;
@@ -460,17 +474,38 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
             drop_variants(e);
             e.hash = hsh;
             if (indexed) scan_used_indices(src, total, p.fmt, e.used);
+            e.pal_line = 0;
         }
     }
 
-    // The palette, as far as these texels can see it.
-    uint64_t pal_hash = 0;
+    // The palette, as far as these texels can see it. A CI4 or CI8 one is hashed entry by entry,
+    // so the hash is kept for as long as the line the palette is in holds the same: made at every
+    // lookup, it was a third of the front end's time in a scene of many small draws.
+    //
+    // pal_name is the palette's part of TexData::hash, the hash that games list textures by, so it
+    // has to stay as it is. It is no good for telling palettes apart: each step loses a little of
+    // the one before, and of 256 entries it only sees a change in the last thirty or so.
+    uint64_t pal_hash = 0, pal_name = 0;
     if (indexed) {
         if (p.fmt == TF_CI14X2) {
-            pal_hash = hash_bytes(pal, tlut_entries * 2, 0);
+            pal_hash = pal_name = hash_bytes(pal, tlut_entries * 2, 0);
         } else {
-            for (uint32_t i = 0; i < tlut_entries; i++)
-                if (e.used[i >> 6] & (1ull << (i & 63))) pal_hash = hash_bytes(pal + i * 2, 2, pal_hash ^ i);
+            const uint64_t line = tlut_off % kTlutLine ? 0 : g_tlut_line[tlut_off / kTlutLine];
+            if (line && line == e.pal_line) {
+                pal_hash = e.pal_hash;
+                pal_name = e.pal_name;
+            } else {
+                for (uint32_t i = 0; i < tlut_entries; i++) {
+                    if (!(e.used[i >> 6] & (1ull << (i & 63)))) continue;
+                    pal_name = hash_bytes(pal + i * 2, 2, pal_name ^ i);
+                    // Each step can be undone, so a change in any entry is still there at the end.
+                    pal_hash = (pal_hash ^ (i << 16 | be16(pal + i * 2))) * 0x9E3779B97F4A7C15ull;
+                    pal_hash ^= pal_hash >> 32;
+                }
+                e.pal_line = line;
+                e.pal_hash = pal_hash;
+                e.pal_name = pal_name;
+            }
         }
     }
     // A film's frames are not dumped: texels the game writes again and again, a few frames
@@ -490,7 +525,7 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
     td->id = g_next_tex_id++;
     td->width = p.width;
     td->height = p.height;
-    td->hash = e.hash ^ (pal_hash * 0x9E3779B97F4A7C15ull);
+    td->hash = e.hash ^ (pal_name * 0x9E3779B97F4A7C15ull);
     // A few microseconds beside the decode, so it is done with no pack in use too: one can be
     // picked while the texture lives.
     td->name = texpack::name_of(p.fmt, p.width, p.height, p.levels > 1, src, texture_size_bytes(p.fmt, p.width, p.height),

@@ -35,6 +35,8 @@ struct TexData {
     // A hash of the texels and of the palette entries they use: the same texture gets the
     // same hash in every run, where `id` is only the order it was decoded in. What a game
     // project names a texture by (a draw filter that hides a model's materials, say).
+    // Two palettes for the same texels can share one: it sees little of a CI8 palette's first
+    // entries (texture.cpp, pal_name). `id` always tells them apart.
     uint64_t hash = 0;
     // What a texture pack calls it (texture_pack.h), and whether the dump has had it: the
     // front end's own note, which nothing else reads.

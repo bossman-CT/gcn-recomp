@@ -1310,7 +1310,10 @@ choices are fixed from then on. When a pack is picked, a thread reads its file n
 - `_mip<N>` is a smaller level in a file of its own, and `_arb` says that the levels are
   pictures of their own, so none are made for it.
 
-The texture cache keys a palette by the entries the texels use, one by one. The name's hash
+The texture cache keys a palette by the entries the texels use, one by one. It keeps that hash for
+as long as the palette memory holds the same (`g_tlut_line`, a hash of each 512-byte line, made
+when a palette is loaded), since a scene of many small draws looks a texture up thousands of times
+a frame. `tests/texture_cache_test.cpp` tests that a changed palette changes the picture. The name's hash
 also covers unused entries between them. If a game changes only those, the cached texture keeps
 its first name; a `$` is the way round that.
 
