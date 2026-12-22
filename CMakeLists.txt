@@ -222,6 +222,11 @@ endmacro()
 #                              headset app (lib<target>.so, a NativeActivity that
 #                              tools/package-apk.ps1 packages) and <target>_egl, the
 #                              renderer headless on a device; see android/
+#   [GUEST_REGISTERS_LOCAL]    keep the guest's registers in C locals inside each function,
+#                              in the CPU struct only where other code can see them
+#                              (recomp/regs.py): faster, and the same results. Not for a game
+#                              that maps memory through page tables (runtime/mmu.cpp), whose
+#                              page faults need the registers in the middle of a function.
 #   [CODE_PREFIX <letters>]    what a netplay join code starts with (default GC), as in
 #                              GC-XXXX-XXXX; 2 to 5 capital letters (runtime/netplay.h)
 #   [VISIONOS_BUNDLE_ID <id>]  On a visionOS build, the Vision Pro app <target>.app under
@@ -230,7 +235,7 @@ endmacro()
 # )
 # The user's image may also be given as -DGAME_ISO=<path>.
 function(gcn_add_game)
-  cmake_parse_arguments(G "" "NAME;TITLE;LABEL;DISC_ID;DOL_SHA1;SYMBOLS;TABLES;FPS;IMAGE_DIR;ANDROID_PACKAGE;VISIONOS_BUNDLE_ID;DOL_FIXUP;REL_SYMBOLS;SHADER_KEYS;CODE_PREFIX" "SOURCES;RELS;REL_RUNTIME" ${ARGN})
+  cmake_parse_arguments(G "GUEST_REGISTERS_LOCAL" "NAME;TITLE;LABEL;DISC_ID;DOL_SHA1;SYMBOLS;TABLES;FPS;IMAGE_DIR;ANDROID_PACKAGE;VISIONOS_BUNDLE_ID;DOL_FIXUP;REL_SYMBOLS;SHADER_KEYS;CODE_PREFIX" "SOURCES;RELS;REL_RUNTIME" ${ARGN})
   if(NOT G_LABEL)
     set(G_LABEL "${G_TITLE}")
   endif()
@@ -357,8 +362,12 @@ function(gcn_add_game)
         list(APPEND RECOMP_TOOL_SOURCES ${_rel_syms})
       endif()
     endif()
+    set(_recomp_flags "")
+    if(G_GUEST_REGISTERS_LOCAL)
+      list(APPEND _recomp_flags --local-registers)
+    endif()
     execute_process(COMMAND ${Python3_EXECUTABLE} ${GCN_RECOMP_DIR}/recomp/recomp.py
-                            ${RECOMP_DOL} ${G_SYMBOLS} ${RECOMP_GEN_DIR} ${G_TABLES}
+                            ${RECOMP_DOL} ${G_SYMBOLS} ${RECOMP_GEN_DIR} ${G_TABLES} ${_recomp_flags}
                     RESULT_VARIABLE RECOMP_RESULT)
     if(NOT RECOMP_RESULT EQUAL 0)
       message(FATAL_ERROR "recompilation failed")
