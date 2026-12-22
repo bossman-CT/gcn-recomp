@@ -11,6 +11,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 // ===========================================================================
 #ifdef _WIN32
@@ -618,6 +621,27 @@ void plat_make_dirs(const std::string& path) {
     if (path.empty()) return;
     std::error_code ec;
     std::filesystem::create_directories(path, ec);
+}
+
+std::string plat_exe_dir() {
+    std::filesystem::path exe;
+#if defined(_WIN32)
+    std::vector<wchar_t> buf(32768);
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), (DWORD)buf.size());
+    if (!n || n >= buf.size()) return {};
+    exe = std::filesystem::path(std::wstring(buf.data(), n));
+#elif defined(__APPLE__)
+    char buf[4096];
+    uint32_t size = sizeof buf;
+    if (_NSGetExecutablePath(buf, &size) != 0) return {};
+    exe = buf;
+#else
+    std::error_code ec;
+    exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec) return {};
+#endif
+    const auto dir = exe.parent_path().u8string();
+    return std::string(dir.begin(), dir.end());
 }
 
 std::string plat_find_file(const char* dir, const char* suffix) {

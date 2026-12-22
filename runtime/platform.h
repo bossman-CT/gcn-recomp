@@ -97,6 +97,8 @@ void plat_make_dirs(const std::string& path);
 bool plat_replace_file(const char* from, const char* to);
 // First entry in `dir` whose name ends with `suffix` (case-insensitive), or "".
 std::string plat_find_file(const char* dir, const char* suffix);
+// The folder the executable is in, in UTF-8, or "" if the platform does not say.
+std::string plat_exe_dir();
 
 // A read-only file supporting concurrent positional reads.
 struct PlatFile;

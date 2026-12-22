@@ -245,8 +245,11 @@ struct CacheEntry {
     uint32_t last_frame;
     uint32_t checked_frame;
     uint64_t used[4];          // palette indices the texels reference (CI4, CI8)
+    uint32_t rewritten;        // the frame the texels last changed, and how many times running
+    uint32_t rewrites;         // they have done so within kFilmFrames of the time before
     std::vector<Variant> variants;
 };
+constexpr uint32_t kFilmFrames = 8;
 static void drop_variants(CacheEntry& e);  // below, with Batch::dead_textures
 struct EfbCopyEntry {
     std::shared_ptr<TexData> tex;
@@ -450,6 +453,10 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
         const uint64_t hsh = hash_bytes(src, total, 0);
         e.checked_frame = g_frame_counter;
         if (e.variants.empty() || hsh != e.hash) {
+            if (!e.variants.empty()) {
+                e.rewrites = g_frame_counter - e.rewritten <= kFilmFrames ? e.rewrites + 1 : 0;
+                e.rewritten = g_frame_counter;
+            }
             drop_variants(e);
             e.hash = hsh;
             if (indexed) scan_used_indices(src, total, p.fmt, e.used);
@@ -466,14 +473,28 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
                 if (e.used[i >> 6] & (1ull << (i & 63))) pal_hash = hash_bytes(pal + i * 2, 2, pal_hash ^ i);
         }
     }
+    // A film's frames are not dumped: texels the game writes again and again, a few frames
+    // apart. There are thousands, and each would be a file.
+    auto dump = [&e](const std::shared_ptr<TexData>& t) {
+        if (t->dumped || !texpack::dumping() || e.rewrites >= 3) return;
+        t->dumped = true;
+        texpack::dump(t);
+    };
     for (const Variant& v : e.variants)
-        if (v.pal_hash == pal_hash) return {v.tex->id, false};
+        if (v.pal_hash == pal_hash) {
+            dump(v.tex);
+            return {v.tex->id, false};
+        }
 
     auto td = std::make_shared<TexData>();
     td->id = g_next_tex_id++;
     td->width = p.width;
     td->height = p.height;
     td->hash = e.hash ^ (pal_hash * 0x9E3779B97F4A7C15ull);
+    // A few microseconds beside the decode, so it is done with no pack in use too: one can be
+    // picked while the texture lives.
+    td->name = texpack::name_of(p.fmt, p.width, p.height, p.levels > 1, src, texture_size_bytes(p.fmt, p.width, p.height),
+                                pal, sizeof(g_tlut_mem) - tlut_off);
     w = p.width; h = p.height;
     for (uint32_t l = 0; l < p.levels; l++) {
         std::vector<uint32_t> px(w * h);
@@ -485,6 +506,7 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
     }
     e.variants.push_back({pal_hash, td});
     new_textures.push_back(td);
+    dump(td);
     // GCN_TEXLOG=1 reports every texture decoded: where it came from, its shape, and how
     // much of its top level is anything but black -- which tells a texture the game never
     // wrote (all zero) from one the shader is mishandling.
@@ -495,6 +517,7 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
         fprintf(stderr, "[tex] f%u id=%u hash=%016llx addr=%08X fmt=%u %ux%u levels=%u nonblack=%u/%zu",
                 g_frame_counter, td->id, (unsigned long long)td->hash, addr, p.fmt, p.width, p.height, p.levels,
                 nonzero, td->levels[0].size());
+        fprintf(stderr, " name=%s", texpack::stem_of(td->name).c_str());
         if (indexed) {
             // The palette entries the texels use, decoded: which ones a glyph lands on is
             // what decides what colour it comes out.

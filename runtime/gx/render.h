@@ -1,5 +1,6 @@
 // Data passed from the GX front end (guest thread) to the render back end (main thread).
 #pragma once
+#include "texture_pack.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +36,10 @@ struct TexData {
     // same hash in every run, where `id` is only the order it was decoded in. What a game
     // project names a texture by (a draw filter that hides a model's materials, say).
     uint64_t hash = 0;
+    // What a texture pack calls it (texture_pack.h), and whether the dump has had it: the
+    // front end's own note, which nothing else reads.
+    texpack::Name name;
+    bool dumped = false;
 };
 
 // Everything the pixel pipeline needs for a draw.

@@ -45,7 +45,7 @@ struct Access {
     static double latched(const Setting& s) { return s.latched_.load(std::memory_order_relaxed); }
     static bool has_while_on(const Setting& s) { return s.while_on_ != nullptr; }
     static void run_while_on(Setting& s, uint32_t frame) { s.while_on_(frame); }
-    static void set_names(Setting& s, std::initializer_list<const char*> n) { s.names_.assign(n.begin(), n.end()); }
+    static void set_names(Setting& s, const std::vector<const char*>& n) { s.names_ = n; }
     static void set_overridden(Setting& s, bool on) { s.overridden_ = on; }
     static void set_value_quiet(Setting& s, double v) { s.value_.store(v, std::memory_order_relaxed); }
     static std::string& file_text(Setting& s) { return s.file_text_; }
@@ -158,12 +158,15 @@ Typed<float>& slider(const char* key, const char* path, const char* label, float
     add(s);
     return *s;
 }
-Typed<int>& choice(const char* key, const char* path, const char* label, std::initializer_list<const char*> names,
-                   int def) {
+Typed<int>& choice(const char* key, const char* path, const char* label, const std::vector<const char*>& names, int def) {
     auto* s = new Typed<int>(Type::Choice, key, path, label, def, 0, (double)names.size() - 1);
     Access::set_names(*s, names);
     add(s);
     return *s;
+}
+Typed<int>& choice(const char* key, const char* path, const char* label, std::initializer_list<const char*> names,
+                   int def) {
+    return choice(key, path, label, std::vector<const char*>(names), def);
 }
 
 const std::vector<Setting*>& all() { return registry(); }

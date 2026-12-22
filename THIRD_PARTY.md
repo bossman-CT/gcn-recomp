@@ -5,6 +5,13 @@
 The in-game menu uses Dear ImGui, vendored in `third_party/imgui`. Its MIT license is in
 `third_party/imgui/LICENSE.txt`.
 
+## stb_image and stb_image_write
+
+Texture packs' PNG files are read with stb_image 2.34, and the texture dump's are written with
+stb_image_write, by Sean Barrett and others
+(https://github.com/nothings/stb, commit 21866938), vendored in `third_party/stb`. It is in the
+public domain or under the MIT license, as you choose; both are at the end of each file.
+
 ## Substitute system fonts
 
 `fonts/` holds two pairs of substitute system fonts, made with Dolphin's gc-font-tool. Each

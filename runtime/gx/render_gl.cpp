@@ -5,6 +5,7 @@
 #include "../runtime.h"
 #include "render.h"
 #include "render_gl.h"
+#include "texture_pack.h"
 #include "shadergen.h"
 #include "texcoord.h"
 #include "fsr1_glsl.h"
@@ -467,7 +468,17 @@ static std::unordered_map<ShaderKey, Program, ShaderKeyHash> g_programs;
 // -- a fog volume showed it as bright specks along a waterline -- so it is always sampled
 // nearest. (At the console's own resolution a full-screen quad lands on texel centres and
 // a filter changes nothing; at a higher internal scale it does not.)
-struct GlTex { GLuint tex; uint32_t w, h, levels; bool efb; bool grab; bool depth; uint32_t last_used; uint64_t hash; };
+struct GlTex {
+    GLuint tex;
+    uint32_t w, h, levels;
+    bool efb;
+    bool grab;
+    bool depth;
+    uint32_t last_used;
+    uint64_t hash;
+    texpack::Name name;  // what a texture pack calls it
+    int pack = -1;       // the file of the pack in use that replaces it, or none
+};
 static std::unordered_map<uint32_t, GlTex> g_textures;
 // Frames counted here rather than reusing the GX frame counter, so eviction works the
 // same for any frontend. Textures the game stops using are released: a race streams
@@ -1441,6 +1452,8 @@ static void upload_texture(const TexData& t, bool from_pbo = false, size_t pbo_o
     glBindTexture(GL_TEXTURE_2D, g.tex);
     g.w = t.width; g.h = t.height;
     g.hash = t.hash;
+    g.name = t.name;
+    g.pack = texpack::find(t.name);
     uint32_t w = t.width, h = t.height;
 #ifdef GCN_GL_ES
     // Storage for the whole chain at once, rather than a level at a time into a mutable
@@ -1508,6 +1521,295 @@ static GLuint get_sampler(uint32_t mode0, uint32_t mode1, uint32_t levels) {
     glSamplerParameterf(s, GL_TEXTURE_MAX_LOD, ((mode1 >> 8) & 0xFF) / 16.0f);
     g_samplers[key] = s;
     return s;
+}
+
+// ---- Texture packs (texture_pack.h) ----
+//
+// A texture that a file of the pack replaces keeps the game's GL texture, and draws take the
+// file's once it is here: apply_state asks for it with pack_texture(), and pack_frame() moves
+// decoded files to the GPU between frames, for kPackBudgetMs a frame, so that no frame waits
+// for a pack. The GL textures are kept by file, not by the game's texture, so one the game
+// drops and decodes again does not load twice; those not drawn for longest go when the memory
+// limit is reached. With no pack every GlTex::pack is -1 and none of this runs.
+struct PackTex {
+    enum State : uint8_t { Loading, Ready, Failed, NoRoom } state = Loading;
+    bool arb = false;
+    GLuint tex = 0;
+    uint32_t w = 0, h = 0, levels = 0;
+    size_t bytes = 0;        // on the GPU; for NoRoom, what it would take
+    uint32_t last_used = 0;
+    uint32_t retry = 0;      // NoRoom: the frame to look again
+};
+static std::unordered_map<int, PackTex> g_pack_tex;  // by the pack's file
+static size_t g_pack_bytes = 0;
+struct PackUpload {
+    texpack::Loaded file;
+    PackTex t;
+    size_t level = 0;
+    uint32_t row = 0;        // the next of the level's rows
+    double ms = 0;
+};
+static std::unique_ptr<PackUpload> g_pack_up;        // the file on its way to the GPU
+constexpr double kPackBudgetMs = 2.0;
+constexpr size_t kPackSlice = 1u << 20;              // bytes a GL call uploads, about
+constexpr uint32_t kPackIdle = 60;                   // frames undrawn before a texture may go
+constexpr uint32_t kPackRetry = 600;
+
+// EXT_texture_compression_s3tc and ARB/EXT_texture_compression_bptc, which the loaders lack.
+static GLenum pack_gl_format(texpack::Format f) {
+    switch (f) {
+    case texpack::Format::RGBA8: return GL_RGBA8;
+    case texpack::Format::BC1: return 0x83F1;  // COMPRESSED_RGBA_S3TC_DXT1
+    case texpack::Format::BC2: return 0x83F2;
+    case texpack::Format::BC3: return 0x83F3;
+    case texpack::Format::BC7: return 0x8E8C;  // COMPRESSED_RGBA_BPTC_UNORM
+    }
+    return GL_RGBA8;
+}
+static bool pack_format_ok(texpack::Format f) {
+    if (f == texpack::Format::RGBA8) return true;
+    static bool s3tc = false, bptc = false;
+    static const bool looked = [] {
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n; i++) {
+            const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+            if (!e) continue;
+            s3tc |= !strcmp(e, "GL_EXT_texture_compression_s3tc");
+            bptc |= !strcmp(e, "GL_ARB_texture_compression_bptc") || !strcmp(e, "GL_EXT_texture_compression_bptc");
+        }
+        return true;
+    }();
+    (void)looked;
+    return f == texpack::Format::BC7 ? bptc : s3tc;
+}
+
+// The file's texture for a draw, or null while the game's own is to be drawn.
+static const PackTex* pack_texture(int id) {
+    const auto [it, fresh] = g_pack_tex.try_emplace(id);
+    PackTex& t = it->second;
+    t.last_used = g_render_frame;
+    if (fresh) texpack::request(id);
+    if (t.state == PackTex::NoRoom && g_render_frame >= t.retry) {
+        size_t idle = 0;
+        for (const auto& [other, o] : g_pack_tex)
+            if (o.state == PackTex::Ready && g_render_frame - o.last_used > kPackIdle) idle += o.bytes;
+        if (g_pack_bytes - idle + t.bytes <= texpack::memory_limit()) {
+            t.state = PackTex::Loading;
+            t.bytes = 0;
+            texpack::request(id);
+        } else {
+            t.retry = g_render_frame + kPackRetry;
+        }
+    }
+    return t.state == PackTex::Ready ? &t : nullptr;
+}
+
+// The game's filtering for a picture of another size. A picture k times as large has log2(k)
+// levels above the game's top one, so the game's level limits move down by that many. Where
+// the game has no mipmaps, the picture's are used down to the game's own size and no further:
+// a large picture drawn small does not shimmer, and nothing is softer than it was.
+static GLuint pack_sampler(uint32_t mode0, uint32_t mode1, const GlTex& g, const PackTex& t) {
+    const uint32_t up = (uint32_t)std::lround(std::max(0.0f, log2f((float)t.w / (float)g.w)) * 16.0f);
+    const uint32_t mip = (mode0 >> 5) & 3;
+    const bool game_mips = mip && g.levels > 1, mips = t.levels > 1 && (game_mips || ((mode0 >> 7) & 1));
+    static std::unordered_map<uint64_t, GLuint> samplers;
+    const uint64_t key = (uint64_t)(mode0 & 0x3FFFFF) | (uint64_t)(mode1 & 0xFFFF) << 22 | (uint64_t)game_mips << 38 |
+                         (uint64_t)mips << 39 | (uint64_t)up << 40;
+    GLuint& s = samplers[key];
+    if (s) return s;
+    glGenSamplers(1, &s);
+    static const GLenum wrap[4] = {GL_CLAMP_TO_EDGE, GL_REPEAT, GL_MIRRORED_REPEAT, GL_REPEAT};
+    glSamplerParameteri(s, GL_TEXTURE_WRAP_S, wrap[mode0 & 3]);
+    glSamplerParameteri(s, GL_TEXTURE_WRAP_T, wrap[(mode0 >> 2) & 3]);
+    glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, (mode0 >> 4) & 1 ? GL_LINEAR : GL_NEAREST);
+    const bool lin = (mode0 >> 7) & 1;
+    GLenum mf = lin ? GL_LINEAR : GL_NEAREST;
+    if (mips && game_mips && mip == 1) mf = lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
+    else if (mips) mf = lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
+    glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, mf);
+    set_lod_bias(s, (int8_t)((mode0 >> 9) & 0xFF) / 32.0f);
+    const float k = up / 16.0f, lo = game_mips ? (mode1 & 0xFF) / 16.0f : 0.0f;
+    glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, lo > 0.0f ? lo + k : 0.0f);
+    glSamplerParameterf(s, GL_TEXTURE_MAX_LOD, (game_mips ? ((mode1 >> 8) & 0xFF) / 16.0f : 0.0f) + k);
+    return s;
+}
+
+static void pack_drop_all() {
+    for (auto& [id, t] : g_pack_tex)
+        if (t.tex) glDeleteTextures(1, &t.tex);
+    g_pack_tex.clear();
+    g_pack_bytes = 0;
+    if (g_pack_up) {
+        texpack::release(g_pack_up->file.image);
+        if (g_pack_up->t.tex) glDeleteTextures(1, &g_pack_up->t.tex);
+        g_pack_up.reset();
+    }
+}
+
+// Deletes textures not drawn lately, the oldest first, until `need` more bytes fit.
+static bool pack_make_room(size_t need) {
+    const size_t limit = texpack::memory_limit();
+    while (g_pack_bytes + need > limit) {
+        auto oldest = g_pack_tex.end();
+        for (auto it = g_pack_tex.begin(); it != g_pack_tex.end(); ++it)
+            if (it->second.state == PackTex::Ready && g_render_frame - it->second.last_used > kPackIdle &&
+                (oldest == g_pack_tex.end() || it->second.last_used < oldest->second.last_used))
+                oldest = it;
+        if (oldest == g_pack_tex.end()) return false;
+        glDeleteTextures(1, &oldest->second.tex);
+        g_pack_bytes -= oldest->second.bytes;
+        g_pack_tex.erase(oldest);
+    }
+    return true;
+}
+
+// Gives the file in g_pack_up its texture, still empty. False when the game's stays.
+static bool pack_begin(PackUpload& u) {
+    const texpack::Image& im = u.file.image;
+    const std::string name = texpack::file_name(u.file.id);
+    static GLint max_side = 0;
+    if (!max_side) glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_side);
+    u.t.w = im.levels[0].w;
+    u.t.h = im.levels[0].h;
+    const char* why = nullptr;
+    if (!pack_format_ok(im.format)) why = "this graphics driver does not take its compression";
+    else if ((GLint)std::max(u.t.w, u.t.h) > max_side) why = "it is larger than this graphics driver takes";
+    if (why) {
+        fprintf(stderr, "[textures] %s: %s (%s). The game's own texture is drawn.\n", name.c_str(), why,
+                texpack::format_name(im.format));
+        u.t.state = PackTex::Failed;
+        return false;
+    }
+    // One picture with no smaller levels gets them made here, unless its name says that the
+    // levels are pictures of their own.
+    const bool make = im.levels.size() == 1 && im.format == texpack::Format::RGBA8 && !texpack::arbitrary_mips(u.file.id);
+    u.t.levels = (uint32_t)im.levels.size();
+    if (make) while (std::max(u.t.w, u.t.h) >> u.t.levels) u.t.levels++;
+    for (uint32_t l = 0; l < u.t.levels; l++)
+        u.t.bytes += texpack::level_bytes(im.format, std::max(u.t.w >> l, 1u), std::max(u.t.h >> l, 1u));
+    if (!pack_make_room(u.t.bytes)) {
+        static bool said = false;
+        if (!said)
+            fprintf(stderr, "[textures] the pack's textures in view need more than %zu MB. Some of the game's own are drawn. "
+                            "Graphics > Textures > Texture pack memory raises the limit.\n", texpack::memory_limit() >> 20);
+        said = true;
+        u.t.state = PackTex::NoRoom;
+        u.t.retry = g_render_frame + kPackRetry;
+        return false;
+    }
+    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {}  // earlier ones are not this file's
+    glGenTextures(1, &u.t.tex);
+    glBindTexture(GL_TEXTURE_2D, u.t.tex);
+    const GLenum fmt = pack_gl_format(im.format);
+#ifdef GCN_GL_ES
+    glTexStorage2D(GL_TEXTURE_2D, (GLsizei)u.t.levels, fmt, u.t.w, u.t.h);
+#else
+    for (uint32_t l = 0; l < u.t.levels; l++)
+        glTexImage2D(GL_TEXTURE_2D, (GLint)l, fmt, std::max(u.t.w >> l, 1u), std::max(u.t.h >> l, 1u), 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
+#endif
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)u.t.levels - 1);
+    if (const GLenum e = glGetError(); e != GL_NO_ERROR) {
+        fprintf(stderr, "[textures] %s: the graphics driver has no memory for it (0x%04X). The game's own texture is drawn.\n",
+                name.c_str(), e);
+        glDeleteTextures(1, &u.t.tex);
+        u.t.tex = 0;
+        u.t.bytes = 0;
+        u.t.state = PackTex::Failed;
+        return false;
+    }
+    g_pack_bytes += u.t.bytes;
+    return true;
+}
+
+// Uploads one slice of g_pack_up. True once all of it is there.
+static bool pack_step(PackUpload& u) {
+    const texpack::Image& im = u.file.image;
+    const texpack::Level& l = im.levels[u.level];
+    const bool blocks = im.format != texpack::Format::RGBA8;
+    const uint32_t row_h = blocks ? 4 : 1;
+    const size_t row_bytes = texpack::level_bytes(im.format, l.w, row_h);
+    const uint32_t rows = std::min<uint32_t>(l.h - u.row, (uint32_t)std::max<size_t>(kPackSlice / row_bytes, 1) * row_h);
+    const uint8_t* px = im.data.data() + l.offset + u.row / row_h * row_bytes;
+    glBindTexture(GL_TEXTURE_2D, u.t.tex);
+    if (blocks)
+        glCompressedTexSubImage2D(GL_TEXTURE_2D, (GLint)u.level, 0, (GLint)u.row, l.w, rows, pack_gl_format(im.format),
+                                  (GLsizei)texpack::level_bytes(im.format, l.w, rows), px);
+    else
+        glTexSubImage2D(GL_TEXTURE_2D, (GLint)u.level, 0, (GLint)u.row, l.w, rows, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    u.row += rows;
+    if (u.row < l.h) return false;
+    u.row = 0;
+    if (++u.level < im.levels.size()) return false;
+    if (im.levels.size() < u.t.levels) glGenerateMipmap(GL_TEXTURE_2D);
+    return true;
+}
+
+static void pack_frame() {
+    if (texpack::poll()) {
+        pack_drop_all();
+        for (auto& [id, g] : g_textures) g.pack = g.efb ? -1 : texpack::find(g.name);
+    }
+    if (!texpack::active()) return;
+    // GCN_TEXPACK_LOG: each file, and a line each time the last one waiting is done.
+    static struct { std::chrono::steady_clock::time_point t0; int files = 0; size_t bytes = 0; double read = 0, up = 0, worst = 0; } run;
+    const auto t0 = std::chrono::steady_clock::now();
+    glActiveTexture(GL_TEXTURE0);
+    if (g_pack_bytes > texpack::memory_limit()) pack_make_room(0);  // the player lowered it
+    bool worked = false;
+    do {
+        if (!g_pack_up) {
+            auto u = std::make_unique<PackUpload>();
+            if (!texpack::take(u->file)) break;
+            g_pack_up = std::move(u);
+            worked = true;
+            g_pack_up->t.last_used = g_render_frame;
+            const bool ok = g_pack_up->file.ok;
+            if (!ok) g_pack_up->t.state = PackTex::Failed;
+            if (!ok || !pack_begin(*g_pack_up)) {
+                texpack::release(g_pack_up->file.image);
+                g_pack_tex[g_pack_up->file.id] = g_pack_up->t;
+                g_pack_up.reset();
+                continue;
+            }
+        }
+        worked = true;
+        PackUpload& u = *g_pack_up;
+        const auto ts = std::chrono::steady_clock::now();
+        const bool done = pack_step(u);
+        u.ms += ms_since(ts);
+        if (!done) continue;
+        u.t.state = PackTex::Ready;
+        if (texpack::logging()) {
+            if (!run.files) run.t0 = t0;
+            run.files++;
+            run.bytes += u.t.bytes;
+            run.read += u.file.ms;
+            run.up += u.ms;
+            fprintf(stderr, "[textures] f%u %s: %ux%u %s, %u levels, %zu KB, read %.1f ms, upload %.1f ms\n", g_render_frame,
+                    texpack::file_name(u.file.id).c_str(), u.t.w, u.t.h, texpack::format_name(u.file.image.format), u.t.levels,
+                    u.t.bytes >> 10, u.file.ms, u.ms);
+        }
+        texpack::release(u.file.image);
+        g_pack_tex[u.file.id] = u.t;
+        g_pack_up.reset();
+    } while (ms_since(t0) < kPackBudgetMs);
+    texpack::Stats st;
+    st.bytes = g_pack_bytes;
+    for (const auto& [id, t] : g_pack_tex) {
+        st.shown += t.state == PackTex::Ready;
+        st.loading += t.state == PackTex::Loading;
+    }
+    texpack::set_stats(st);
+    if (!texpack::logging()) return;
+    if (worked) run.worst = std::max(run.worst, ms_since(t0));
+    if (run.files && !st.loading) {
+        fprintf(stderr, "[textures] f%u %d files done in %.0f ms: %zu MB, read %.0f ms, upload %.1f ms, worst frame %.2f ms; "
+                        "the pack holds %zu MB\n", g_render_frame, run.files, ms_since(run.t0), run.bytes >> 20, run.read, run.up,
+                run.worst, g_pack_bytes >> 20);
+        run = {};
+    }
 }
 
 static inline int32_t sx11(uint32_t v) { return (int32_t)(v << 21) >> 21; }
@@ -2483,6 +2785,13 @@ static void apply_state(const PixelState& st, int prim) {
                 continue;
             }
         }
+        // The pack's picture of this texture, once it is on the GPU. Which it is changes only
+        // between frames (pack_frame), so the id still says what a unit holds.
+        const PackTex* pt = gt && gt->pack >= 0 && !gt->efb ? pack_texture(gt->pack) : nullptr;
+        if (pt) {
+            const uint32_t base = m < 4 ? 0x80 + m : 0xA0 + (m - 4);
+            sampler = pack_sampler(bp[base], bp[base + 4], *gt, *pt);
+        }
         const bool tex_held = g_applied.valid && g_applied.tex_id[m] == id && g_applied.tex_sub[m] == sub;
         const bool samp_held = g_applied.valid && g_applied.sampler[m] == sampler;
         if (tex_held && samp_held) continue;
@@ -2490,7 +2799,7 @@ static void apply_state(const PixelState& st, int prim) {
         if (!tex_held) {
             g_astat.texbind++;
             if (sub) glBindTexture(GL_TEXTURE_2D, eye_grab_for(id).tex);
-            else glBindTexture(GL_TEXTURE_2D, gt ? gt->tex : 0);
+            else glBindTexture(GL_TEXTURE_2D, pt ? pt->tex : gt ? gt->tex : 0);
             g_applied.tex_id[m] = id;
             g_applied.tex_sub[m] = sub;
         }
@@ -5743,6 +6052,7 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
         evict_textures(b);
         const double ms_evict = frametime_on() ? ms_since(t_start) : 0.0;
         upload_textures(b);
+        pack_frame();
         ms_tex = frametime_on() ? ms_since(t_start) : 0.0;
         if (frametime_on() && ms_tex > 5.0) {
             size_t bytes = 0;
