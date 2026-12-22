@@ -390,6 +390,11 @@ uint64_t input_replay_take_jump(uint64_t count) {
     if (g_jump_pos >= g_jumps.size() || g_jumps[g_jump_pos].at > count) return 0;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
+        if (!replay_running()) {  // played on from the replay's end: what is left is not this run's
+            g_next_jump_at = UINT64_MAX;
+            g_jump_pos = g_jumps.size();
+            return 0;
+        }
         parted("a clock jump", g_jumps[g_jump_pos].lo, g_jumps[g_jump_pos].hi);
     }
     const uint64_t edges = g_jumps[g_jump_pos++].edges;

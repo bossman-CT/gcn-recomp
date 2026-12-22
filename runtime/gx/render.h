@@ -207,6 +207,12 @@ struct PeekSnapshot {
     std::vector<PeekRegion> regions;
 };
 constexpr uint32_t kPeekLag = 3;
+// How long the guest waits for the renderer where going on without it would change what the
+// guest reads: a frame taken off the queue (which may hold a depth marker), a depth snapshot, a
+// copy's write-back. A renderer held up for seconds by shader builds or a busy PC is only late,
+// and an answer given without it makes the run depend on the host: its replay parts. The limit
+// is only for a renderer that is gone. No frame waits longer than it did for a live one.
+constexpr int kRendererGoneSeconds = 30;
 void peek_snapshot_done(PeekSnapshot&& s);
 // Set by a renderer that makes the snapshots -- without one, a depth read gives 0.
 extern std::atomic<bool> g_renderer_peeks;

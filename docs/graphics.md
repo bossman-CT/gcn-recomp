@@ -1388,7 +1388,11 @@ batch, so it cannot be handed the EFB as it stands at its read. Instead:
 So a read is the depth as the GPU had it, three frames ago: the same test made a few
 frames late, which a light's visibility does not show. It cannot be the current frame's.
 The value is a function of what the guest did and of how frames are drawn, not of timing, so
-a replay repeats it. It does depend on the drawing: at a model's edge the depth at a pixel
+a replay repeats it. That holds only while the guest gets the real snapshot. Limits on the wait
+(2 s for a frame taken off the queue and for a snapshot, 200 ms for the GPU) once gave a read of
+0 when a busy PC built shaders, and the replay of such a run parted there. The guest now waits
+for a live renderer however late it is; after 30 s (`kRendererGoneSeconds`) it goes on without
+one, and says that a replay can part there. It does depend on the drawing: at a model's edge the depth at a pixel
 can differ between internal scales, and the widescreen map moves the point read. Replays
 compared at internal scales 1 and 4 stayed identical; at different aspect ratios the state can differ for
 a frame while a test's result is changing, so peers that compare state need the same aspect

@@ -5897,11 +5897,15 @@ static void peek_publish() {
         PeekPending& p = g_peek_pending.front();
         const bool older = p.batch < g_peek_batch;
         const auto t0 = peeklog ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const GLenum r = glClientWaitSync(p.fence, GL_SYNC_FLUSH_COMMANDS_BIT, older ? 200000000ull : 0ull);
+        GLenum r = glClientWaitSync(p.fence, GL_SYNC_FLUSH_COMMANDS_BIT, older ? 200000000ull : 0ull);
+        // A GPU that other programs keep busy is only late: filing the snapshot empty would give
+        // the guest a depth of 0 that a replay does not see (kRendererGoneSeconds).
+        for (int i = 1; older && r == GL_TIMEOUT_EXPIRED && i < 5 * kRendererGoneSeconds; i++)
+            r = glClientWaitSync(p.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 200000000ull);
         const bool done = r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED;
         if (!done) {
             if (!older) break;
-            fprintf(stderr, "[peek] depth read-back of frame %u not done after 200 ms\n", p.frame);
+            fprintf(stderr, "[peek] depth read-back of frame %u not done after %d s\n", p.frame, kRendererGoneSeconds);
         }
         PeekSnapshot s;
         s.frame = p.frame;

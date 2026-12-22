@@ -63,24 +63,24 @@ void submit_batch(std::unique_ptr<Batch> b) {
     StallTimer stall(Stall::RenderFull);
     // Wait for room, which throttles the guest to the renderer's rate. The timeout is
     // only a safety valve: if nothing is consuming at all (no window, a stalled render
-    // thread) the guest must not block forever, so drop the oldest frame instead. Not
-    // while frames are dumped: the dumps are numbered by the frames presented, and a frame
-    // dropped once (a renderer held up for 2 s by a shader build, or a busy host) put every
-    // dump after it one frame behind the guest's, so a replay compared with its baseline
-    // showed other moments from there on, though the guest ran the same.
+    // thread) the guest must not block forever, so drop the oldest frame instead. It was 2 s,
+    // which a renderer held up by a shader build on a busy host reached: the dropped frame took
+    // its depth marker with it, the guest read 0 there, and the replay parted (see
+    // kRendererGoneSeconds). Never while frames are dumped: the dumps are numbered by the
+    // frames presented, and one frame dropped put every dump after it one behind the guest's.
     const auto room = [] { return g_queue.size() < kMaxQueuedBatches; };
-    while (!g_q_cv.wait_for(lk, std::chrono::seconds(2), room)) {
-        if (g_keep_every_frame) {
-            static uint32_t waited;
-            if (waited++ < 8) fprintf(stderr, "[gx] the renderer took no frame for 2 s: waiting for it (frames are dumped)\n");
-            continue;
-        }
+    for (int waited = 0; !g_q_cv.wait_for(lk, std::chrono::seconds(2), room);) {
+        waited += 2;
+        static uint32_t said;
+        if (waited == 2 && said++ < 8) fprintf(stderr, "[gx] the renderer took no frame for 2 s: waiting for it\n");
+        if (g_keep_every_frame || waited < kRendererGoneSeconds) continue;
         if (!g_queue.empty()) {
             g_queue.pop_front();
             static uint32_t dropped;
             if (dropped++ < 8)
-                fprintf(stderr, "[gx] the renderer took no frame for 2 s: a frame was dropped, so the presented frames "
-                                "from here are one more behind the guest's\n");
+                fprintf(stderr, "[gx] the renderer took no frame for %d s: a frame was dropped, so the presented frames "
+                                "from here are one more behind the guest's, and a replay of this run can part here\n",
+                        kRendererGoneSeconds);
         }
         break;
     }
@@ -1783,8 +1783,8 @@ void copy_writebacks_land(uint32_t frames) {
         Writeback& w = g_wb.front();
         if (!w.ready) {
             StallTimer stall(Stall::Finish);
-            if (!g_wb_cv.wait_for(lk, std::chrono::seconds(2), [&w] { return w.ready; })) {
-                fprintf(stderr, "[copy] write-back of %08X not done after 2 s; going on without it\n", w.dest);
+            if (!g_wb_cv.wait_for(lk, std::chrono::seconds(kRendererGoneSeconds), [&w] { return w.ready; })) {
+                fprintf(stderr, "[copy] write-back of %08X not done after %d s; going on without it\n", w.dest, kRendererGoneSeconds);
                 g_wb.pop_front();
                 continue;
             }
@@ -1860,8 +1860,8 @@ uint32_t peek_lookup(uint32_t frame, uint32_t group, uint32_t x, uint32_t y) {
                 if (on) fprintf(stderr, "[peek] guest waited %.3f ms for the snapshot of frame %u\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), frame);
             }
         } report{peeklog, t0, frame};
-        if (!g_peek_cv.wait_for(lk, std::chrono::seconds(2), [&] { return (s = find()) != nullptr; })) {
-            fprintf(stderr, "[peek] no depth for frame %u after 2 s; reading 0 until the renderer catches up\n", frame);
+        if (!g_peek_cv.wait_for(lk, std::chrono::seconds(kRendererGoneSeconds), [&] { return (s = find()) != nullptr; })) {
+            fprintf(stderr, "[peek] no depth for frame %u after %d s; reading 0 until the renderer catches up, and a replay of this run can part here\n", frame, kRendererGoneSeconds);
             g_peek_stuck = true;
             return 0;
         }
