@@ -232,6 +232,20 @@ PlatFile* plat_open_read(const char* path) {
     return new PlatFile{h};
 }
 
+PlatFile* plat_open_read_utf8(const std::string& path) {
+    const std::filesystem::path p(std::u8string(path.begin(), path.end()));
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    return new PlatFile{h};
+}
+
+void plat_close(PlatFile* f) {
+    if (!f) return;
+    CloseHandle(f->h);
+    delete f;
+}
+
 bool plat_read_at(PlatFile* f, uint64_t offset, void* dst, uint32_t len) {
     if (!f) return false;
     // One event per thread rather than per read: the game streams assets off the disc
@@ -447,6 +461,14 @@ PlatFile* plat_open_read(const char* path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return nullptr;
     return new PlatFile{fd};
+}
+
+PlatFile* plat_open_read_utf8(const std::string& path) { return plat_open_read(path.c_str()); }
+
+void plat_close(PlatFile* f) {
+    if (!f) return;
+    close(f->fd);
+    delete f;
 }
 
 bool plat_read_at(PlatFile* f, uint64_t offset, void* dst, uint32_t len) {

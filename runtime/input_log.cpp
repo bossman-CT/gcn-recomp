@@ -1,5 +1,6 @@
 // Input logging and replay. See input_log.h.
 #include "input_log.h"
+#include "mods.h"
 #include "runtime.h"
 #include "platform.h"
 #include <cstdio>
@@ -103,6 +104,10 @@ struct SettingRecord { uint32_t frame; std::string key, value; };
 std::vector<SettingRecord> g_setting_replay;  // in the order logged
 size_t g_setting_pos;                          // first not yet applied
 
+// ---- mods (mods.h) ----
+std::vector<std::string> g_replay_mods;  // the folders the log names, in order
+uint64_t g_replay_mods_digest;
+
 // The first time the replay makes a jump or a pose read outside the polls the recording
 // made it between: where the replay parted from its recording. Said once; the replay goes on.
 void parted(const char* what, uint32_t lo, uint32_t hi) {
@@ -154,6 +159,8 @@ bool input_log_start(const std::string& dir, const std::string& memcard_path, lo
     fprintf(g_out, "# jump <back-edge count> <edges>: the clock caught up with the host there (decimal)\n");
     fprintf(g_out, "# pose <kind> <read> <valid> <values...>: what the game's Nth read of that pose saw, from there on\n");
     fprintf(g_out, "# setting <frame> <key> <value>: a setting the game reads, from the end of that submitted frame on\n");
+    // Only with mods on: "# mods <digest> <files>", then "# mod <folder>" for each, in order.
+    fputs(mods::log_lines().c_str(), g_out);
     fflush(g_out);
     if (plat_readable(memcard_path.c_str())) {
         if (!copy_file(memcard_path, dir + "/memcard_a.raw"))
@@ -215,6 +222,13 @@ bool input_replay_load(const std::string& dir, std::string& memcard_out) {
             unsigned long long etick;
             if (sscanf(line, "# gcn-recomp input log v%d", &version) == 1) continue;
             if (sscanf(line, "# epoch %lld", &epoch) == 1) rtc_set_base((time_t)epoch);
+            unsigned long long mdigest;
+            if (sscanf(line, "# mods %16llx", &mdigest) == 1) g_replay_mods_digest = mdigest;
+            if (!strncmp(line, "# mod ", 6)) {
+                std::string name = line + 6;
+                while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) name.pop_back();
+                if (mods::good_folder_name(name)) g_replay_mods.push_back(name);
+            }
             const int ends = sscanf(line, "# end %u %u %llu", &end_poll, &end_frame, &etick);
             if (ends >= 2) end_key = version >= 2 ? end_poll : end_frame;
             if (ends == 3) end_tick = etick;
@@ -314,6 +328,12 @@ bool input_replay_load(const std::string& dir, std::string& memcard_out) {
             memcard_out.empty() ? "" : " (with its card snapshot)",
             g_replay_by_frame ? " (v1 log: keyed by frame, so only approximate)" : "");
     return true;
+}
+
+bool input_replay_mods(std::vector<std::string>& folders, uint64_t& digest) {
+    folders = g_replay_mods;
+    digest = g_replay_mods_digest;
+    return g_replay_loaded;
 }
 
 void input_log_jump(uint64_t at, uint64_t edges) {

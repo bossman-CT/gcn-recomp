@@ -162,6 +162,27 @@ Typed<int>& choice(const char* key, const char* path, const char* label, std::in
 Typed<int>& choice(const char* key, const char* path, const char* label, const std::vector<const char*>& names,
                    int def = 0);
 
+// A line of text in settings.txt, for a page that draws it itself: a list of folders, say. It is
+// not one of all(), the guest cannot read it, and replays do not carry it. Main thread. The value
+// is one line, and an empty one is not written.
+class Text {
+public:
+    Text(const char* key, const char* help) : key_(key), help_(help) {}
+    const char* key() const { return key_; }
+    const char* help_text() const { return help_; }
+    const std::string& get() const { return value_; }
+    void set(const std::string& v);  // marks settings.txt for saving if it changes
+    bool overridden() const { return overridden_; }  // by --set, for this run only
+
+private:
+    friend struct Access;
+    const char *key_, *help_;
+    std::string value_, file_text_;
+    bool overridden_ = false;
+};
+Text& text(const char* key, const char* help);
+const std::vector<Text*>& texts();
+
 // Every setting, in the order they were made; and one by its key, or null.
 const std::vector<Setting*>& all();
 Setting* find(const char* key);

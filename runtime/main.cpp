@@ -15,6 +15,7 @@
 #include "overlay.h"
 #include "settings.h"
 #include "netplay.h"
+#include "mods.h"
 #include "save_data.h"
 #ifdef GCN_OPENXR
 #include "xr_desktop.h"
@@ -400,6 +401,8 @@ int main(int argc, char** argv) {
             fprintf(stderr, "netplay needs the virtual clock (not GCN_CLOCK=host)\n");
             return 1;
         }
+        mods::start(iso);
+        netplay::add_check("mods", mods::summary);
         // The variables that change what the guest does (docs/diagnostics.md).
         netplay::add_check("GCN_CPU_SCALE", [] { const char* e = getenv("GCN_CPU_SCALE"); return std::string(e ? e : ""); });
         netplay::add_check("GCN_VI_RATE", [] { const char* e = getenv("GCN_VI_RATE"); return std::string(e ? e : ""); });
@@ -414,6 +417,7 @@ int main(int argc, char** argv) {
         if (!input_replay_load(replay_dir, replay_card)) return 1;
         if (!replay_card.empty()) g_memcard_path = replay_card.c_str();
     }
+    if (!netplay::wanted()) mods::start(iso);  // after the replay, whose log says which mods it had
     // A run on the player's own card (not a replay's or a netplay session's copy) backs it up
     // first, before the game can write to it. Settings are loaded by now (overlay::startup).
     save_data::start_backup();

@@ -103,4 +103,6 @@ std::string plat_exe_dir();
 // A read-only file supporting concurrent positional reads.
 struct PlatFile;
 PlatFile* plat_open_read(const char* path);
+PlatFile* plat_open_read_utf8(const std::string& path);  // the same for a path in UTF-8, on Windows too
+void plat_close(PlatFile* f);
 bool plat_read_at(PlatFile* f, uint64_t offset, void* dst, uint32_t len);

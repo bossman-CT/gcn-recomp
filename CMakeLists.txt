@@ -459,6 +459,7 @@ function(gcn_add_game)
   list(REMOVE_ITEM CORE_SOURCES
     ${RT}/main.cpp ${RT}/input_map.cpp ${RT}/input_ports.cpp ${RT}/ffb.cpp ${RT}/audio.cpp ${RT}/audio_sdl.cpp ${RT}/png.cpp ${RT}/record.cpp
     ${RT}/overlay.cpp ${RT}/overlay_pages.cpp ${RT}/perf_overlay.cpp ${RT}/controls_page.cpp ${RT}/save_data_page.cpp
+    ${RT}/mods_page.cpp
     ${RT}/gx/render_gl.cpp ${RT}/gx/gl_load.cpp ${RT}/gx/shadergen.cpp)
   list(APPEND CORE_SOURCES ${RT}/audio_stub.cpp ${RT}/input_ports_stub.cpp)
   # The benchmark compiles the game's SOURCES too (gcn_add_game), and a game's eye hook
@@ -650,6 +651,14 @@ function(gcn_add_game)
       ${RT}/gx/texture_pack_file.cpp)
     _gcn_set_standards(gcn_texture_pack_test)
     target_include_directories(gcn_texture_pack_test PRIVATE ${RT})
+  endif()
+
+  # tests/mods_test.cpp: what the mod loader refuses, on a folder it makes itself.
+  # `ninja gcn_mods_test`, then run it.
+  if(NOT ANDROID AND NOT GCN_VISIONOS AND NOT TARGET gcn_mods_test)
+    add_executable(gcn_mods_test EXCLUDE_FROM_ALL ${GCN_RECOMP_DIR}/tests/mods_test.cpp ${RT}/mods_file.cpp)
+    _gcn_set_standards(gcn_mods_test)
+    target_include_directories(gcn_mods_test PRIVATE ${RT})
   endif()
 
   if(HAVE_GAME_ISO AND NOT GCN_BENCH_ONLY AND NOT GCN_VISIONOS)
