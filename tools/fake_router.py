@@ -37,9 +37,15 @@ class State:
 
     def reset(self, refuse_lease=False, chunked=False, upnp=True, natpmp=True, natpmp_port_shift=0,
               bad_chunk=None, location_host="127.0.0.1", extra_locations=0, control_url="/ctl/IPConn",
-              url_base=None, external_ip=EXTERNAL_IP, natpmp_wrong_source=False, junk_kb=0, mutate=None):
+              url_base=None, external_ip=EXTERNAL_IP, natpmp_wrong_source=False, junk_kb=0, mutate=None,
+              refuse_adds=(), longest_lease=None):
         with self.lock:
             self.mappings = {}       # (proto, port) -> (client, lease)
+            self.ends = {}           # the same -> when its lease ends (None: never)
+            self.lapsed = 0          # mappings that ended before they were renewed or removed
+            self.adds = 0            # requests for a mapping
+            self.refuse_adds = refuse_adds              # refuse these of them, counted from 1
+            self.longest_lease = longest_lease          # NAT-PMP grants no more than this
             self.log = []
             self.gets = 0            # description requests
             self.bad_chunk = bad_chunk                  # a chunk size line that does not fit
@@ -56,6 +62,17 @@ class State:
             self.upnp = upnp
             self.natpmp = natpmp
             self.natpmp_port_shift = natpmp_port_shift
+
+    # The lock is held for both.
+    def note_end(self, key):
+        end = self.ends.pop(key, None)
+        if end is not None and time.monotonic() > end:
+            self.lapsed += 1
+
+    def add(self, key, client, lease):
+        self.note_end(key)
+        self.mappings[key] = (client, lease)
+        self.ends[key] = time.monotonic() + lease if lease else None
 
 
 STATE = State()
@@ -134,11 +151,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 lease = int(tag(body, "NewLeaseDuration") or "0")
                 if STATE.refuse_lease and lease != 0:
                     return self.fault(725)
+                STATE.adds += 1
+                if STATE.adds in STATE.refuse_adds:
+                    return self.fault(501)
                 key = (tag(body, "NewProtocol"), int(tag(body, "NewExternalPort")))
-                STATE.mappings[key] = (tag(body, "NewInternalClient"), lease)
+                STATE.add(key, tag(body, "NewInternalClient"), lease)
                 return self.reply(200, self.envelope("AddPortMappingResponse", ""))
             if action == "DeletePortMapping":
                 key = (tag(body, "NewProtocol"), int(tag(body, "NewExternalPort")))
+                STATE.note_end(key)
                 if STATE.mappings.pop(key, None) is None:
                     return self.fault(714)
                 return self.reply(200, self.envelope("DeletePortMappingResponse", ""))
@@ -197,13 +218,21 @@ def natpmp_loop(sock, other):
                 proto = "UDP" if op == 1 else "TCP"
                 if lifetime == 0:
                     STATE.log.append(("natpmp", "delete"))
+                    STATE.note_end((proto, internal))
                     STATE.mappings.pop((proto, internal), None)
                     mapped = 0
                 else:
                     STATE.log.append(("natpmp", "map"))
-                    mapped = external + STATE.natpmp_port_shift
+                    STATE.adds += 1
+                    if STATE.adds in STATE.refuse_adds:
+                        reply_sock.sendto(struct.pack(">BBHIHHI", 0, 128 + op, 3, 1, internal, 0, 0), addr)
+                        continue
+                    # A renewal names the port it has, a new mapping gets the shifted one.
+                    renews = (proto, internal) in STATE.mappings
+                    mapped = external + (0 if renews else STATE.natpmp_port_shift)
+                    lifetime = min(lifetime, STATE.longest_lease or lifetime)
                     if not STATE.natpmp_wrong_source:
-                        STATE.mappings[(proto, internal)] = ("127.0.0.1", lifetime)
+                        STATE.add((proto, internal), "127.0.0.1", lifetime)
                 reply_sock.sendto(struct.pack(">BBHIHHI", 0, 128 + op, 0, 1, internal, mapped, lifetime), addr)
 
 
@@ -270,6 +299,28 @@ def main():
          ["mapped by NAT-PMP", "cannot be a public address"], [code], ["map", "address", "delete"], 0),
         ("a description full of near misses", dict(natpmp=False, junk_kb=200), {}, 0, ["mapped by UPnP", code], [], up, 1),
     ]
+    # The renewal: a lease of 4 s, held for 9 s or more ("hold" is the test's own). Renewed at half
+    # of it, so 5 requests or so. An "again" in the output says that a renewal failed.
+    renewed = "the router renewed the forwarding"
+    add, get, delete = up
+    held = [
+        ("UPnP renews the lease", dict(natpmp=False, hold=9), {"GCN_PORTMAP_LEASE": "4"}, 0, [renewed], ["asking again"],
+         lambda log: log[:2] == [add, get] and log[-1] == delete and log.count(add) >= 4, 1),
+        ("UPnP refuses a renewal twice", dict(natpmp=False, hold=7, refuse_adds=(2, 3)), {"GCN_PORTMAP_LEASE": "4"}, 0,
+         ["did not renew", renewed], [], lambda log: log[-1] == delete and log.count(add) >= 5, 1),
+        ("UPnP, permanent leases need none", dict(natpmp=False, hold=5, refuse_lease=True), {"GCN_PORTMAP_LEASE": "4"}, 0, [],
+         [renewed, "asking again"], lambda log: log == [add, add, get, delete], 1),
+        ("NAT-PMP renews the lease", dict(upnp=False, hold=9, natpmp_port_shift=3),
+         {"GCN_PORTMAP_LEASE": "4", "GCN_PORTMAP_ONLY": "natpmp"}, 0, [renewed], ["asking again", "another port"],
+         lambda log: log[:2] == ["map", "address"] and log[-1] == "delete" and log.count("map") >= 4, 0),
+        ("NAT-PMP grants less than asked", dict(upnp=False, hold=6, longest_lease=3),
+         {"GCN_PORTMAP_LEASE": "600", "GCN_PORTMAP_ONLY": "natpmp"}, 0, [renewed + " for 3 s"], ["asking again"],
+         lambda log: log[-1] == "delete" and log.count("map") >= 3, 0),
+        ("NAT-PMP refuses a renewal", dict(upnp=False, hold=6, refuse_adds=(2,)),
+         {"GCN_PORTMAP_LEASE": "4", "GCN_PORTMAP_ONLY": "natpmp"}, 0, ["did not renew", renewed], [],
+         lambda log: log[-1] == "delete" and log.count("map") >= 4, 0),
+    ]
+    cases += held
     rng = random.Random(7)
     for k in range(int(os.environ.get("FAKE_ROUTER_FUZZ", "25"))):
         cases.append((f"damaged description {k + 1}", dict(natpmp=False, mutate=random.Random(rng.random())), {}, None,
@@ -280,18 +331,21 @@ def main():
 
     failed = 0
     for i, (name, setup, extra, want_code, want_texts, bad_texts, want_log, max_gets) in enumerate(cases):
+        setup = dict(setup)
+        hold = setup.pop("hold", 0)
         STATE.reset(**{k: fill(v) for k, v in setup.items()})
         port = 40000 + i
         env = dict(os.environ, GCN_PORTMAP_SSDP=f"127.0.0.1:{ssdp_port}", GCN_PORTMAP_GATEWAY=f"127.0.0.1:{pmp_port}",
                    SDL_AUDIODRIVER="dummy")
         env.update({k: fill(v) for k, v in extra.items()})
         t0 = time.monotonic()
-        r = subprocess.run([exe, f"--netplay-portmap-test={port}"], env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([exe, f"--netplay-portmap-test={port}:{hold}"], env=env, capture_output=True, text=True, timeout=60)
         took = time.monotonic() - t0
         with STATE.lock:
             log = [a for _, a in STATE.log]
             left = dict(STATE.mappings)
             gets = STATE.gets
+            lapsed = STATE.lapsed
         problems = []
         if want_code is None:
             if r.returncode not in (0, 2):
@@ -304,8 +358,13 @@ def main():
         for t in bad_texts:
             if t in r.stderr:
                 problems.append(f"'{t}' in the output")
-        if want_log is not None and log != want_log:
+        if callable(want_log):
+            if not want_log(log):
+                problems.append(f"the router saw {log}")
+        elif want_log is not None and log != want_log:
             problems.append(f"the router saw {log}, not {want_log}")
+        if lapsed:
+            problems.append(f"the lease ended {lapsed} times before it was renewed")
         if left:
             problems.append(f"mappings left on the router: {left}")
         if name.startswith("damaged") and gets < 1:

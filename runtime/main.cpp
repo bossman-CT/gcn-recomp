@@ -451,8 +451,8 @@ int main(int argc, char** argv) {
     // The memory card is snapshotted into the log, and a replay runs on a scratch copy
     // of that snapshot rather than the real card.
     // Netplay (netplay.h): the handshake, before the boot loader reads the card and the fonts.
-    // Both players play on a scratch copy of the host's card, which a replay of either
-    // side's input log then starts from too.
+    // Each side plays on an empty card that it makes itself, the same on both; a replay of either
+    // side's input log starts from it too.
     // With the menu's screens the handshake waits for the window (connect_with_screen).
     const bool screens = netplay::wanted() && netplay::screens() && !headless;
     std::string netplay_card, real_card;

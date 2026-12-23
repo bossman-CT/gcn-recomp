@@ -262,11 +262,7 @@ Choice draw_connect() {
     case Step::Router: now = "Checking your connection"; break;
     case Step::Waiting: now = "Waiting for your friend to join"; break;
     case Step::Joining: now = "Looking for your friend's game"; break;
-    case Step::Card:
-        snprintf(b, sizeof b, "%s: %d%%", st.host ? "Your friend is here. Sending the match" : "Found it. Getting the match", (int)(st.card * 100));
-        now = b;
-        break;
-    case Step::Measuring: now = "Measuring the ping"; break;
+    case Step::Measuring: now = st.host ? "Your friend is here. Measuring the ping" : "Found it. Measuring the ping"; break;
     default:
         snprintf(b, sizeof b, "Ping %.0f ms, input delay %.0f ms. Starting the game", st.ping_ms, st.delay * 1000.0 / 120);
         now = b;

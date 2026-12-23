@@ -61,7 +61,7 @@ static void put64(uint8_t* p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (
 // must not be zero: it used to be, the serial came out zero, and a game's save points
 // took that as "no card" and never offered to save. Rewrites the header checksum.
 void MemCard::write_serial(uint8_t* h) {
-    uint64_t t = (uint64_t)(time(nullptr) - 946684800) * 40500000ull;  // an OSTime of now
+    uint64_t t = (uint64_t)((format_time_ ? format_time_ : (long long)time(nullptr)) - 946684800) * 40500000ull;  // an OSTime
     if (!t) t = 1;
     uint64_t rand = t;
     for (int i = 0; i < 12; i++) {
@@ -110,6 +110,18 @@ void MemCard::format() {
         put16(b + 0x00, cs);
         put16(b + 0x02, csi);
     }
+}
+
+bool MemCard::make_empty(const std::string& path, uint32_t size_mbit, long long formatted_at) {
+    MemCard c;
+    c.size_mbit_ = size_mbit;
+    c.data_.resize((size_t)size_mbit * 1024 * 1024 / 8);
+    c.format_time_ = formatted_at;
+    c.format();
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = fwrite(c.data_.data(), 1, c.data_.size(), f) == c.data_.size();
+    return fclose(f) == 0 && ok;
 }
 
 void MemCard::flush() {

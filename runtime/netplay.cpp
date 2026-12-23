@@ -70,9 +70,9 @@ using Clock = std::chrono::steady_clock;
 
 // ---- the protocol ----
 constexpr uint32_t kMagic = 0x504E4347;  // "GCNP"
-constexpr uint32_t kProtocol = 4;
+constexpr uint32_t kProtocol = 5;
 enum Type : uint8_t {
-    HELLO = 1, REJECT, WELCOME, CARD, CARD_ACK, READY, BOOT, INPUT, DESYNC, BYE, PING, PONG, START, START_ACK,
+    HELLO = 1, REJECT, WELCOME, READY, BOOT, INPUT, DESYNC, BYE, PING, PONG, START, START_ACK,
     CHALLENGE, PROOF,
 };
 constexpr int kTicksPerHash = 60;          // submitted frames between state hashes (GCN_NETPLAY_HASH_EVERY)
@@ -80,9 +80,8 @@ constexpr int kMaxDelay = 30;              // ticks
 constexpr size_t kMaxPacket = 1400;        // nothing larger is sent, and nothing larger is read
 constexpr size_t kMaxText = 1000;          // the longest string field
 // A hello and a proof are padded to this size, and a shorter one gets no answer. No answer to
-// one is larger (the welcome is at most kMaxPacket too, and no card data goes before the
-// joiner's first acknowledgement), so a hello with a forged sender address cannot make the host
-// send more to that address than the forger sent.
+// one is larger (the welcome is at most kMaxPacket too), so a hello with a forged sender address
+// cannot make the host send more to that address than the forger sent.
 constexpr size_t kHelloBytes = kMaxPacket;
 
 // ---- the secret ----
@@ -109,7 +108,7 @@ constexpr size_t kHelloBytes = kMaxPacket;
 // A guess needs an answer from the host for each try: see kWrongPerAddress and kWrongInAll. A
 // listener on the way who records a session can try secrets on its own; the rounds and a new
 // secret for each session are against that. The tags do not hide the packets: a listener can
-// read the inputs and the memory card.
+// read the inputs and the settings.
 //
 // A host on 127.0.0.1 has no secret unless --netplay-key asks for one: the same steps with an
 // empty one.
@@ -120,14 +119,9 @@ constexpr int kCookieS = 30;               // a cookie is good for this long, up
 constexpr int kWrongPerAddress = 5;        // wrong codes from one address, then nothing from it for kWrongWaitS
 constexpr int kWrongWaitS = 60;
 constexpr int kWrongInAll = 100000;        // wrong codes in all: then the host closes the session
-constexpr int kJoinQuietS = 3;             // host: a joiner that sends no acknowledgement for this long is dropped
+constexpr int kJoinQuietS = 3;             // host: a joiner that does not answer the welcome for this long is dropped
 constexpr int kBanS = 10;                  // and its address is ignored for this long
-constexpr uint8_t kCardAttempts = 3;       // a card that arrives damaged this often stops the join
-constexpr uint32_t kCardChunk = 1024;
-constexpr uint32_t kCardWindow = 32;       // chunks in flight
-// The memory card the EXI emulates (hw/exi.cpp: MemCard with 4 Mbit). A card of any other
-// size is refused: the host's build is the same as this one, so its card is this size too.
-constexpr uint32_t kCardBytes = 4u * 1024 * 1024 / 8;
+constexpr uint32_t kCardMbit = 4;          // the memory card that the EXI emulates (hw/exi.cpp)
 constexpr int kRing = 1024;                // ticks of input kept, each side
 constexpr uint32_t kMaxInputsPerPacket = 100;
 constexpr int kHashRing = 8;
@@ -479,6 +473,7 @@ std::atomic<bool> g_active{false};
 uint64_t g_fuzz_packets;     // --netplay-fuzz
 uint32_t g_fuzz_seed = 1;
 int g_portmap_test;          // --netplay-portmap-test
+int g_portmap_hold;          // its seconds
 uint64_t g_portmap_fuzz;     // --netplay-portmap-fuzz
 bool g_squat_test;           // --netplay-squat-test
 std::string g_digest_image;  // --netplay-disc-digest
@@ -492,6 +487,7 @@ sock_t g_sock = kNoSock;
 Addr g_peer;
 bool g_have_peer;
 long long g_epoch;
+void (*g_host_setup)(const std::string& card);  // set_host_setup
 std::string g_host_settings;
 bool g_fuzz;                 // the fuzz test: nothing is sent, a stop is an exception
 bool g_quiet;                // the fuzz test: nothing is printed
@@ -525,20 +521,14 @@ uint64_t g_disc_digest;
 std::string g_reject;                 // the host's refusal, on the joiner
 bool g_welcomed;                      // joiner: the session arrived; host: it was sent
 std::string g_peer_label, g_peer_toolchain;
-std::vector<uint8_t> g_card;          // host: what it sends; joiner: what has arrived
-uint32_t g_card_size;                 // the whole card
-uint64_t g_card_digest;
-uint32_t g_card_got;                  // joiner: bytes in order so far; host: what the joiner has acknowledged
-bool g_card_done, g_ready;            // joiner: card complete; host: the joiner said so
-bool g_card_acked;                    // host: the joiner acknowledged the welcome; card data may go
-uint8_t g_card_attempt;               // the card's attempt: the joiner counts one up when it arrives damaged
-std::string g_card_failed;            // joiner: why the card cannot arrive
-Clock::time_point g_peer_alive_at;    // host: the joiner's last acknowledgement (or the welcome)
+bool g_joined, g_ready;               // joiner: it took the welcome; host: the joiner said so
+bool g_pinged;                        // joiner: the host measures the round trip, so it has the READY
+Clock::time_point g_peer_alive_at;    // host: when the welcome went
 struct Ban { Addr addr; Clock::time_point until; };
 constexpr int kBans = 8;
 Ban g_bans[kBans];                    // host: addresses dropped in the handshake, ignored for a while
 int g_ban_next;
-Clock::time_point g_card_sent, g_welcome_resent, g_last_reject;
+Clock::time_point g_welcome_resent, g_last_reject;
 std::vector<uint8_t> g_welcome_pkt;   // host: kept, sent again on a repeated hello
 Clock::time_point g_ping_sent[64];    // host: when each PING went
 bool g_ping_answered[64];
@@ -948,22 +938,6 @@ void send_input() {
     send(w);
 }
 
-void send_card_window() {
-    // g_m held by the caller. Nothing before the joiner's first acknowledgement.
-    if (!g_card_acked) return;
-    for (uint32_t i = 0; i < kCardWindow; i++) {
-        const uint32_t off = g_card_got + i * kCardChunk;
-        if (off >= g_card_size) break;
-        Writer w(CARD);
-        const uint32_t len = std::min(kCardChunk, g_card_size - off);
-        w.u32(off);
-        w.u16((uint16_t)len);
-        w.bytes(g_card.data() + off, len);
-        send(w);
-    }
-    g_card_sent = Clock::now();
-}
-
 // `have_yours` tells the other side it need not answer: an answer to every BOOT would bounce
 // between the two for ever.
 void send_boot(bool have_yours) {
@@ -1103,8 +1077,8 @@ void on_proof(const uint8_t* p, Reader& r, const Addr& from) {
     // An old cookie, or a forged address: no answer. A joiner says hello again after a while.
     if (!netplay_auth::same(a.data(), cookie.data(), kTag) && !netplay_auth::same(b.data(), cookie.data(), kTag)) return;
     if (g_have_peer) {
-        // The same proof again: the welcome was lost. Again, but not faster than every 100 ms. No
-        // card data: that waits for the joiner's acknowledgement. Anyone else waits.
+        // The same proof again: the welcome was lost. Again, but not faster than every 100 ms.
+        // Anyone else waits.
         if (!same_addr(from, g_peer) || nonce != g_nonce_joiner || g_welcome_pkt.empty() || g_ready) return;
         if (now - g_welcome_resent < std::chrono::milliseconds(100)) return;
         g_welcome_resent = now;
@@ -1142,8 +1116,6 @@ void on_proof(const uint8_t* p, Reader& r, const Addr& from) {
     Writer w(WELCOME);
     w.bytes(g_nonce_host.data(), g_nonce_host.size());
     w.u64((uint64_t)g_epoch);
-    w.u32(g_card_size);
-    w.u64(g_card_digest);
     w.str(g_host_settings);
     w.str(GCN_BUILD_LABEL);
     w.str(GCN_BUILD_TOOLCHAIN);
@@ -1152,14 +1124,10 @@ void on_proof(const uint8_t* p, Reader& r, const Addr& from) {
         g_welcome_pkt = sealed(w);
     }
     g_welcomed = true;
-    g_card_acked = false;
-    g_card_got = 0;
-    g_card_attempt = 0;
     g_peer_alive_at = now;
     g_last_heard = now;
     send(w);
-    say("[netplay] player 2 joined from %s; sending the session and the %u-byte memory card\n",
-        addr_kind(from), g_card_size);
+    say("[netplay] player 2 joined from %s; sending the session\n", addr_kind(from));
     if (!g_peer_toolchain.empty() && g_peer_toolchain != GCN_BUILD_TOOLCHAIN)
         say("[netplay] note: player 2's build was made with %s, this one with %s. The source is the same, so "
             "the games should agree; a desync check stops the match if they do not.\n",
@@ -1210,21 +1178,13 @@ void drop_joiner(const char* why) {
     g_keyed = false;
     g_welcomed = false;
     g_welcome_pkt.clear();
-    g_card_got = 0;
-    g_card_acked = false;
-    g_card_attempt = 0;
 }
 
-// Host, in the handshake: the joiner must acknowledge within kJoinQuietS, or it is dropped: its
-// connection broke, and it may come back. And the card again when its acknowledgements stall. g_m held.
+// Host, in the handshake: the joiner must answer the welcome within kJoinQuietS, or it is dropped:
+// its connection broke, and it may come back. g_m held.
 void handshake_timers(Clock::time_point now) {
     if (!g_host || !g_welcomed || g_ready) return;
-    if (now - g_peer_alive_at > std::chrono::seconds(kJoinQuietS)) {
-        drop_joiner(g_card_acked ? "its acknowledgements stopped"
-                                 : "no answer to the welcome in 3 s");
-        return;
-    }
-    if (g_card_acked && now - g_card_sent > std::chrono::milliseconds(40)) send_card_window();
+    if (now - g_peer_alive_at > std::chrono::seconds(kJoinQuietS)) drop_joiner("no answer to the welcome in 3 s");
 }
 
 // One packet from the network. Anything from anyone but the other player is ignored, and
@@ -1280,107 +1240,35 @@ void on_packet(const uint8_t* p, size_t n, const Addr& from) {
     case WELCOME: {
         if (g_host || g_welcomed || !g_challenged) return;
         const long long epoch = (long long)r.u64();
-        const uint32_t size = r.u32();
-        const uint64_t dig = r.u64();
         std::string settings_text = r.str();
         std::string label = r.str(), toolchain = r.str();
         if (!r.ok) { g_bad++; return; }
-        if (size != kCardBytes || epoch < kEpochMin || epoch > kEpochMax) {
-            g_reject = "the host sent a session this build cannot use (a memory card of " + std::to_string(size) +
-                       " bytes, or a start time out of range)";
+        if (epoch < kEpochMin || epoch > kEpochMax) {
+            g_reject = "the host sent a session this build cannot use (a start time out of range)";
             g_cv.notify_all();
             return;
         }
         g_epoch = epoch;
-        g_card_size = size;
-        g_card_digest = dig;
-        g_card.assign(size, 0);
-        g_card_got = 0;
-        g_card_attempt = 0;
         // Only text: settings.cpp takes from it just the keys this build marks AffectsGuest,
         // each clamped to its range (apply_logged), and nothing else.
         g_host_settings = std::move(settings_text);
         g_peer_label = printable(label, 200);
         g_peer_toolchain = printable(toolchain, 200);
         g_welcomed = true;
-        {
-            // The acknowledgement that lets the card come.
-            Writer w(CARD_ACK);
-            w.u32(0);
-            w.u8(0);
-            send(w);
-        }
         g_cv.notify_all();
         break;
     }
-    case CARD: {
-        if (g_host || !g_welcomed || g_card_done) return;
-        const uint32_t off = r.u32();
-        const uint16_t len = r.u16();
-        const uint8_t* data = r.bytes(len);
-        if (!data || len == 0 || len > kCardChunk) { g_bad++; return; }
-        if (off == g_card_got && len <= g_card_size - off) {
-            memcpy(g_card.data() + off, data, len);
-            g_card_got += len;
-        }
-        bool whole = false;
-        if (g_card_got == g_card_size) {
-            Digest d;
-            d.add(g_card.data(), g_card.size());
-            whole = d.done() == g_card_digest;
-            if (!whole) {
-                // From the start again: the next attempt's acknowledgements tell the host so.
-                g_card_got = 0;
-                if (++g_card_attempt >= kCardAttempts) {
-                    g_card_failed = "the memory card arrived damaged " + std::to_string(kCardAttempts) + " times";
-                    g_cv.notify_all();
-                    return;
-                }
-                say("[netplay] the memory card arrived damaged; asking again\n");
-            }
-        }
-        Writer w(CARD_ACK);
-        w.u32(g_card_got);
-        w.u8(g_card_attempt);
-        send(w);
-        if (whole) {
-            g_card_done = true;
-            g_cv.notify_all();
-            Writer rd(READY);
-            send(rd);
-        }
-        break;
-    }
-    case CARD_ACK: {
-        if (!g_host || !g_welcomed || g_ready) return;
-        const uint32_t got = r.u32();
-        const uint8_t attempt = r.u8();
-        if (!r.ok || got > g_card_size || attempt >= kCardAttempts || attempt < g_card_attempt) { g_bad++; return; }
-        g_peer_alive_at = Clock::now();
-        if (attempt > g_card_attempt) {
-            // The card arrived damaged: from where the joiner is (the start) again.
-            g_card_attempt = attempt;
-            g_card_got = got;
-            g_card_acked = true;
-            send_card_window();
-        } else if (!g_card_acked || got > g_card_got) {
-            g_card_acked = true;
-            g_card_got = std::max(g_card_got, got);
-            send_card_window();
-        }
-        break;
-    }
     case READY:
-        if (!g_host || !g_welcomed || !g_card_acked) return;
+        if (!g_host || !g_welcomed) return;
         g_peer_alive_at = Clock::now();
-        g_card_got = g_card_size;
         g_ready = true;
         g_cv.notify_all();
         break;
     case PING: {
-        if (g_host || !g_welcomed) return;
+        if (g_host || !g_joined) return;
         const uint32_t seq = r.u32();
         if (!r.ok) return;
+        g_pinged = true;
         Writer w(PONG);
         w.u32(seq);
         send(w);
@@ -1396,7 +1284,7 @@ void on_packet(const uint8_t* p, size_t n, const Addr& from) {
         break;
     }
     case START: {
-        if (g_host || !g_card_done) return;
+        if (g_host || !g_joined) return;
         const int delay = r.u8();
         const uint32_t rtt_us = r.u32();
         if (!r.ok) return;
@@ -1552,7 +1440,7 @@ void net_thread() {
             std::lock_guard<std::mutex> lk(g_m);
             handshake_timers(now);
             // The joiner's READY again until the session starts: the last one may be lost.
-            if (!g_host && g_card_done && !g_started && now - last_ready > std::chrono::milliseconds(100)) {
+            if (!g_host && g_joined && !g_started && now - last_ready > std::chrono::milliseconds(100)) {
                 last_ready = now;
                 Writer w(READY);
                 send(w);
@@ -1993,12 +1881,6 @@ bool read_whole(const std::string& path, std::vector<uint8_t>& out) {
     fclose(f);
     return true;
 }
-bool write_whole(const std::string& path, const std::vector<uint8_t>& data) {
-    FILE* f = fopen(path.c_str(), "wb");
-    if (!f) return false;
-    const bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
-    return fclose(f) == 0 && ok;
-}
 
 void read_env() {
     if (const char* e = getenv("GCN_NETPLAY_DROP")) g_drop = std::clamp(atof(e) / 100.0, 0.0, 0.95);
@@ -2099,20 +1981,9 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
     if (g_host) {
         if (g_port <= 0 || g_port > 65535) return fail("", "--netplay-host: expected a UDP port");
         if (!local_only_ok()) return false;
-        // The host's card, on its scratch copy: opened once as the game will open it, so that a
-        // card that needs a fix (a zero serial) or does not exist yet (formatted) is fixed or
-        // formatted here, once, and both sides start from the same bytes.
-        std::vector<uint8_t> real;
-        remove(scratch_card.c_str());
-        if (card && read_whole(card, real) && !write_whole(scratch_card, real)) {
-            return fail("", "cannot write %s", scratch_card.c_str());
-        }
-        { MemCard settle(scratch_card, 4); settle.flush(); }
-        if (!read_whole(scratch_card, g_card) || g_card.size() != kCardBytes) return fail("", "cannot read %s", scratch_card.c_str());
-        g_card_size = (uint32_t)g_card.size();
-        Digest d;
-        d.add(g_card.data(), g_card.size());
-        g_card_digest = d.done();
+        // Neither player's own card goes into a session. What a match may share of the host's (what it
+        // has unlocked) the game project reads now, into settings of its own that the guest reads.
+        if (g_host_setup) g_host_setup(card ? card : "");
         g_epoch = (long long)time(nullptr);
         g_host_settings = settings::guest_values();
         if (g_host_settings.size() > kMaxText) {
@@ -2254,9 +2125,16 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
             return true;
         };
         std::unique_lock<std::mutex> lk(g_m);
-        while (!g_welcomed && g_reject.empty()) {
+        Clock::time_point welcomed_at{};
+        while (!g_started) {
             if (g_cancel) return cancelled();
-            if (Clock::now() > deadline) {
+            const auto now = Clock::now();
+            if (!g_reject.empty()) {
+                g_fail_code = kExitRefused;
+                return fail(g_reject, "the host refused: %s", g_reject.c_str());
+            }
+            if (g_welcomed && now > deadline + std::chrono::seconds(10)) return fail("", "the host did not start the session");
+            if (!g_welcomed && now > deadline) {
                 if (g_challenged)
                     return fail("Your friend's game answers, but did not let you in. It may have a player already",
                                 "the host at %s answers, but did not let this player in in %d s (it may have a player already)", g_join.c_str(), timeout_s);
@@ -2265,67 +2143,36 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
                             "also try the other way around: you host and your friend joins",
                             "no answer from %s in %d s", g_join.c_str(), timeout_s);
             }
-            if (!knock(lk, why)) return fail("", "%s", why.c_str());
-            g_cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return g_welcomed || !g_reject.empty() || (g_challenged && proof.empty()); });
+            if (!g_welcomed) {
+                if (!knock(lk, why)) return fail("", "%s", why.c_str());
+                g_cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return g_welcomed || !g_reject.empty() || (g_challenged && proof.empty()); });
+                continue;
+            }
+            if (!g_joined) {
+                welcomed_at = now;
+                g_joined = true;  // from here net_thread sends READY until the session starts
+                g_step = Step::Measuring;
+                send(Writer(READY));
+            } else if (!g_pinged && now - welcomed_at > std::chrono::seconds(kJoinQuietS + 1)) {
+                // The host may have dropped this side: no READY of it came through.
+                say("[netplay] the host does not go on; saying hello to it again\n");
+                g_welcomed = g_joined = g_challenged = false;
+                g_step = Step::Joining;
+                proof.clear();
+                continue;
+            }
+            g_cv.wait_for(lk, std::chrono::milliseconds(100));
         }
-        if (!g_reject.empty()) {
-            g_fail_code = kExitRefused;
-            return fail(g_reject, "the host refused: %s", g_reject.c_str());
-        }
+        lk.unlock();
         if (!g_peer_toolchain.empty() && g_peer_toolchain != GCN_BUILD_TOOLCHAIN)
             say("[netplay] note: the host's build was made with %s, this one with %s. The source is the same, so the "
                 "games should agree; a desync check stops the match if they do not.\n",
                 g_peer_toolchain.c_str(), GCN_BUILD_TOOLCHAIN);
-        // The card. The acknowledgement goes again every 100 ms (the host drops a joiner that is
-        // silent for kJoinQuietS); when the card stops coming, the host may have dropped this
-        // side, so it says hello again.
-        auto last_progress = Clock::now();
-        uint32_t last_got = 0;
-        bool was_welcomed = true;
-        while (!g_card_done) {
-            if (g_cancel) return cancelled();
-            const auto now = Clock::now();
-            if (now > deadline) return fail("", "the memory card did not arrive");
-            if (!g_card_failed.empty()) return fail("", "%s", g_card_failed.c_str());
-            if (!g_reject.empty()) {
-                g_fail_code = kExitRefused;
-                return fail(g_reject, "the host refused: %s", g_reject.c_str());
-            }
-            if (g_welcomed && !was_welcomed) { last_progress = now; last_got = 0; }
-            was_welcomed = g_welcomed;
-            if (!g_welcomed) {
-                if (!knock(lk, why)) return fail("", "%s", why.c_str());
-            } else {
-                if (g_card_got != last_got) { last_got = g_card_got; last_progress = now; }
-                if (now - last_progress > std::chrono::seconds(kJoinQuietS + 1)) {
-                    say("[netplay] the memory card stopped coming; saying hello to the host again\n");
-                    g_welcomed = false;
-                    was_welcomed = false;
-                    g_challenged = false;
-                    proof.clear();
-                    continue;
-                }
-                Writer ack(CARD_ACK);
-                ack.u32(g_card_got);
-                ack.u8(g_card_attempt);
-                lk.unlock();
-                send(ack);
-                lk.lock();
-            }
-            g_cv.wait_for(lk, std::chrono::milliseconds(100));
-        }
-        g_step = Step::Measuring;
-        while (!g_started) {
-            if (g_cancel) return cancelled();
-            if (Clock::now() > deadline + std::chrono::seconds(10)) return fail("", "the host did not start the session");
-            g_cv.wait_for(lk, std::chrono::milliseconds(100));
-        }
-        lk.unlock();
-        if (!write_whole(scratch_card, g_card)) return fail("", "cannot write %s", scratch_card.c_str());
-        say("[netplay] joined: player 2, the host's memory card (%u bytes), the host's build %s\n", g_card_size,
-            g_peer_label.c_str());
+        say("[netplay] joined: player 2, the host's build %s\n", g_peer_label.c_str());
         if (g_delay_given) say("[netplay] --netplay-delay is the host's: the joiner takes the host's delay\n");
     }
+    // Both play on an empty card that each PC makes, the same bytes on both.
+    if (!MemCard::make_empty(scratch_card, kCardMbit, g_epoch)) return fail("", "cannot write %s", scratch_card.c_str());
     say_delay();
     g_step = Step::Loading;
     set_neutral_host(true);
@@ -2375,11 +2222,8 @@ int fuzz() {
     { Writer w(CHALLENGE); w.bytes(g_nonce_joiner.data(), kNonce); w.bytes(g_salt.data(), kNonce); w.bytes(g_salt.data(), kTag); w.u8(1); keep(w); }
     { Writer w(REJECT); w.bytes(g_nonce_joiner.data(), kNonce); w.str("no\x1b[31m red"); keep(w); }
     {
-        Writer w(WELCOME); w.bytes(g_nonce_host.data(), kNonce); w.u64(1700000000); w.u32(kCardBytes); w.u64(0); w.str("a.b=1\nc=2\n"); w.str("x"); w.str("y"); keep(w);
+        Writer w(WELCOME); w.bytes(g_nonce_host.data(), kNonce); w.u64(1700000000); w.str("a.b=1\nc=2\n"); w.str("x"); w.str("y"); keep(w);
     }
-    { Writer w(CARD); w.u32(0); w.u16(kCardChunk); std::vector<uint8_t> z(kCardChunk, 0x5A); w.bytes(z.data(), z.size()); keep(w); }
-    { Writer w(CARD_ACK); w.u32(kCardChunk * 3); w.u8(0); keep(w); }
-    { Writer w(CARD_ACK); w.u32(0); w.u8(1); keep(w); }
     { Writer w(READY); keep(w); }
     { Writer w(PING); w.u32(3); keep(w); }
     { Writer w(PONG); w.u32(3); keep(w); }
@@ -2396,7 +2240,7 @@ int fuzz() {
     { Writer w(DESYNC); w.u32(60); keep(w); }
     { Writer w(BYE); keep(w); }
 
-    // A fresh session at step `stage`: 0 nothing yet, 1 welcomed, 2 card in, 3 lockstep.
+    // A fresh session at step `stage`: 0 nothing yet, 1 welcomed, 2 ready, 3 lockstep.
     auto reset = [&](bool host, int stage) {
         g_host = host;
         g_have_peer = !host || stage > 0;
@@ -2412,13 +2256,8 @@ int fuzz() {
         g_welcomed = stage >= 1;
         g_welcome_pkt.clear();
         if (host && stage >= 1) g_welcome_pkt.assign(8, 0);
-        g_card.assign(kCardBytes, 0);
-        g_card_size = stage >= 1 ? kCardBytes : 0;
-        g_card_got = 0;
-        g_card_done = g_ready = stage >= 2;
-        g_card_acked = stage >= 1 && rnd(2);
-        g_card_attempt = 0;
-        g_card_failed.clear();
+        g_joined = g_ready = stage >= 2;
+        g_pinged = false;
         g_peer_alive_at = Clock::now();
         for (Ban& b : g_bans) b = Ban{};
         g_started = g_start_acked = false;
@@ -2439,16 +2278,13 @@ int fuzz() {
     };
     auto check = [&](const char* what) {
         const char* bad = nullptr;
-        if (g_card_got > g_card_size) bad = "card bytes past the card";
-        else if (g_welcomed && !g_host && g_card.size() != g_card_size) bad = "card buffer size";
-        else if (g_delay < 1 || g_delay > kMaxDelay) bad = "delay out of range";
+        if (g_delay < 1 || g_delay > kMaxDelay) bad = "delay out of range";
         else if (g_peer_ack > g_local_last) bad = "an acknowledgement past the last input";
         else if (g_host_settings.size() > kMaxText) bad = "settings text too long";
         else if (g_reject.size() > 610) bad = "refusal text too long";
         else if (g_lockstep && g_remote_contig > g_tick.load() + (uint32_t)kRing) bad = "remote inputs past the window";
         else if (g_rtt_ms > 5000) bad = "round trip out of range";
         else if (g_epoch && (g_epoch < kEpochMin || g_epoch > kEpochMax)) bad = "start time out of range";
-        else if (g_host && g_card_attempt >= kCardAttempts) bad = "card attempt out of range";
         for (char c : g_reject) if (c < 0x20 || c >= 0x7F) bad = "unprintable refusal text";
         for (uint32_t t = 1; t <= 4 && g_lockstep; t++) {
             const Slot& s = g_remote[(g_remote_contig + t) % kRing];
@@ -2491,7 +2327,7 @@ int fuzz() {
             if (kind == 0) {  // random bytes, sometimes behind the magic
                 pkt.resize(rnd(1600));
                 for (auto& b : pkt) b = (uint8_t)rng();
-                if (pkt.size() >= 5 && rnd(2)) { const uint32_t m = kMagic; memcpy(pkt.data(), &m, 4); pkt[4] = (uint8_t)(1 + rnd(17)); }
+                if (pkt.size() >= 5 && rnd(2)) { const uint32_t m = kMagic; memcpy(pkt.data(), &m, 4); pkt[4] = (uint8_t)(1 + rnd(PROOF + 1)); }
             } else {
                 pkt = templates[rnd(templates.size())];
                 if (kind == 1) pkt.resize(rnd(pkt.size() + 1));  // truncated
@@ -2531,8 +2367,8 @@ int fuzz() {
 // handshake_timers with what would be sent collected (g_sink); no socket is opened. A hello holds
 // nothing and gets less back than it sent; a proof counts only with a cookie of its own address;
 // a wrong code gets a refusal that says nothing about the host, and a few of them a pause; too
-// many in all close the session. Then the real joiner joins and gets the card, again from the
-// start after a damaged one, and packets with a forged address change nothing.
+// many in all close the session. Then the real joiner joins, and packets with a forged address
+// change nothing.
 int squat_test() {
     g_fuzz = g_quiet = true;
     std::vector<Sent> sink;
@@ -2549,23 +2385,14 @@ int squat_test() {
     const Addr squatter = addr(0x7F000002, 7001), joiner = addr(0x7F000003, 7002);
     auto host_state = [&] {
         g_host = true;
-        g_have_peer = g_welcomed = g_ready = g_keyed = g_card_acked = false;
+        g_have_peer = g_welcomed = g_ready = g_keyed = false;
         g_welcome_pkt.clear();
-        g_card_got = 0;
-        g_card_attempt = 0;
         for (Wrong& x : g_wrong) x = Wrong{};
         for (Ban& b : g_bans) b = Ban{};
         g_wrong_in_all = 0;
         g_closed.clear();
     };
     host_state();
-    g_card.assign(kCardBytes, 0x5A);
-    g_card_size = kCardBytes;
-    {
-        Digest d;
-        d.add(g_card.data(), g_card.size());
-        g_card_digest = d.done();
-    }
     g_epoch = 1700000000;
     g_secret = new_secret();
     netplay_auth::random_bytes(g_salt.data(), g_salt.size());
@@ -2677,12 +2504,10 @@ int squat_test() {
     const std::vector<uint8_t> good = proof(right, nj, cookie_of(joiner));
     feed(good, joiner);
     expect(g_welcomed && g_have_peer && same_addr(g_peer, joiner), "the real joiner was not welcomed");
-    expect(bytes_to(joiner, CARD) == 0, "card data went before an acknowledgement");
     for (int i = 0; i < 20; i++) {
         g_welcome_resent = Clock::time_point{};  // as if 100 ms had passed between them
         feed(good, joiner);
     }
-    expect(bytes_to(joiner, CARD) == 0, "card data went for repeated proofs");
     const size_t to_squatter = bytes_to(squatter, WELCOME);
     feed(proof(right, ns, cookie_of(squatter)), squatter);
     expect(same_addr(g_peer, joiner) && bytes_to(squatter, WELCOME) == to_squatter, "a second player was answered while the first held the host");
@@ -2691,60 +2516,19 @@ int squat_test() {
         std::lock_guard<std::mutex> lk(g_m);
         handshake_timers(Clock::now() + std::chrono::seconds(kJoinQuietS) + std::chrono::milliseconds(100));
     }
-    expect(!g_have_peer && !g_welcomed, "a joiner with no acknowledgement was not dropped");
+    expect(!g_have_peer && !g_welcomed, "a joiner that does not answer was not dropped");
     feed(good, joiner);
     expect(!g_have_peer, "a dropped address took the host again at once");
     for (Ban& b : g_bans) b = Ban{};
     feed(good, joiner);
     expect(g_welcomed && same_addr(g_peer, joiner), "the real joiner was not welcomed after the drop");
 
-    auto ack = [&](uint32_t got, uint8_t attempt, bool forged = false) {
-        Writer w(CARD_ACK);
-        w.u32(got);
-        w.u8(attempt);
-        from_joiner(w, forged);
-    };
-    // The joiner takes every chunk in order and acknowledges, as on_packet's CARD case does.
-    auto take_card = [&](uint8_t attempt) {
-        uint32_t have = 0;
-        size_t seen = 0;
-        for (int rounds = 0; rounds < 10000 && have < kCardBytes; rounds++) {
-            for (; seen < sink.size(); seen++) {
-                const Sent& x = sink[seen];
-                if (!same_addr(x.to, joiner) || x.data.size() < 11 || x.data[4] != CARD) continue;
-                Reader r(x.data.data() + 5, x.data.size() - 5);
-                const uint32_t off = r.u32();
-                const uint16_t len = r.u16();
-                if (off == have) have += len;
-            }
-            ack(have, attempt);
-        }
-        return have;
-    };
-    ack(0, 0, true);
     from_joiner(Writer(READY), true);
     from_joiner(Writer(BYE), true);  // a stop would throw
-    expect(!g_card_acked && !g_ready && bytes_to(joiner, CARD) == 0, "a packet with a wrong tag was taken");
-    ack(0, 0);
-    expect(bytes_to(joiner, CARD) > 0 && bytes_to(joiner, CARD) <= (kCardChunk + 16 + kTag) * kCardWindow,
-           "the first acknowledgement did not bring one window of the card");
-    expect(take_card(0) == kCardBytes, "the card did not arrive");
-    // It arrived damaged: the next attempt starts from 0.
-    const size_t before = sink.size();
-    ack(0, 1);
-    bool from_zero = false;
-    for (size_t i = before; i < sink.size(); i++) {
-        const Sent& x = sink[i];
-        if (x.data.size() >= 11 && x.data[4] == CARD) {
-            Reader r(x.data.data() + 5, x.data.size() - 5);
-            from_zero |= r.u32() == 0;
-        }
-    }
-    expect(from_zero, "the card did not start again from 0 after a damaged one");
-    expect(take_card(1) == kCardBytes, "the card did not arrive the second time");
+    expect(!g_ready, "a packet with a wrong tag was taken");
     from_joiner(Writer(READY));
     expect(g_ready, "the joiner's READY was not taken");
-    const size_t card = bytes_to(joiner, CARD), to_stranger = bytes_to(squatter, (Type)0);
+    const size_t to_joiner = bytes_to(joiner, (Type)0), to_stranger = bytes_to(squatter, (Type)0);
     expect(to_stranger > 0 && to_stranger <= from_squatter, "the host sent the stranger more than it got, or nothing");
 
     // Guesses from many addresses: the session closes.
@@ -2810,8 +2594,8 @@ int squat_test() {
     }
 
     expect(netplay_auth::self_test(), "the cryptography's test vectors");
-    fprintf(stderr, "[netplay squat test] %s: %zu bytes from a stranger got %zu back, the real joiner %zu bytes of card\n",
-            fails ? "FAILED" : "passed", from_squatter, to_stranger, card);
+    fprintf(stderr, "[netplay squat test] %s: %zu bytes from a stranger got %zu back, the real joiner %zu\n",
+            fails ? "FAILED" : "passed", from_squatter, to_stranger, to_joiner);
     g_sink = nullptr;
     return fails ? 1 : 0;
 }
@@ -2825,6 +2609,7 @@ int portmap_test() {
     fprintf(stderr, "[portmap test] mapped by %s: external %s:%u -> %s:%d\n", r.method.c_str(), r.external_ip.c_str(),
             r.external_port, r.local_ip.c_str(), g_portmap_test);
     give_code(r.external_ip, r.external_port);  // what a host would be told
+    std::this_thread::sleep_for(std::chrono::seconds(g_portmap_hold));
     portmap::remove();
     fprintf(stderr, "[portmap test] removed\n");
     return 0;
@@ -2857,7 +2642,11 @@ bool parse_arg(const char* a) {
         return true;
     }
     if (!strcmp(a, "--netplay-squat-test")) { g_squat_test = true; return true; }
-    if (!strncmp(a, "--netplay-portmap-test=", 23)) { g_portmap_test = std::clamp(atoi(a + 23), 1, 65535); return true; }
+    if (!strncmp(a, "--netplay-portmap-test=", 23)) {
+        g_portmap_test = std::clamp(atoi(a + 23), 1, 65535);
+        if (const char* c = strchr(a + 23, ':')) g_portmap_hold = std::clamp(atoi(c + 1), 0, 3600);
+        return true;
+    }
     if (!strncmp(a, "--netplay-disc-digest=", 22)) { g_digest_image = a + 22; return true; }
     return false;
 }
@@ -3038,8 +2827,7 @@ Status status() {
     s.ping_ms = std::max(0.0, g_rtt_ms.load() < 0 ? g_handshake_rtt_ms : g_rtt_ms.load());
     {
         std::lock_guard<std::mutex> lk(g_m);
-        if (g_card_size) s.card = std::min(1.0f, (float)g_card_got / (float)g_card_size);
-        if (g_welcomed && (s.step == Step::Waiting || s.step == Step::Joining)) s.step = Step::Card;
+        if (g_welcomed && (s.step == Step::Waiting || s.step == Step::Joining)) s.step = Step::Measuring;
         if (g_host && g_wrong_in_all && s.step == Step::Waiting)
             s.note = "Somebody tried to join with a wrong code (" + std::to_string(g_wrong_in_all) +
                      (g_wrong_in_all == 1 ? " time" : " times") + "). It may be your friend: is it the newest code?";
@@ -3083,6 +2871,7 @@ int delay() { return g_delay; }
 long long epoch() { return g_epoch; }
 const std::string& host_settings() { return g_host_settings; }
 
+void set_host_setup(void (*fn)(const std::string& card)) { g_host_setup = fn; }
 void add_check(const char* name, std::string (*value)()) { checks().push_back({name, value}); }
 
 // --netplay-code-test: codes and keys go there and back, and every one-character typo and every

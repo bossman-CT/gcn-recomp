@@ -39,10 +39,12 @@
 //      disc's content and its checks (add_check); the host
 //      compares them and refuses with a message naming the first that differs, or answers
 //      with the session: its start time (for the RTC), the values of its settings the guest
-//      reads (settings.h, AffectsGuest) and its memory card. Both play on a scratch copy of
-//      the host's card (saves/netplay/), so what the game saves during a session is thrown
-//      away and the real card is never touched. Then the host measures the round trip
-//      (20 pings) and picks the input delay from it, unless --netplay-delay gave one, and
+//      reads (settings.h, AffectsGuest). No memory card goes between the players: each PC
+//      makes the same empty card (saves/netplay/, formatted at the session's start time) and
+//      the game plays on it, so neither player's own card is written, and what the game saves
+//      during a session is thrown away. What a match needs from the host's own card (what it
+//      has unlocked, say) the game project reads and puts into settings of its own
+//      (set_host_setup). Then the host measures the round trip (20 pings) and picks the input delay from it, unless --netplay-delay gave one, and
 //      tells the joiner (START).
 //
 //      The build ID (tools/build_id.py, made at build time) is a hash of the source: the
@@ -76,7 +78,7 @@
 // side has not acknowledged, so a lost packet is covered by the next. Each also carries the
 // sender's pause (the menu) and clock, for the live round trip. The other player may be
 // anyone on the internet, so every field of every packet is checked before use: lengths,
-// ranges, the card's size, the delay, the start time; buttons that do not exist are cleared,
+// ranges, the delay, the start time; buttons that do not exist are cleared,
 // text is printed only as printable ASCII, and from the host's settings the joiner takes only
 // its own AffectsGuest keys, each clamped to its range (settings.cpp).
 //
@@ -86,12 +88,10 @@
 // sender address gains nothing. Five wrong codes from one address make it wait for a minute;
 // a hundred thousand in all close the session. From the welcome on, every packet ends in a tag under a
 // key that only the two sides have. The packets are not encrypted: who can listen on the way can
-// read the inputs, the settings and the memory card. A joiner
-// that sends no acknowledgement for 3 s is dropped, its address ignored for 10 s, and the host
-// waits for player 2 again. A damaged card starts again from 0 (the acknowledgement's attempt
-// count), 3 times at most. The 20 s peer-gone timeout holds while either side is paused, since
-// both keep sending. Two variables
-// test a bad network: GCN_NETPLAY_DROP=<percent> drops that share of outgoing packets, and
+// read the inputs and the settings. A joiner that does not answer the welcome for 3 s is dropped,
+// its address ignored for 10 s, and the host waits for player 2 again. The 20 s peer-gone timeout
+// holds while either side is paused, since both keep sending. Two variables test a bad
+// network: GCN_NETPLAY_DROP=<percent> drops that share of outgoing packets, and
 // GCN_NETPLAY_LAG=<ms>[:<jitter ms>] holds each one back that long. See docs/diagnostics.md.
 #pragma once
 #include "hw/pad.h"
@@ -106,13 +106,14 @@ bool parse_arg(const char* arg);
 //   --netplay-fuzz=<packets>[:<seed>]  feeds random, mutated and truncated packets to the
 //       packet parser, as both sides and at each step of a session, and checks every bound
 //       after each one. Exit code 0 when all held.
-//   --netplay-portmap-test=<port>  maps the UDP port on the router and removes it again
+//   --netplay-portmap-test=<port>[:<seconds>]  maps the UDP port on the router, keeps it that
+//       long (renewed, as in a session) and removes it again
 //       (portmap.h; with GCN_PORTMAP_SSDP / GCN_PORTMAP_GATEWAY a fake router on 127.0.0.1,
 //       as tools/fake_router.py runs it). Exit code 0 when mapped and removed.
 //   --netplay-portmap-fuzz=<count>[:<seed>]  feeds random and damaged HTTP responses, SSDP
 //       answers and router descriptions to the port mapping's parsers (portmap::fuzz)
 //   --netplay-squat-test           what a stranger can do to a waiting host (hellos, wrong
-//       codes, forged addresses), then the real joiner, who gets the card; and the
+//       codes, forged addresses), then the real joiner; and the
 //       cryptography's published test vectors
 //   --netplay-code-test            checks that join codes read back and that typos are refused
 //   --netplay-disc-digest=<image>  prints the digest of the disc's content that the handshake
@@ -141,10 +142,16 @@ int delay();
 // hash: a host setting the guest sees through a game's hooks without being an AffectsGuest
 // setting, say. `name` says what it is in the message when the two differ. Before connect.
 void add_check(const char* name, std::string (*value)());
+// The game project: what a session takes from the host's own memory card. Called on the host alone,
+// before anybody can join, with the card's path, to read and never to write; the file may not exist.
+// It sets AffectsGuest settings of the project's own (RunOnly, so that settings.txt keeps none), which
+// go to the joiner with the others and into both input logs. So only what those settings can hold
+// leaves this PC. From a static initializer.
+void set_host_setup(void (*fn)(const std::string& card));
 
-// Step 1. `iso` is the disc image, `card` the memory card the host would use (its real
-// card; read, never written). On success `scratch_card` names the scratch card both play
-// on, which the frontend hands to the EXI (g_memcard_path) before boot, and the RTC is set
+// Step 1. `iso` is the disc image, `card` the host's own memory card
+// (for set_host_setup alone). On success `scratch_card` names the empty card this side made and
+// plays on, which the frontend hands to the EXI (g_memcard_path) before boot, and the RTC is set
 // to the session's start. Returns false, with the reason on stderr, on a refusal or when
 // the other side does not answer in `timeout_s` seconds.
 bool connect(const char* iso, const char* card, std::string& scratch_card, int timeout_s = 120);
@@ -214,7 +221,7 @@ void set_invite(const char* version, const char* where, const char* needs);
 std::string invite_text(const std::string& code);
 
 // How far connect() is. Any thread.
-enum class Step { Idle, Preparing, Router, Waiting, Joining, Card, Measuring, Loading, Playing, Failed };
+enum class Step { Idle, Preparing, Router, Waiting, Joining, Measuring, Loading, Playing, Failed };
 // Whether a player on the internet can reach this host, as far as the router tells.
 struct Reach {
     bool done = false;        // the router was asked (or was not to be)
@@ -230,7 +237,6 @@ struct Status {
     Step step = Step::Idle;
     int port = 0, delay = 0;
     double ping_ms = 0;
-    float card = 0;                // the share of the memory card that is there
     std::string code, lan_code;    // the host's codes; empty until there is one
     Reach reach;
     std::string note;              // something the player should know now

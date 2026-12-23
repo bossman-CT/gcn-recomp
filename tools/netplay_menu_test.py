@@ -149,6 +149,18 @@ def main():
 
     case("play", "host and join, then play", dict(GCN_EXIT_AT_FRAME=frames), dict(GCN_EXIT_AT_FRAME=frames), body=play)
 
+    # A match longer than the router's lease keeps the port, and the end of the match closes it.
+    def lease(host, joiner):
+        j = joiner(code_of(host))
+        expect(host.exit_code(240) == 0 and j.exit_code(20) == 0, "both played and stopped at the last frame")
+        in_play = host.log.partition("both loaded the same state")[2]
+        expect(in_play.count("the router renewed the forwarding") >= 2, "the lease is renewed during the match")
+        expect(fake_router.STATE.lapsed == 0, "and never ended before that")
+        expect(not fake_router.STATE.mappings, "the router's mapping is gone at the end")
+    long = str(int(frames) * 5)
+    case("lease", "a match longer than the lease of the port", dict(GCN_EXIT_AT_FRAME=long, GCN_PORTMAP_LEASE="4"),
+         dict(GCN_EXIT_AT_FRAME=long), body=lease)
+
     def wrong(host, joiner):
         code = code_of(host)
         digits = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"

@@ -309,12 +309,20 @@ from the secret and a nonce of each side, and every later packet ends in a 16-by
 - A packet with a forged address cannot end a match or change it.
 
 What it does not give: the packets are not encrypted, so who can listen between the two PCs
-can read the inputs, the shared settings and the memory card. Such a listener can also try
+can read the inputs and the shared settings. Such a listener can also try
 secrets on a recording, about 850 thousand million of them with 100,000 rounds each; the next session has
 another secret. And player 2 is trusted with the code: whoever gets it from them can join in
 their place.
 
-**The input delay.** After the card, the host sends 20 pings, 25 ms apart, and picks the
+**The memory card.** No card goes between the players, and neither player's own card is written. Each
+side formats the same empty card (`saves/netplay/memcard_p1.raw` or `_p2.raw`, with the session's start
+time as its format time) and the game plays on it. What a match needs from the host's own card, such as
+unlocks, the game project reads in `netplay::set_host_setup` and puts into `AffectsGuest` settings of its
+own. `python tools/netplay_capture.py <relay port> <host port> <card.raw> [text ...]` checks it: a relay on
+127.0.0.1 that the joiner joins in place of the host, which searches every packet for the texts and for any 8
+bytes of the card.
+
+**The input delay.** When the joiner has the session, the host sends 20 pings, 25 ms apart, and picks the
 delay in ticks of the SI's 120 Hz poll timer from the round trips: half the median trip,
 plus half the gap from the median to the slowest tenth, plus 6 ms, rounded up to whole
 ticks and kept from 1 to 30. On one PC that is 1 tick. `--netplay-delay=<ticks>` on the host
@@ -331,7 +339,8 @@ socket for IPv4 and IPv6 where the PC has IPv6). On the host it also asks the ro
 forward the UDP port (`runtime/portmap.h`: UPnP IGD, then NAT-PMP) and prints the join
 code to give the joiner, or, when the router does not answer, which UDP port to forward
 by hand and to which address on the local network. The mapping is removed when the game
-closes, and its lease is 2 hours, so one left by a crash expires. The wait for player 2
+closes, and its lease is 2 hours, so one left by a crash expires. A thread renews it at half the lease
+(or of what a NAT-PMP gateway granted) while the session is open, and soon again when that fails. The wait for player 2
 starts after the router has answered. `--netplay-no-portmap`
 skips the router. `--netplay-bind=<address>` binds to that one local address instead, with
 no router mapping. A joiner given an address that is not on this PC without
@@ -484,12 +493,14 @@ To test without a network or a second PC:
 | `GCN_NETPLAY_RECORD=<file>` | the record goes there, for two instances in one folder |
 | `GCN_EXIT_AT_FRAME=<n>` | stops cleanly at the end of submitted frame n, netplay or not: give both sides the same n |
 | `GCN_PORTMAP_SSDP=<ip>:<port>`, `GCN_PORTMAP_GATEWAY=<ip>[:<port>]`, `GCN_PORTMAP_ONLY=upnp\|natpmp` | send the router's UPnP search and NAT-PMP requests elsewhere, and try only one: a fake router on 127.0.0.1 |
+| `GCN_PORTMAP_LEASE=<seconds>` | the lease to ask the router for, to see it renewed soon; `--netplay-portmap-test=<port>:<seconds>` keeps the mapping that long |
 | `GCN_PORTMAP_LOCAL=<ip>` | the address that this PC seems to have: a test of a PC with a public address of its own |
 
 `python tools/fake_router.py <game>` runs `--netplay-portmap-test=<port>` against a fake router
 on 127.0.0.1 (UPnP with plain and chunked answers and with permanent leases only, NAT-PMP,
 NAT-PMP with another external port, and no router), and checks that each mapping was made
-and then removed. Other cases make the router lie: chunk sizes that do not fit, 50
+and then removed. Six cases hold a short lease and check that it is renewed before it ends: UPnP and
+NAT-PMP, a refused renewal, a permanent lease, and a gateway that grants less than was asked. Other cases make the router lie: chunk sizes that do not fit, 50
 LOCATIONs, a LOCATION, URLBase or control address on another host, a CR/LF or a space in
 the control path, an answer from a device that is not the gateway, NAT-PMP answers from
 another port, private, invalid and loopback public addresses, a description full of near

@@ -2,12 +2,15 @@
 #include "portmap.h"
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -322,7 +325,10 @@ std::string xml_value(const std::string& xml, const std::string& tag, size_t fro
 }
 
 // ---- what add_udp made, for remove() ----
-std::mutex g_m;
+// Never destroyed: the renewing thread may still wait when the program's statics go.
+std::mutex& g_m = *new std::mutex;
+std::condition_variable& g_cv = *new std::condition_variable;
+uint32_t g_mapping;             // counts mappings and removals: a renewing thread ends when it changes
 std::string g_method;           // empty: nothing mapped
 Url g_control;                  // UPnP
 std::string g_service;
@@ -504,6 +510,43 @@ std::string local_address_to(const std::string& ip) {
     return t == "0.0.0.0" ? "" : t;
 }
 
+int lease_wanted() {
+    if (const char* e = getenv("GCN_PORTMAP_LEASE")) return std::clamp(atoi(e), 2, kLeaseS);
+    return kLeaseS;
+}
+
+// Starts the thread that renews the mapping just made. g_m held. `again` asks the router for the
+// same mapping, with g_m held, and gives the new lease, or 0 when the router did not take it.
+void keep_mapping(int lease, std::function<int()> again) {
+    const uint32_t mine = ++g_mapping;
+    std::thread([mine, lease, again]() mutable {
+        std::unique_lock<std::mutex> lk(g_m);
+        auto ends = Clock::now() + std::chrono::seconds(lease);
+        auto wait = std::chrono::milliseconds(lease * 500);
+        bool failing = false;
+        for (;;) {
+            if (g_cv.wait_for(lk, wait, [&] { return g_mapping != mine; })) return;
+            const int got = again();
+            if (got > 0) {
+                lease = got;
+                ends = Clock::now() + std::chrono::seconds(lease);
+                wait = std::chrono::milliseconds(lease * 500);
+                fprintf(stderr, "[netplay] the router renewed the forwarding for %d s\n", lease);
+                failing = false;
+                continue;
+            }
+            // Several tries fit into the half of the lease that is left, and it goes on after it.
+            wait = std::chrono::milliseconds(std::clamp(lease * 1000 / 16, 500, 60000));
+            if (!failing) {
+                const auto left = std::chrono::duration_cast<std::chrono::seconds>(ends - Clock::now()).count();
+                fprintf(stderr, "[netplay] the router did not renew the forwarding (%d s of it left); asking again\n",
+                        (int)std::max<long long>(left, 0));
+            }
+            failing = true;
+        }
+    }).detach();
+}
+
 bool try_upnp(uint16_t port, const char* description, const Gateway& gw, Result& r, std::string& responder) {
     std::string error;
     const auto until = Clock::now() + std::chrono::seconds(kUpnpSeconds);
@@ -518,9 +561,13 @@ bool try_upnp(uint16_t port, const char* description, const Gateway& gw, Result&
         r.local_ip = client;
         std::string body;
         int uerr = 0;
-        int status = soap(g, "AddPortMapping", mapping_args(port, true, port, client, description, kLeaseS), body, uerr, until);
-        if (status != 200 && uerr == 725)  // OnlyPermanentLeasesSupported
+        int lease = lease_wanted();
+        const std::string args = mapping_args(port, true, port, client, description, lease);
+        int status = soap(g, "AddPortMapping", args, body, uerr, until);
+        if (status != 200 && uerr == 725) {  // OnlyPermanentLeasesSupported
+            lease = 0;
             status = soap(g, "AddPortMapping", mapping_args(port, true, port, client, description, 0), body, uerr, until);
+        }
         if (status != 200) {
             if (uerr == 718) error = "the router already forwards UDP port " + std::to_string(port) + " to another device";
             else if (uerr) error = "the router refused the mapping (UPnP error " + std::to_string(uerr) + ")";
@@ -536,6 +583,12 @@ bool try_upnp(uint16_t port, const char* description, const Gateway& gw, Result&
             g_control = g.control;
             g_service = g.service;
             g_port = port;
+            if (lease)
+                keep_mapping(lease, [g, args, lease] {
+                    std::string answer;
+                    int err = 0;
+                    return soap(g, "AddPortMapping", args, answer, err, Clock::now() + std::chrono::seconds(3)) == 200 ? lease : 0;
+                });
         }
         // The public address, from the router alone (its control address is on the gateway).
         if (soap(g, "GetExternalIPAddress", "", body, uerr, Clock::now() + std::chrono::seconds(3)) == 200) {
@@ -613,7 +666,7 @@ bool natpmp_call(const std::string& gw, uint16_t gw_port, const uint8_t* req, si
 }
 
 bool natpmp_map(const std::string& gw, uint16_t gw_port, uint16_t internal, uint16_t external, uint32_t lifetime,
-                uint16_t& mapped, int& result) {
+                uint16_t& mapped, uint32_t& granted, int& result) {
     uint8_t req[12] = {0, 1, 0, 0, (uint8_t)(internal >> 8), (uint8_t)internal, (uint8_t)(external >> 8), (uint8_t)external,
                        (uint8_t)(lifetime >> 24), (uint8_t)(lifetime >> 16), (uint8_t)(lifetime >> 8), (uint8_t)lifetime};
     uint8_t resp[16];
@@ -621,6 +674,7 @@ bool natpmp_map(const std::string& gw, uint16_t gw_port, uint16_t internal, uint
     result = be16(resp + 2);
     if (result != 0 || be16(resp + 8) != internal) return false;
     mapped = be16(resp + 10);
+    granted = be32(resp + 12);
     return true;
 }
 
@@ -632,8 +686,10 @@ bool try_natpmp(uint16_t port, const Gateway& g, Result& r, const std::string& r
     if (gw.empty()) { r.error = "no default gateway found for NAT-PMP"; return false; }
     if (r.local_ip.empty()) r.local_ip = is_loopback(gw) ? "127.0.0.1" : local_address_to(gw);
     uint16_t mapped = 0;
+    uint32_t granted = 0;
     int result = 0;
-    if (!natpmp_map(gw, gw_port, port, port, kLeaseS, mapped, result) || mapped == 0) {
+    const int wanted = lease_wanted();
+    if (!natpmp_map(gw, gw_port, port, port, (uint32_t)wanted, mapped, granted, result) || mapped == 0) {
         r.error = result < 0 ? "no NAT-PMP answer from the gateway " + gw
                              : "the gateway refused the NAT-PMP mapping (result " + std::to_string(result) + ")";
         return false;
@@ -648,6 +704,17 @@ bool try_natpmp(uint16_t port, const Gateway& g, Result& r, const std::string& r
         g_gateway_port = gw_port;
         g_internal_port = port;
         g_port = mapped;
+        // The gateway says how long it keeps the mapping, which may be less than was asked for.
+        auto lease_of = [wanted](uint32_t got) { return (int)std::clamp<uint32_t>(got, 2, (uint32_t)wanted); };
+        keep_mapping(lease_of(granted), [=] {
+            uint16_t now_at = 0;
+            uint32_t got = 0;
+            int res = 0;
+            if (!natpmp_map(gw, gw_port, port, mapped, (uint32_t)wanted, now_at, got, res) || now_at == 0) return 0;
+            if (now_at != mapped)
+                fprintf(stderr, "[netplay] the router now forwards another port than the one in the code\n");
+            return lease_of(got);
+        });
     }
     const uint8_t req[2] = {0, 0};
     uint8_t resp[12];
@@ -690,10 +757,13 @@ void remove() {
              Clock::now() + std::chrono::seconds(3));
     } else if (g_method == "NAT-PMP") {
         uint16_t mapped;
+        uint32_t granted;
         int result;
-        natpmp_map(g_gateway, g_gateway_port, g_internal_port, 0, 0, mapped, result);
+        natpmp_map(g_gateway, g_gateway_port, g_internal_port, 0, 0, mapped, granted, result);
     }
     g_method.clear();
+    g_mapping++;
+    g_cv.notify_all();
 }
 
 std::string local_address() {

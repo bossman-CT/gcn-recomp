@@ -8,14 +8,17 @@
 // says the public address, which the host gives the joiner.
 //
 // Only a session that asked for online play calls this. remove() takes the mapping away
-// again; netplay calls it on every way out. The lease is limited too (kLeaseS), so a
-// mapping left by a crash expires on a router that honours leases.
+// again; netplay calls it on every way out. The lease is limited too (kLeaseS, or less when a
+// NAT-PMP gateway grants less), so a mapping left by a crash expires on a router that honours
+// leases. A thread renews it at half the lease until remove(), and again soon when the router did
+// not take it, so a long match keeps it. A router that knows only permanent mappings needs none.
 //
 // Test switches, so the code can run against a fake router on 127.0.0.1 (tools/fake_router.py)
 // and never touch a real one:
 //   GCN_PORTMAP_SSDP=<ip>:<port>     send the SSDP search there, not to 239.255.255.250:1900
 //   GCN_PORTMAP_GATEWAY=<ip>[:<port>] NAT-PMP's gateway, not the default route's (port 5351)
 //   GCN_PORTMAP_ONLY=upnp|natpmp     try only one of the two
+//   GCN_PORTMAP_LEASE=<seconds>      ask for this lease, to see it renewed soon
 // With a 127.x target the sockets bind to 127.0.0.1, so a test opens nothing to the network.
 //
 // What the router says is not trusted blindly. Any device on the network can answer an SSDP
