@@ -21,6 +21,7 @@ void render_set_texture_swap(const TextureSwap&) {}
 void render_set_wide_full(float) {}
 void render_set_wide_split_views(bool) {}
 void render_set_solo_view(float, float) {}
+void render_set_solo_scene_band(float, float) {}
 void render_set_wide_scene_scissor(float) {}
 void render_set_aspect_fade(float) {}
 void render_set_hud_scale(float) {}

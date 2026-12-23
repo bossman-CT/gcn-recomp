@@ -1251,10 +1251,14 @@ turns it off, the default. The game decides when; the renderer only finds the vi
   - Filling 95% of the view (a backdrop): mapped as the view is.
   - Inside the view: scaled by `k`, and kept at their distance from the nearer side of the
     view. A draw across the view's middle, or with a texture listed by
-    `render_set_wide_centred_textures`, stays centred.
+    `render_set_wide_centred_textures`, stays centred. So does one lying wholly in the band of
+    heights that the game names with `render_set_solo_scene_band` (none by default): a sight
+    made of small pieces stays in one piece there, whatever its textures.
   - A draw through another viewport that lies in the view (a sprite in the frame's own
     pixels) is treated in the same way.
 - **Left out:** the other views' draws, and the draws lying in the other views.
+- **Widescreen:** `wide_plan` runs after this, on the shown draws only. A draw right of the
+  middle must not count as lying in the hidden view, which would move it.
 - **Left alone:** the off-screen passes and the corners the EFB copies take, as in
   widescreen.
 

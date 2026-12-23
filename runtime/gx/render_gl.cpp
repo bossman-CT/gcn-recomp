@@ -4513,7 +4513,9 @@ static void mark_copied_corners(const Batch& b, std::vector<uint8_t>& skip) {
 // lying wholly in a view moves with the view's nearer edge: in a side view's outer half it
 // moves out with the frame's side, in its inner half it stays, and across the middle (or a
 // listed marker) it moves with the view's scene. A frame with split views is shown wide.
-static void wide_plan(const Batch& b) {
+// The draws that a solo view leaves out (`left_out`, by command) count for nothing here: the
+// hidden view is not a view of the shown frame, and what lies where it was is not in it.
+static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nullptr) {
     g_wide_plan.clear();
     g_wide_keep.clear();
     g_hud_plan.clear();
@@ -4532,6 +4534,7 @@ static void wide_plan(const Batch& b) {
     std::vector<uint8_t> skip;
     mark_offscreen_passes(b, skip);
     mark_copied_corners(b, skip);
+    for (size_t i = 0; left_out && i < skip.size(); i++) skip[i] |= (*left_out)[i];
     // The frame: the display copy's rect of the EFB.
     float fx0 = 0.0f, fx1 = (float)EFB_W, fy0 = 0.0f, fy1 = (float)EFB_H;
     for (auto& c : b.cmds)
@@ -4863,7 +4866,8 @@ static void wide_plan(const Batch& b) {
 //    side to the middle), its projection is narrowed on the long axis, and the scene shows
 //    what lay beyond the view's sides. A 2D draw in the view keeps its proportions too, and
 //    is kept at its distance from the side of the view it lies on (or centred, across the
-//    middle or with a texture listed by render_set_wide_centred_textures);
+//    middle, in the band of render_set_solo_scene_band or with a texture listed by
+//    render_set_wide_centred_textures);
 //  - a draw lying in the view through some other viewport (a sprite placed in the frame's
 //    own pixels) is mapped as a 2D draw in the view. One across most of the frame (a clear,
 //    a fade) is left as drawn;
@@ -4874,6 +4878,7 @@ static void wide_plan(const Batch& b) {
 // drawn again, one view, for the screen. A frame with a copy written back to RAM is shown
 // as drawn.
 static std::atomic<float> g_solo_x{-1.0f}, g_solo_y{-1.0f};  // EFB pixels; negative: off
+static std::atomic<float> g_solo_band_top{0.0f}, g_solo_band_bottom{0.0f};  // shares of the view's height
 
 struct SoloPlan {
     std::vector<uint32_t> state;      // per command: the draw's new state, or UINT32_MAX
@@ -4946,6 +4951,7 @@ static bool solo_plan(const Batch& b, SoloPlan& p) {
         kind = 1;
         return f1 - k * v1;
     };
+    const float band_top = g_solo_band_top.load(), band_bottom = g_solo_band_bottom.load();
     p.state.assign(b.cmds.size(), UINT32_MAX);
     p.hide.assign(b.cmds.size(), 0);
     p.added.clear();
@@ -5041,7 +5047,7 @@ static bool solo_plan(const Batch& b, SoloPlan& p) {
             n_mapped++;
             continue;
         }
-        bool centred = false;
+        bool centred = d.y0 >= V.y0 + band_top * vh && d.y1 <= V.y0 + band_bottom * vh;
         for (int m = 0; m < 8 && !centred && !g_wide_centred_tex.empty(); m++)
             if (st.tex_id[m] && std::find(g_wide_centred_tex.begin(), g_wide_centred_tex.end(), render_texture_hash(st.tex_id[m])) != g_wide_centred_tex.end())
                 centred = true;
@@ -5073,6 +5079,11 @@ static void solo_commit(Batch& b, SoloPlan& p) {
             g_hide[i] = 1;
         }
     }
+}
+
+void render_set_solo_scene_band(float top, float bottom) {
+    g_solo_band_top.store(top);
+    g_solo_band_bottom.store(bottom);
 }
 
 void render_set_solo_view(float x, float y) {
@@ -6692,11 +6703,11 @@ bool render_execute(Batch& b) {
         execute_batch(b, false);
         g_wide_plan.clear();
         solo_commit(b, solo);
-        wide_plan(b);
+        wide_plan(b, one ? &solo.hide : nullptr);
         presented = execute_batch(b, true, nullptr, true);
     } else {
         if (one) solo_commit(b, solo);
-        wide_plan(b);
+        wide_plan(b, one ? &solo.hide : nullptr);
         presented = execute_batch(b, true);
     }
     batch_stats(false);

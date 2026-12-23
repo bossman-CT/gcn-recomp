@@ -136,6 +136,10 @@ void render_set_wide_split_views(bool on);
 // (depth peeks) is still the frame as it drew it. Negative x: off (the default). Any thread;
 // it applies from the next frame the renderer draws.
 void render_set_solo_view(float x, float y);
+// In that view, 2D draws lying wholly between these heights (shares of the view's height, from
+// its top) are over the scene, such as a sight made of small pieces: they stay centred and
+// together, whichever side of the middle each lies on. 0, 0: none (the default). Any thread.
+void render_set_solo_scene_band(float top, float bottom);
 // A scene draw (a perspective viewport at least 90% of the frame across) whose scissor spans
 // at least `span` of the frame's width keeps that scissor as drawn, instead of moving it with
 // the narrowed scene. For a scene shown in a window whose frame is drawn across the picture,
