@@ -10,8 +10,8 @@
 //           --netplay-join=<address>:<port>[/<key>] [--netplay-online] [--netplay-pad=<n>]
 //
 // <address> is an IPv4 address, a host name, or an IPv6 address in brackets ([2001:db8::1]:7000).
-// <code> is a join code (PREFIX-XXXX-XXXX-XXXX-XXXX, the prefix from gcn_add_game's
-// CODE_PREFIX): the host's IPv4 address and port and a secret of 8 random digits, in base 31
+// <code> is a join code (PREFIX-XXXX-XXXX-XXXX-XXXX-XXXX, the prefix from gcn_add_game's
+// CODE_PREFIX): the host's IPv4 address and port and a secret of 12 random digits, in base 31
 // with no look-alike characters and with a check character, so a typo is refused before
 // anything is sent. The host prints it when it knows its public address: from the router (UPnP
 // or NAT-PMP) or from --netplay-public. The code is made and read here alone; no server is
@@ -34,10 +34,12 @@
 //
 // The steps, in order:
 //
-//   1. connect(), before the boot loader: the joiner proves that it has the secret (netplay.cpp,
-//      "the secret", has the steps) and sends with the proof the build ID, a digest of its
-//      disc's content and its checks (add_check); the host
-//      compares them and refuses with a message naming the first that differs, or answers
+//   1. connect(), before the boot loader: the joiner proves that it has the secret, and the host's
+//      answer proves the same of the host (netplay.cpp, "the secret", has the steps). Only then does
+//      the joiner send its build ID and digests of its disc's content and of its checks
+//      (add_check); the host compares them, and refuses with a message naming the first that
+//      differs, or starts the session. A joiner that stops answering before the start is dropped,
+//      and the host waits on. The host's answer comes
 //      with the session: its start time (for the RTC), the values of its settings the guest
 //      reads (settings.h, AffectsGuest). No memory card goes between the players: each PC
 //      makes the same empty card (saves/netplay/, formatted at the session's start time) and
@@ -122,6 +124,9 @@ bool parse_arg(const char* arg);
 int run_test();
 // Whether a session was asked for on the command line, or is under way.
 bool wanted();
+// At the start: takes back a router mapping that a crash left (portmap.h). Asks the router nothing
+// when none is left, and nothing at all in a build that plays on this PC only.
+void clean_router();
 bool active();
 // 0 for the host, 1 for the joiner: the game channel this instance's player has.
 int player();

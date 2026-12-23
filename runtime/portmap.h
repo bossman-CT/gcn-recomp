@@ -7,9 +7,12 @@
 // mostly answer it too). add_udp() tries UPnP, then NAT-PMP. On success the router also
 // says the public address, which the host gives the joiner.
 //
-// Only a session that asked for online play calls this. remove() takes the mapping away
-// again; netplay calls it on every way out. The lease is limited too (kLeaseS, or less when a
-// NAT-PMP gateway grants less), so a mapping left by a crash expires on a router that honours
+// Only a session that asked for online play calls add_udp(). remove() takes the mapping away
+// again; netplay calls it on every way out. Each mapping is noted in saves/netplay/router-*.txt
+// before the router is asked, until the router confirms that it is gone. So one that a crash, a late
+// answer or a refused removal left is taken back at the next start (clean(), or the next add_udp()),
+// after the router has said that it still belongs to this PC. The lease is limited too (kLeaseS, or
+// less when a NAT-PMP gateway grants less), so a mapping also expires on a router that honours
 // leases. A thread renews it at half the lease until remove(), and again soon when the router did
 // not take it, so a long match keeps it. A router that knows only permanent mappings needs none.
 //
@@ -52,6 +55,9 @@ struct Result {
 Result add_udp(uint16_t port, const char* description);
 // Takes away the mapping add_udp made. Safe to call more than once, from any thread.
 void remove();
+// Takes back what an earlier run left, in a thread of its own. Does nothing, and asks the router
+// nothing, when nothing is left over.
+void clean();
 
 // This PC's address on the way to the internet (a UDP socket's address after connect(),
 // which sends nothing). Empty when it has none.

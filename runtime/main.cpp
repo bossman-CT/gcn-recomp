@@ -398,6 +398,7 @@ int main(int argc, char** argv) {
     if (const int rc = save_data::run_command_line(argc, argv); rc >= 0) return rc;
     if (test_ffb) return input_map_test_ffb(controls);
     if (const int rc = netplay::run_test(); rc >= 0) return rc;  // --netplay-fuzz, --netplay-portmap-test
+    netplay::clean_router();
     if (aspect && *aspect) {
         float w = 0.0f, h = 0.0f;
         const int n = sscanf(aspect, "%f:%f", &w, &h);
@@ -470,7 +471,7 @@ int main(int argc, char** argv) {
         // The variables that change what the guest does (docs/diagnostics.md).
         netplay::add_check("GCN_CPU_SCALE", [] { const char* e = getenv("GCN_CPU_SCALE"); return std::string(e ? e : ""); });
         netplay::add_check("GCN_VI_RATE", [] { const char* e = getenv("GCN_VI_RATE"); return std::string(e ? e : ""); });
-        netplay::add_check("GCN_FONT_DIR", [] { const char* e = getenv("GCN_FONT_DIR"); return std::string(e ? e : ""); });
+        // Not GCN_FONT_DIR: a path is no one else's business, and check_boot compares the fonts themselves.
         real_card = g_memcard_path ? g_memcard_path : std::string(g_save_dir ? g_save_dir : "saves") + "/memcard_a.raw";
         if (!screens) {
             if (!netplay::connect(iso, real_card.c_str(), netplay_card)) return netplay::fail_code();

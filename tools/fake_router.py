@@ -11,18 +11,23 @@ removed. Other cases make the router lie: a chunk size that does not fit, dozens
 LOCATIONs, a description or control address on another host, a CR/LF or a space in the
 control path, an answer from a device that is not the gateway, a private or invalid public
 address, a description full of near misses, and damaged descriptions. The game must refuse
-each in a few seconds and never send a request anywhere but the gateway.
+each in a few seconds and never send a request anywhere but the gateway. The last cases start
+the game twice or more: after a crash, a refused removal or a late answer the next start must
+take the mapping back, and only when it is still this PC's.
 Everything stays on 127.0.0.1 (127.0.0.2 plays "another host"; nothing listens there): no
 real router is asked anything, and no socket is open to the network. Exit code 0 when every
 case passes.
 """
+import glob
 import http.server
 import os
 import random
+import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -38,14 +43,17 @@ class State:
     def reset(self, refuse_lease=False, chunked=False, upnp=True, natpmp=True, natpmp_port_shift=0,
               bad_chunk=None, location_host="127.0.0.1", extra_locations=0, control_url="/ctl/IPConn",
               url_base=None, external_ip=EXTERNAL_IP, natpmp_wrong_source=False, junk_kb=0, mutate=None,
-              refuse_adds=(), longest_lease=None):
+              refuse_adds=(), longest_lease=None,
+              late_adds=(), refuse_deletes=0):
         with self.lock:
-            self.mappings = {}       # (proto, port) -> (client, lease)
+            self.mappings = {}       # (proto, port) -> (client, lease, internal port, description)
             self.ends = {}           # the same -> when its lease ends (None: never)
             self.lapsed = 0          # mappings that ended before they were renewed or removed
             self.adds = 0            # requests for a mapping
             self.refuse_adds = refuse_adds              # refuse these of them, counted from 1
             self.longest_lease = longest_lease          # NAT-PMP grants no more than this
+            self.late_adds = late_adds                  # answer these too late (counted the same), and do them
+            self.refuse_deletes = refuse_deletes        # refuse so many removals
             self.log = []
             self.gets = 0            # description requests
             self.bad_chunk = bad_chunk                  # a chunk size line that does not fit
@@ -69,9 +77,9 @@ class State:
         if end is not None and time.monotonic() > end:
             self.lapsed += 1
 
-    def add(self, key, client, lease):
+    def add(self, key, client, lease, internal=0, description=""):
         self.note_end(key)
-        self.mappings[key] = (client, lease)
+        self.mappings[key] = (client, lease, internal, description)
         self.ends[key] = time.monotonic() + lease if lease else None
 
 
@@ -145,6 +153,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
         action = self.headers.get("SOAPAction", "").strip('"').split("#")[-1]
+        if self.path != "/" + STATE.control_url.split("/", 3)[-1].lstrip("/") and self.path != STATE.control_url:
+            return self.reply(404, "")
+        if action == "AddPortMapping" and STATE.adds + 1 in STATE.late_adds:
+            time.sleep(4)  # the game waits for 3 s
+        try:
+            self.act(action, body)
+        except ConnectionError:
+            pass  # the game did not wait for a late answer
+
+    def act(self, action, body):
         with STATE.lock:
             STATE.log.append(("upnp", action))
             if action == "AddPortMapping":
@@ -155,10 +173,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if STATE.adds in STATE.refuse_adds:
                     return self.fault(501)
                 key = (tag(body, "NewProtocol"), int(tag(body, "NewExternalPort")))
-                STATE.add(key, tag(body, "NewInternalClient"), lease)
+                STATE.add(key, tag(body, "NewInternalClient"), lease, int(tag(body, "NewInternalPort")),
+                          tag(body, "NewPortMappingDescription"))
                 return self.reply(200, self.envelope("AddPortMappingResponse", ""))
+            if action == "GetSpecificPortMappingEntry":
+                entry = STATE.mappings.get((tag(body, "NewProtocol"), int(tag(body, "NewExternalPort"))))
+                if entry is None:
+                    return self.fault(714)
+                client, lease, internal, description = entry
+                return self.reply(200, self.envelope(
+                    "GetSpecificPortMappingEntryResponse",
+                    f"<NewInternalPort>{internal}</NewInternalPort><NewInternalClient>{client}</NewInternalClient>"
+                    f"<NewEnabled>1</NewEnabled><NewPortMappingDescription>{description}</NewPortMappingDescription>"
+                    f"<NewLeaseDuration>{lease}</NewLeaseDuration>"))
             if action == "DeletePortMapping":
                 key = (tag(body, "NewProtocol"), int(tag(body, "NewExternalPort")))
+                if STATE.refuse_deletes:
+                    STATE.refuse_deletes -= 1
+                    return self.fault(501)
                 STATE.note_end(key)
                 if STATE.mappings.pop(key, None) is None:
                     return self.fault(714)
@@ -271,6 +303,10 @@ def main():
         ("NAT-PMP, another external port", dict(upnp=False, natpmp_port_shift=3), {"GCN_PORTMAP_ONLY": "natpmp"}, 0,
          ["mapped by NAT-PMP"], [], ["map", "address", "delete"], 0),
         ("no router answers", dict(upnp=False, natpmp=False), {}, 2, ["not mapped: UPnP: no UPnP gateway answered"], [], [], 0),
+        ("an answer that comes too late", dict(natpmp=False, late_adds=(1,), hold=3), {}, 2,
+         [none, "did not answer the mapping request"], [], ["AddPortMapping", "GetSpecificPortMappingEntry", "DeletePortMapping"], 1),
+        ("a removal refused once", dict(refuse_deletes=1), {}, 0, ["mapped by UPnP"], ["did not confirm"],
+         up + ["DeletePortMapping"], 1),
         # The router lies.
         ("a chunk size past the end", dict(natpmp=False, bad_chunk=b"ffffffffffffffff\r\n"), {}, 2,
          [none, "description did not load"], [], [], 1),
@@ -290,7 +326,7 @@ def main():
         ("an answer from a device that is not the gateway", dict(), {"GCN_PORTMAP_GATEWAY": "127.0.0.2:{pmp}"}, 2,
          [none, "answers from other devices or naming another host were ignored", "no NAT-PMP answer"], [], [], 0),
         ("NAT-PMP answers from another port", dict(upnp=False, natpmp_wrong_source=True), {}, 2,
-         [none, "no NAT-PMP answer"], [], ["map", "map", "map"], 0),
+         [none, "no NAT-PMP answer"], [], ["map", "map", "map", "delete"], 0),
         ("a private public address", dict(external_ip="192.168.1.50"), {}, 0,
          ["mapped by UPnP", "Check your public address", "carrier-grade NAT"], [code], up, 1),
         ("an invalid public address", dict(external_ip="0.1.2.3"), {}, 0,
@@ -329,17 +365,28 @@ def main():
     def fill(v):
         return v.replace("{http}", str(http_port)).replace("{pmp}", str(pmp_port)) if isinstance(v, str) else v
 
+    # The game notes its mappings under saves/ in the folder it runs in: here a new one.
+    folder = tempfile.mkdtemp(prefix="fake_router_")
+
+    def run(port, hold=0, **extra):
+        env = dict(os.environ, GCN_PORTMAP_SSDP=f"127.0.0.1:{ssdp_port}", GCN_PORTMAP_GATEWAY=f"127.0.0.1:{pmp_port}",
+                   SDL_AUDIODRIVER="dummy")
+        env.update({k: fill(v) for k, v in extra.items()})
+        return subprocess.Popen([exe, f"--netplay-portmap-test={port}:{hold}"], env=env, cwd=folder,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    def notes():
+        return glob.glob(os.path.join(folder, "saves", "netplay", "router-*.txt"))
+
     failed = 0
     for i, (name, setup, extra, want_code, want_texts, bad_texts, want_log, max_gets) in enumerate(cases):
         setup = dict(setup)
         hold = setup.pop("hold", 0)
         STATE.reset(**{k: fill(v) for k, v in setup.items()})
         port = 40000 + i
-        env = dict(os.environ, GCN_PORTMAP_SSDP=f"127.0.0.1:{ssdp_port}", GCN_PORTMAP_GATEWAY=f"127.0.0.1:{pmp_port}",
-                   SDL_AUDIODRIVER="dummy")
-        env.update({k: fill(v) for k, v in extra.items()})
         t0 = time.monotonic()
-        r = subprocess.run([exe, f"--netplay-portmap-test={port}:{hold}"], env=env, capture_output=True, text=True, timeout=60)
+        r = run(port, hold, **extra)
+        r.stderr = r.communicate(timeout=60)[1]
         took = time.monotonic() - t0
         with STATE.lock:
             log = [a for _, a in STATE.log]
@@ -367,6 +414,11 @@ def main():
             problems.append(f"the lease ended {lapsed} times before it was renewed")
         if left:
             problems.append(f"mappings left on the router: {left}")
+        # A damaged control address may lead nowhere. Then the game cannot know what the router did.
+        if notes() and not name.startswith("damaged"):
+            problems.append("a note of a mapping is left, though the router has none")
+        for f in notes():
+            os.remove(f)
         if name.startswith("damaged") and gets < 1:
             problems.append("the description was never asked for")
         if gets > max_gets:
@@ -379,7 +431,106 @@ def main():
         if problems:
             print("     output: " + r.stderr.strip().replace("\n", "\n             "))
             failed += 1
-    print(f"{len(cases) - failed} of {len(cases)} cases passed")
+
+    # More than one start. Each case is a list of what must hold.
+    def killed(port, **extra):
+        """A game that crashes while it has the port."""
+        p = run(port, 60, **extra)
+        for line in p.stderr:
+            if "mapped by" in line:
+                break
+        p.kill()
+        p.communicate()
+
+    def next_start(port, **extra):
+        p = run(port, 0, **extra)
+        return p.communicate(timeout=60)[1]
+
+    def has(port):
+        with STATE.lock:
+            return ("UDP", port) in STATE.mappings
+
+    def crash(port):
+        killed(port)
+        yield "the crash leaves the port open", has(port) and len(notes()) == 1
+        said = next_start(port + 1)
+        yield "the next start closes it", not has(port) and not notes() and "an earlier session left" in said
+
+    def refused(port):
+        STATE.refuse_deletes = 2
+        said = next_start(port)
+        yield "the router keeps the port, and the game knows", has(port) and "did not confirm" in said and len(notes()) == 1
+        next_start(port + 1)
+        yield "the next start closes it", not has(port) and not notes()
+
+    def late(port):
+        next_start(port, GCN_PORTMAP_ONLY="upnp")
+        yield "the game stops before the router is done", not has(port) and len(notes()) == 1
+        time.sleep(2)
+        yield "then the router opens the port", has(port)
+        next_start(port + 1)
+        yield "the next start closes it", not has(port) and not notes()
+
+    def others(port):
+        killed(port)
+        with STATE.lock:
+            STATE.mappings["UDP", port] = ("127.0.0.77", 0, port, "a camera")
+        said = next_start(port + 1)
+        yield "a port that is another device's now stays", has(port) and "an earlier session left" not in said
+        yield "and the note goes", not notes()
+
+    def elsewhere(port):
+        killed(port)
+        STATE.log.clear()
+        next_start(port + 1, GCN_PORTMAP_GATEWAY="127.0.0.2:{pmp}", GCN_PORTMAP_ONLY="natpmp")
+        yield "on another network nobody is asked", has(port) and not STATE.log and len(notes()) == 1
+        next_start(port + 1)
+        yield "back on the first one it is closed", not has(port) and not notes()
+
+    def running(port):
+        p = run(port, 8)
+        for line in p.stderr:
+            if "mapped by" in line:
+                break
+        next_start(port + 1)
+        yield "a second game leaves the first one's port alone", has(port)
+        p.communicate(timeout=60)
+        yield "which closes it itself", not has(port) and not notes()
+
+    def moved(port):
+        killed(port)
+        STATE.control_url = "/ctl/Moved"
+        next_start(port + 1)
+        yield "a router with another control address is found again", not has(port) and not notes()
+
+    def damaged(port):
+        killed(port)
+        with open(notes()[0], "r+b") as f:
+            text = f.read().replace(b"127.0.0.1", b"127.0.0.2")
+            f.seek(0)
+            f.write(text)
+        with open(os.path.join(os.path.dirname(notes()[0]), "router-1-0.txt"), "wb") as f:
+            f.write(os.urandom(5000))
+        STATE.log.clear()
+        next_start(port + 1)
+        yield "a changed note sends no request off the gateway", len(notes()) == 1 and STATE.log[0] == ("upnp", "AddPortMapping")
+        os.remove(notes()[0])
+
+    again = [("UPnP, a crash", crash, {}), ("UPnP, a crash with a permanent lease", crash, dict(refuse_lease=True)),
+             ("NAT-PMP, a crash", crash, dict(upnp=False)), ("a removal refused twice", refused, {}),
+             ("a late answer, and the game ends", late, dict(late_adds=(1,))),
+             ("the port has another owner", others, {}), ("another network", elsewhere, {}),
+             ("two games", running, {}), ("the router started again", moved, {}), ("a damaged note", damaged, {})]
+    for i, (name, steps, setup) in enumerate(again):
+        STATE.reset(**setup)
+        problems = [what for what, ok in steps(41000 + 10 * i) if not ok]
+        print(f"{'ok  ' if not problems else 'FAIL'} {name}" + "".join(f"\n     not true: {p}" for p in problems))
+        failed += bool(problems)
+        for f in notes():
+            os.remove(f)
+    shutil.rmtree(folder, ignore_errors=True)
+    total = len(cases) + len(again)
+    print(f"{total - failed} of {total} cases passed")
     sys.exit(1 if failed else 0)
 
 

@@ -266,7 +266,9 @@ the design). Only pad inputs cross the network; both instances compute the same 
 A build configured with `-DGCN_NETPLAY_ONLINE=OFF` (the option is ON by default) plays
 netplay on this PC only: it refuses `--netplay-online`, `--netplay-bind`, and a join code or
 address that is not loopback, before it opens a socket or talks to a router. A game project
-can set it OFF for a release that should not offer online play yet.
+can set it OFF for a release that should not offer online play yet. `--netplay-portmap-test` is refused
+in such a build too. The option is a CMake cache value, so a build folder keeps what it was first
+configured with: **build a release from a clean folder.**
 
 The host's player is player 1, the joiner's player 2. `--netplay-pad=<n>` (1 to 4, default
 1) is the local controller port the instance sends: on one PC with two controllers, the host
@@ -276,8 +278,8 @@ player's own (their rumble, a game's control scheme, the names of their buttons)
 address, a host name, or an IPv6 address in brackets (`[2001:db8::1]:7000`).
 
 **The join code.** An online host that knows its public IPv4 address prints a code,
-`<PREFIX>-XXXX-XXXX-XXXX-XXXX` (the prefix is `gcn_add_game`'s `CODE_PREFIX`, default `GC`). It
-holds that address, port 7000 and a secret of 8 random digits; another port makes it 3 characters
+`<PREFIX>-XXXX-XXXX-XXXX-XXXX-XXXX` (the prefix is `gcn_add_game`'s `CODE_PREFIX`, default `GC`). It
+holds that address, port 7000 and a secret of 12 random digits; another port makes it 3 characters
 longer. The characters are base-31 digits with no look-alikes (no 0, O, 1, I or L) and a check
 character: one wrong character, two neighbours swapped or a wrong length is refused before
 anything is sent, with a message that says to check the code with the host. Case, dashes and the
@@ -287,7 +289,7 @@ Whoever has the code can join, and can read the host's address from it. A code i
 `--netplay-public=<IPv4>`; without either, the host is told to look it up (the router's status
 page) and give it to `--netplay-public`. A second code holds the PC's address on its own
 network, for a player there. There is no IPv6 code: the joiner takes `<address>:<port>/<key>`,
-where `<key>` is the secret alone (`XXXX-XXXX-X`). `--netplay-code-test` checks 3,000 codes and
+where `<key>` is the secret alone (`XXXX-XXXX-XXXX-X`). `--netplay-code-test` checks 3,000 codes and
 keys, every one-character typo and every swap of neighbours, and exits 0 when all pass.
 
 **The secret.** A host that the network can reach always has a secret, a new one for each
@@ -303,15 +305,20 @@ from the secret and a nonce of each side, and every later packet ends in a 16-by
   stranger.
 - A proof needs the cookie that the host sent to the joiner's address, so a forged address gets
   nowhere.
+- Before the host has proved that it has the secret, the joiner sends only the protocol, a nonce and the
+  tag. Then READY takes the build's ID and name, and a digest for the disc and for each check
+  (HMAC under the session's key). A refusal names the check that differs and the host's value; the
+  joiner adds its own value on its own screen. No path goes to the other side.
 - Five wrong codes from one address (one /48 for IPv6) make that address wait for a minute. The
-  same proof again is no new try. A hundred thousand in all close the session; the chance to guess
-  the code before that is about one in 8.5 million.
+  same proof again is no new try. The host remembers 4,096 addresses, and one that waits is never
+  dropped from the table. There is no limit for all addresses together, since strangers could use it to
+  close the session: a million guesses a second need 25,000 years for all 31^12 secrets.
 - A packet with a forged address cannot end a match or change it.
 
 What it does not give: the packets are not encrypted, so who can listen between the two PCs
-can read the inputs and the shared settings. Such a listener can also try
-secrets on a recording, about 850 thousand million of them with 100,000 rounds each; the next session has
-another secret. And player 2 is trusted with the code: whoever gets it from them can join in
+can read the inputs and the shared settings. Such a listener, or a false host at the
+address in the code, can also try secrets on a recording. There are 7.9e17 of them with 100,000 rounds
+each: about 280,000 years for one fast graphics card. The next session has another secret. And player 2 is trusted with the code: whoever gets it from them can join in
 their place.
 
 **The memory card.** No card goes between the players, and neither player's own card is written. Each
@@ -339,8 +346,12 @@ socket for IPv4 and IPv6 where the PC has IPv6). On the host it also asks the ro
 forward the UDP port (`runtime/portmap.h`: UPnP IGD, then NAT-PMP) and prints the join
 code to give the joiner, or, when the router does not answer, which UDP port to forward
 by hand and to which address on the local network. The mapping is removed when the game
-closes, and its lease is 2 hours, so one left by a crash expires. A thread renews it at half the lease
-(or of what a NAT-PMP gateway granted) while the session is open, and soon again when that fails. The wait for player 2
+closes, and its lease is 2 hours. A thread renews it at half the lease
+(or of what a NAT-PMP gateway granted) while the session is open, and soon again when that fails. Each
+mapping is noted in `saves/netplay/router-<port>-<n>.txt` before the router is asked, and struck when
+the router confirms that it is gone. So the next start of the program takes back a mapping that a crash,
+a late answer or a refused removal left: it asks the same gateway only, and first whose mapping it is.
+The program that has a mapping keeps its note locked, so a second instance leaves it alone. The wait for player 2
 starts after the router has answered. `--netplay-no-portmap`
 skips the router. `--netplay-bind=<address>` binds to that one local address instead, with
 no router mapping. A joiner given an address that is not on this PC without
@@ -360,9 +371,7 @@ another build ID (both versions named), another disc, or a check a game added wi
   of one disc match. It is kept in `saves/netplay/disc-content.txt` by the image's path, size
   and time, so only the first session reads the whole image.
 
-The host then sends its start time for the RTC, its `AffectsGuest` settings and its memory
-card. Both play on a scratch copy of that card (`saves/netplay/memcard_p1.raw` and `_p2.raw`):
-saves made during a session are thrown away. After loading, both compare a hash of guest
+The host's start time for the RTC and its `AffectsGuest` settings come with the welcome. After loading, both compare a hash of guest
 memory and of the system fonts.
 
 **The neutral host** (`set_neutral_host`, `runtime.h`) takes from the guest what differs between
@@ -379,7 +388,7 @@ that tick (`clock_shared_jump`), the same back-edge count on both sides, and goe
 input log like any jump. The summary line counts them.
 
 **The other player is not trusted.** Every field of every packet is checked: a packet over
-1400 bytes, a string over 1000, a card of the wrong size, a start time outside 2000 to 2100,
+1400 bytes, a string over 1000, a start time outside 2000 to 2100,
 a delay outside 1 to 30 or an input count over 100 is dropped or refused; buttons a pad does
 not have are cleared; text is printed as printable ASCII only; inputs are taken only within
 the ring of ticks still to play. From the host's settings the joiner takes only the keys its
@@ -391,20 +400,24 @@ cut.
 **Forged addresses.** A UDP sender address can be forged:
 
 - A hello and a proof are padded to 1400 bytes, and a shorter one gets no answer. No answer is
-  larger, and no card data goes before the joiner's first acknowledgement. So a forged hello
+  larger. So a forged hello
   cannot make the host send more to that address than it got.
-- A joiner that sends no acknowledgement for 3 s is dropped, its address is ignored for
-  10 s, and the host waits for player 2 again. The joiner says hello again when the card
-  stops coming.
-- A card that arrives damaged starts again from 0 (the acknowledgement carries an attempt
-  count), 3 times at most.
+- A joiner that does not answer the welcome for 3 s, answers no ping for 3 s or does not confirm the
+  start for 10 s is dropped, its address is ignored for 10 s, and the host waits for player 2 again.
+  One that says goodbye before the start is not ignored.
+
+**The end of a session.** When a session fails, is cancelled or ends, the instance tells the other side,
+ends its network thread and closes its socket. A screen that still shows the end has no port
+open. `GCN_NETPLAY_WAIT=<seconds>` changes how long a host or a joiner waits for the other, for a test.
 
 `--netplay-fuzz=<packets>[:<seed>]` tests the parser: it feeds random, mutated and truncated
 packets, most with a right tag, as both sides and at each step of a session, checks every bound
 after each, and exits 0 when all held. `--netplay-squat-test` does what a stranger can do to a
 waiting host: hellos, proofs with another address's cookie, wrong codes from one address and from
-many. Then the real joiner joins, is dropped after a silence, joins again and gets the card,
-again from 0 after a damaged one, while packets with a wrong tag change nothing. It also checks
+many. Then the real joiner joins, is dropped after a silence, joins again, is refused for a check that
+differs and joins once more, while packets with a wrong tag change nothing. It also
+checks that a proof says nothing about the joiner, and that 100,000 guesses from other addresses end
+no address's wait. It also checks
 SHA-256, HMAC and PBKDF2 against their published test vectors. Neither test needs a disc or opens a
 socket.
 

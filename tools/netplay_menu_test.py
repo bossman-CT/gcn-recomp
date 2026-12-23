@@ -11,6 +11,8 @@ menu is not there. Run it in the game project's folder. Exit code 0 when every c
 """
 import os
 import re
+import select
+import socket
 import subprocess
 import sys
 import threading
@@ -19,6 +21,64 @@ import time
 import fake_router
 
 CODE = re.compile(r"give player 2 this code:\s+(\S+)")
+
+
+DIGITS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+SECRET = 12  # digits (kSecretDigits)
+
+
+def make_code(prefix, ip, port, secret):
+    """The code as runtime/netplay.cpp makes it (make_code)."""
+    v = int.from_bytes(socket.inet_aton(ip), "big")
+    n = 7 if port == 7000 else 10
+    v = v if port == 7000 else v << 16 | port
+    d = [v // 31 ** (n - 1 - i) % 31 for i in range(n)] + secret
+    total = sum((i + 1) * x for i, x in enumerate(d))
+    d.append(next(c for c in range(31) if (total + (len(d) + 1) * c - len(d)) % 31 == 0))
+    chars = "".join(DIGITS[x] for x in d)
+    return "-".join([prefix] + [chars[i:i + 4] for i in range(0, len(chars), 4)])
+
+
+def secret_of(code):
+    return [DIGITS.index(c) for c in code.partition("-")[2].replace("-", "")][-SECRET - 1:-1]
+
+
+def port_is_free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+class Relay:
+    """Between a joiner and the host on `port`, without the joiner's packets of the types in `drop`."""
+
+    def __init__(self, port, drop):
+        self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.front.bind(("127.0.0.1", 0))
+        self.back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.back.bind(("127.0.0.1", 0))
+        self.port, self.host, self.drop = self.front.getsockname()[1], ("127.0.0.1", port), drop
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        joiner = None
+        while True:
+            for s in select.select([self.front, self.back], [], [])[0]:
+                try:
+                    data, addr = s.recvfrom(65535)
+                except ConnectionResetError:
+                    continue
+                if s is self.back:
+                    self.front.sendto(data, joiner)
+                    continue
+                joiner = addr
+                if len(data) < 5 or data[4] not in self.drop:
+                    self.back.sendto(data, self.host)
 
 
 def started_by(pid):
@@ -163,8 +223,7 @@ def main():
 
     def wrong(host, joiner):
         code = code_of(host)
-        digits = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
-        j = joiner(code[:-1] + digits[(digits.index(code[-1]) + 1) % len(digits)])
+        j = joiner(code[:-1] + DIGITS[(DIGITS.index(code[-1]) + 1) % len(DIGITS)])
         expect(j.wait_for(r"\[netplay\] .*(typo|check the code|Check the code)", 60) is not None, "a damaged code is refused at once")
         expect(j.exit_code(20) == 0, "Quit ends it")
         expect(host.p.poll() is None, "the host still waits")
@@ -225,19 +284,75 @@ def main():
     # What a session from the menu writes into the log on a real network: no address, no code.
     def private(host, joiner):
         expect(host.wait_for(r"the connection check: the router forwards the port", 60) is not None, "the log says what the check found")
-        j = joiner("AFQS-2P3K-3GJT-6WV6-4NG")  # 203.0.113.7:47000 with another session's secret
+        code = make_code("", "203.0.113.7", 47000, [7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9])[1:]  # with another session's secret
+        j = joiner(code)
         time.sleep(6)
         for s in (host, j):
             text = s.log + s.record()
-            expect(not re.search(r"203\.0\.113|SAE6|-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-", text), f"{s.name}: no address and no code in the log")
+            expect(not re.search(r"203\.0\.113|" + code[:4] + r"|-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-", text), f"{s.name}: no address and no code in the log")
     case("private", "the log holds no address and no code", dict(GCN_NETPLAY_PRIVATE_LOG="1"), dict(GCN_NETPLAY_PRIVATE_LOG="1"), body=private)
 
     def differs(host, joiner):
         j = joiner(code_of(host))
         expect(j.wait_for(r"the host refused: a setting both players must share differs", 60) is not None, "the joiner is told why")
+        expect("GCN_CPU_SCALE. The host has nothing, and this PC has 1.5" in j.log, "with both values")
+        expect("1.5" not in host.log, "the host is not told the joiner's")
         expect(j.exit_code(20) == 0, "Quit ends it")
         expect(host.p.poll() is None, "the host still waits")
     case("differs", "the two differ in something they must share", None, dict(GCN_NETPLAY_PRESS="quit", GCN_CPU_SCALE="1.5"), body=differs)
+
+    # A session that failed or ended answers nobody, though its screen is still there.
+    def closed(host, joiner):
+        code = code_of(host)
+        expect(not port_is_free(47000), "a waiting host has the port")
+        expect(host.wait_for(r"nobody joined in 5 s", 30) is not None, "the host stops waiting")
+        time.sleep(1)
+        expect(host.p.poll() is None, "its screen says so")
+        expect(port_is_free(47000), "the port is closed")
+        expect(not fake_router.STATE.mappings, "the router's mapping is gone")
+        j = joiner(code)
+        expect(j.wait_for(r"no answer from ", 60) is not None, "a friend who comes now gets no answer")
+        expect("sending the session" not in host.log, "and the host sent nothing")
+    case("closed", "nobody joins in time", dict(GCN_NETPLAY_WAIT="5"), dict(GCN_NETPLAY_WAIT="4"), body=closed)
+
+    def ended(host, joiner):
+        j = joiner(code_of(host))
+        expect(j.exit_code(150) == 0, "the joiner leaves the match")
+        expect(host.wait_for(r"the other player left the session", 30) is not None, "the host is told")
+        time.sleep(1)
+        expect(host.p.poll() is None, "its end screen is there")
+        expect(port_is_free(47000), "the port is closed")
+        expect(not fake_router.STATE.mappings, "the router's mapping is gone")
+    case("ended", "a match that is over", None, dict(GCN_EXIT_AT_FRAME="300"), body=ended)
+
+    # A joiner that stops in the middle of the handshake does not hold the host.
+    def stops(drop, why):
+        def body(host, joiner):
+            code = code_of(host)
+            relay = Relay(47000, drop)
+            j = joiner(make_code(code.partition("-")[0], "203.0.113.7", relay.port, secret_of(code)))
+            expect(host.wait_for(r"player 2 joined", 60) is not None, "it is ready")
+            t0 = time.time()
+            expect(host.wait_for(why, 20) is not None, f"the host drops it ({time.time() - t0:.0f} s)")
+            expect(j.wait_for(r"the other player left the session", 10) is not None, "which is told")
+            k = joiner(code)
+            expect(k.wait_for(r"both loaded the same state", 120) is not None, "the next one plays")
+        return body
+    case("no-start", "a joiner that never confirms the start", body=stops({12}, "did not confirm the start in 10 s"))
+    case("no-pong", "a joiner that answers no ping", body=stops({10}, "answered no ping in 3 s"))
+
+    # The next start closes the port that a crash left open, whatever the player starts.
+    def crash(host, joiner):
+        code_of(host)
+        host.stop()
+        expect(fake_router.STATE.mappings, "a crash leaves the router's mapping")
+        later = Side(exe, host.folder, "later", "alone", router, ["--fast"])
+        try:
+            expect(later.wait_for(r"no longer forwards UDP port 47000", 60) is not None, "the next start takes it back")
+            expect(not fake_router.STATE.mappings, "and it is gone")
+        finally:
+            later.stop()
+    case("crash", "a host that crashes", body=crash)
 
     print("FAILED" if fails else "passed")
     return 1 if fails else 0

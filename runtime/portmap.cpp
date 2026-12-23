@@ -1,11 +1,14 @@
 // Port mapping on the home router: UPnP IGD, then NAT-PMP. See portmap.h.
 #include "portmap.h"
+#include "platform.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <random>
@@ -17,6 +20,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <share.h>
 #include <windows.h>
 using sock_t = SOCKET;
 static const sock_t kNoSock = INVALID_SOCKET;
@@ -29,6 +33,7 @@ static bool connect_pending() { const int e = WSAGetLastError(); return e == WSA
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <sys/file.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -324,18 +329,91 @@ std::string xml_value(const std::string& xml, const std::string& tag, size_t fro
     return "";
 }
 
-// ---- what add_udp made, for remove() ----
+// ---- the mappings this PC asked for ----
+// Each is noted here and in a file of its own (kFolder) before the router is asked, and struck only
+// when the router confirms that it is gone. So one whose answer came late, whose removal failed or
+// whose program crashed is known at the next start, which takes it back (clean_left_overs). The
+// program that made a mapping holds its file open for itself alone: a file that opens is left over.
+struct Mapping {
+    std::string method;         // "UPnP" or "NAT-PMP"
+    Url control;                // UPnP
+    std::string service;
+    std::string gateway;        // NAT-PMP
+    uint16_t gateway_port = 0;
+    std::string client, description;  // as the router was told
+    uint16_t port = 0;          // the external port
+    uint16_t internal = 0;
+    long long made = 0, until = 0;  // time(); until 0: no end
+    bool sure = false;          // the router confirmed it to this program
+    FILE* file = nullptr;
+    std::string path;
+    const std::string& host() const { return method == "UPnP" ? control.host : gateway; }
+};
+constexpr const char* kFolder = "saves/netplay";
+constexpr long long kDay = 24 * 3600;
+
 // Never destroyed: the renewing thread may still wait when the program's statics go.
 std::mutex& g_m = *new std::mutex;
 std::condition_variable& g_cv = *new std::condition_variable;
+std::vector<Mapping>& g_mappings = *new std::vector<Mapping>;
 uint32_t g_mapping;             // counts mappings and removals: a renewing thread ends when it changes
-std::string g_method;           // empty: nothing mapped
-Url g_control;                  // UPnP
-std::string g_service;
-uint16_t g_port;                // the external port
-std::string g_gateway;          // NAT-PMP
-uint16_t g_gateway_port;
-uint16_t g_internal_port;
+bool g_removed;                 // remove() ran: add_udp must not ask for one more
+
+// The file for this program alone; null when another has it (or there is none). Not for a program
+// that this one starts.
+FILE* open_alone(const std::string& path, bool make) {
+#ifdef _WIN32
+    return _fsopen(path.c_str(), make ? "w+bN" : "r+bN", _SH_DENYRW);
+#else
+    FILE* f = fopen(path.c_str(), make ? "w+be" : "r+be");
+    if (f && flock(fileno(f), LOCK_EX | LOCK_NB) != 0) { fclose(f); f = nullptr; }
+    return f;
+#endif
+}
+void write_file(const Mapping& m) {
+    if (!m.file) return;
+    rewind(m.file);
+    // Every number that changes has a fixed width, so the text never gets shorter.
+    fprintf(m.file, "The game asked the router for this and removes it. If the game crashed, its next start does.\n"
+                    "until=%020lld\nmethod=%s\nmade=%lld\nport=%u\ninternal=%u\nclient=%s\ndescription=%s\n",
+            m.until, m.method.c_str(), m.made, m.port, m.internal, m.client.c_str(), m.description.c_str());
+    if (m.method == "UPnP")
+        fprintf(m.file, "control=http://%s:%u%s\nservice=%s\n", m.control.host.c_str(), m.control.port, m.control.path.c_str(),
+                m.service.c_str());
+    else fprintf(m.file, "gateway=%s\ngateway_port=%u\n", m.gateway.c_str(), m.gateway_port);
+    fflush(m.file);
+}
+// Notes a mapping that the router is about to be asked for. g_m held.
+Mapping& note(Mapping m, int lease) {
+    m.made = (long long)time(nullptr);
+    m.until = lease ? m.made + lease : 0;
+    plat_make_dirs(kFolder);
+    for (int i = 0; i < 100 && !m.file; i++) {
+        m.path = std::string(kFolder) + "/router-" + std::to_string(m.port) + "-" + std::to_string(i) + ".txt";
+        std::error_code ec;
+        if (!std::filesystem::exists(m.path, ec) && !ec) m.file = open_alone(m.path, true);
+    }
+    write_file(m);
+    g_mappings.push_back(std::move(m));
+    return g_mappings.back();
+}
+void set_lease(Mapping& m, int lease) {
+    m.until = lease ? (long long)time(nullptr) + lease : 0;
+    write_file(m);
+}
+// The file of a mapping that is gone, or (`keep`) of one for the next start.
+void close_file(Mapping& m, bool keep) {
+    if (!m.file) return;
+    fclose(m.file);
+    m.file = nullptr;
+    std::error_code ec;
+    if (!keep) std::filesystem::remove(m.path, ec);
+}
+// The last one noted is not on the router. g_m held.
+void strike_last() {
+    close_file(g_mappings.back(), false);
+    g_mappings.pop_back();
+}
 
 // ---- UPnP IGD ----
 struct Igd { Url control; std::string service; };
@@ -531,6 +609,8 @@ void keep_mapping(int lease, std::function<int()> again) {
                 lease = got;
                 ends = Clock::now() + std::chrono::seconds(lease);
                 wait = std::chrono::milliseconds(lease * 500);
+                for (Mapping& m : g_mappings)
+                    if (m.sure) set_lease(m, lease);
                 fprintf(stderr, "[netplay] the router renewed the forwarding for %d s\n", lease);
                 failing = false;
                 continue;
@@ -563,26 +643,34 @@ bool try_upnp(uint16_t port, const char* description, const Gateway& gw, Result&
         int uerr = 0;
         int lease = lease_wanted();
         const std::string args = mapping_args(port, true, port, client, description, lease);
-        int status = soap(g, "AddPortMapping", args, body, uerr, until);
-        if (status != 200 && uerr == 725) {  // OnlyPermanentLeasesSupported
-            lease = 0;
-            status = soap(g, "AddPortMapping", mapping_args(port, true, port, client, description, 0), body, uerr, until);
-        }
-        if (status != 200) {
-            if (uerr == 718) error = "the router already forwards UDP port " + std::to_string(port) + " to another device";
-            else if (uerr) error = "the router refused the mapping (UPnP error " + std::to_string(uerr) + ")";
-            else error = "the router did not answer the mapping request";
-            continue;
-        }
-        r.mapped = true;
-        r.method = "UPnP";
-        r.external_port = port;
-        {   // At once, so remove() can take it back whenever the program ends.
+        {
+            // g_m is held while the router is asked, so that remove() waits and then takes it back.
             std::lock_guard<std::mutex> lk(g_m);
-            g_method = "UPnP";
-            g_control = g.control;
-            g_service = g.service;
-            g_port = port;
+            if (g_removed) { error = "cancelled"; break; }
+            Mapping m;
+            m.method = "UPnP";
+            m.control = g.control;
+            m.service = g.service;
+            m.client = client;
+            m.description = description;
+            m.port = m.internal = port;
+            Mapping& mine = note(std::move(m), lease);
+            int status = soap(g, "AddPortMapping", args, body, uerr, until);
+            if (status != 200 && uerr == 725) {  // OnlyPermanentLeasesSupported
+                lease = 0;
+                set_lease(mine, 0);
+                status = soap(g, "AddPortMapping", mapping_args(port, true, port, client, description, 0), body, uerr, until);
+            }
+            if (status != 200) {
+                if (uerr == 718) error = "the router already forwards UDP port " + std::to_string(port) + " to another device";
+                else if (uerr) error = "the router refused the mapping (UPnP error " + std::to_string(uerr) + ")";
+                else error = "the router did not answer the mapping request";
+                // Refused, or nothing is at this address. Without an answer the router may still make
+                // the mapping: remove() asks.
+                if (uerr || (status >= 400 && status < 500)) strike_last();
+                continue;
+            }
+            mine.sure = true;
             if (lease)
                 keep_mapping(lease, [g, args, lease] {
                     std::string answer;
@@ -590,6 +678,9 @@ bool try_upnp(uint16_t port, const char* description, const Gateway& gw, Result&
                     return soap(g, "AddPortMapping", args, answer, err, Clock::now() + std::chrono::seconds(3)) == 200 ? lease : 0;
                 });
         }
+        r.mapped = true;
+        r.method = "UPnP";
+        r.external_port = port;
         // The public address, from the router alone (its control address is on the gateway).
         if (soap(g, "GetExternalIPAddress", "", body, uerr, Clock::now() + std::chrono::seconds(3)) == 200) {
             const std::string ip = xml_value(body, "NewExternalIPAddress");
@@ -678,6 +769,16 @@ bool natpmp_map(const std::string& gw, uint16_t gw_port, uint16_t internal, uint
     return true;
 }
 
+// One request to end the mapping of `internal`, without waiting for the answer.
+void natpmp_send_delete(const std::string& gw, uint16_t gw_port, uint16_t internal) {
+    Sock s(SOCK_DGRAM);
+    if (!s.ok()) return;
+    if (is_loopback(gw)) bind_loopback(s.s);
+    const sockaddr_in to = make_addr(gw, gw_port);
+    const uint8_t req[12] = {0, 1, 0, 0, (uint8_t)(internal >> 8), (uint8_t)internal};
+    sendto(s.s, (const char*)req, sizeof req, 0, (const sockaddr*)&to, sizeof to);
+}
+
 bool try_natpmp(uint16_t port, const Gateway& g, Result& r, const std::string& responder) {
     // The gateway alone; with none known, the private address whose UPnP answer passed the checks.
     if (!g.error.empty()) { r.error = g.error; return false; }
@@ -689,23 +790,30 @@ bool try_natpmp(uint16_t port, const Gateway& g, Result& r, const std::string& r
     uint32_t granted = 0;
     int result = 0;
     const int wanted = lease_wanted();
-    if (!natpmp_map(gw, gw_port, port, port, (uint32_t)wanted, mapped, granted, result) || mapped == 0) {
-        r.error = result < 0 ? "no NAT-PMP answer from the gateway " + gw
-                             : "the gateway refused the NAT-PMP mapping (result " + std::to_string(result) + ")";
-        return false;
-    }
-    r.mapped = true;
-    r.method = "NAT-PMP";
-    r.external_port = mapped;
     {
-        std::lock_guard<std::mutex> lk(g_m);
-        g_method = "NAT-PMP";
-        g_gateway = gw;
-        g_gateway_port = gw_port;
-        g_internal_port = port;
-        g_port = mapped;
+        std::lock_guard<std::mutex> lk(g_m);  // as in try_upnp
+        if (g_removed) { r.error = "cancelled"; return false; }
+        Mapping m;
+        m.method = "NAT-PMP";
+        m.gateway = gw;
+        m.gateway_port = gw_port;
+        m.client = r.local_ip;
+        m.port = m.internal = port;
+        Mapping& mine = note(std::move(m), wanted);
+        if (!natpmp_map(gw, gw_port, port, port, (uint32_t)wanted, mapped, granted, result) || mapped == 0) {
+            // Three requests without an answer: mostly a gateway without NAT-PMP. If it is the answers
+            // that got lost, this one takes the mapping away again.
+            if (result < 0) natpmp_send_delete(gw, gw_port, port);
+            strike_last();
+            r.error = result < 0 ? "no NAT-PMP answer from the gateway " + gw
+                                 : "the gateway refused the NAT-PMP mapping (result " + std::to_string(result) + ")";
+            return false;
+        }
+        mine.sure = true;
+        mine.port = mapped;
         // The gateway says how long it keeps the mapping, which may be less than was asked for.
         auto lease_of = [wanted](uint32_t got) { return (int)std::clamp<uint32_t>(got, 2, (uint32_t)wanted); };
+        set_lease(mine, lease_of(granted));
         keep_mapping(lease_of(granted), [=] {
             uint16_t now_at = 0;
             uint32_t got = 0;
@@ -716,6 +824,9 @@ bool try_natpmp(uint16_t port, const Gateway& g, Result& r, const std::string& r
             return lease_of(got);
         });
     }
+    r.mapped = true;
+    r.method = "NAT-PMP";
+    r.external_port = mapped;
     const uint8_t req[2] = {0, 0};
     uint8_t resp[12];
     // The public address, from the gateway alone (natpmp_call takes no other answer).
@@ -727,6 +838,117 @@ bool try_natpmp(uint16_t port, const Gateway& g, Result& r, const std::string& r
     return true;
 }
 
+// ---- taking a mapping back ----
+enum class Back { Gone, NotOurs, Unknown };
+// Asks the router to end a mapping. Only its own answer counts: Unknown when none came, or when the
+// router refused. One that this program is not sure of may be another device's by now, so the router
+// is asked first whose it is.
+Back take_back(const Mapping& m) {
+    if (m.method == "NAT-PMP") {
+        // A gateway takes this only for the PC that asks, and says so too when there is none.
+        uint16_t mapped;
+        uint32_t granted;
+        int result;
+        return natpmp_map(m.gateway, m.gateway_port, m.internal, 0, 0, mapped, granted, result) ? Back::Gone : Back::Unknown;
+    }
+    const Igd g{m.control, m.service};
+    const std::string args = mapping_args(m.port, false, 0, "", "", 0);
+    auto until = [] { return Clock::now() + std::chrono::seconds(3); };
+    constexpr int kNoSuchEntry = 714;
+    std::string body;
+    int uerr = 0;
+    if (!m.sure) {
+        const int status = soap(g, "GetSpecificPortMappingEntry", args, body, uerr, until());
+        // A router that did not answer the request in time may still be about to do it.
+        if (uerr == kNoSuchEntry) return (long long)time(nullptr) - m.made < 30 ? Back::Unknown : Back::Gone;
+        if (status != 200) return Back::Unknown;
+        const std::string desc = xml_value(body, "NewPortMappingDescription");  // some routers cut it
+        if (xml_value(body, "NewInternalClient") != m.client || atoi(xml_value(body, "NewInternalPort").c_str()) != m.internal ||
+            m.description.compare(0, desc.size(), desc) != 0)
+            return Back::NotOurs;
+    }
+    return soap(g, "DeletePortMapping", args, body, uerr, until()) == 200 || uerr == kNoSuchEntry ? Back::Gone : Back::Unknown;
+}
+
+// A mapping from its file; false for one that is not whole.
+bool read_file(FILE* f, Mapping& m) {
+    char buf[4096];
+    const size_t n = fread(buf, 1, sizeof buf - 1, f);
+    buf[n] = 0;
+    const std::string text = buf;
+    auto field = [&](const char* name) -> std::string {
+        const std::string key = std::string("\n") + name + "=";
+        const size_t at = text.find(key);
+        if (at == std::string::npos) return "";
+        const size_t from = at + key.size(), to = text.find('\n', from);
+        return to == std::string::npos ? "" : text.substr(from, to - from);
+    };
+    auto port = [&](const char* name) { const int v = atoi(field(name).c_str()); return (uint16_t)(v > 0 && v < 65536 ? v : 0); };
+    m.method = field("method");
+    m.client = field("client");
+    m.description = field("description");
+    m.made = atoll(field("made").c_str());
+    m.until = atoll(field("until").c_str());
+    m.port = port("port");
+    m.internal = port("internal");
+    in_addr a;
+    if (!m.port || !m.internal || m.made <= 0) return false;
+    if (m.method == "UPnP") {
+        m.service = field("service");
+        bool known = false;
+        for (const char* s : kServices) known |= m.service == s;
+        return known && parse_url(field("control"), m.control);
+    }
+    m.gateway = field("gateway");
+    m.gateway_port = port("gateway_port");
+    return m.method == "NAT-PMP" && m.gateway_port && parse_ipv4(m.gateway, a);
+}
+
+std::vector<std::string> left_files() {
+    std::vector<std::string> v;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(kFolder, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.rfind("router-", 0) == 0 && it->path().extension() == ".txt") v.push_back(std::string(kFolder) + "/" + name);
+    }
+    return v;
+}
+
+// Takes back what an earlier run of the program left on the router. Asks only the gateway the mapping
+// was made on, and nothing when there is nothing left over.
+void clean_left_overs(const Gateway& gw) {
+    static std::mutex& m_clean = *new std::mutex;
+    std::lock_guard<std::mutex> lk(m_clean);
+    for (const std::string& path : left_files()) {
+        Mapping m;
+        m.path = path;
+        m.file = open_alone(path, false);
+        if (!m.file) continue;  // the program that made it still runs
+        if (!read_file(m.file, m)) { close_file(m, false); continue; }
+        const long long now = (long long)time(nullptr);
+        // A lease ends on its own, though not every router keeps to it. After months it is the
+        // record that is wrong.
+        const long long over = m.method == "NAT-PMP" ? m.until : m.until ? m.until + 7 * kDay : m.made + 90 * kDay;
+        if (now > over) { close_file(m, false); continue; }
+        if (gw.ip.empty() || m.host() != gw.ip) { close_file(m, true); continue; }  // another network
+        Back b = take_back(m);
+        if (b == Back::Unknown && m.method == "UPnP") {
+            // A router has another control address after it started again.
+            std::string error;
+            const auto until = Clock::now() + std::chrono::seconds(kUpnpSeconds);
+            for (const auto& f : ssdp_search(gw, until, error)) {
+                Igd g;
+                if (b != Back::Unknown || !igd_from(f.first, f.second, until, g, error)) continue;
+                m.control = g.control;
+                m.service = g.service;
+                b = take_back(m);
+            }
+        }
+        if (b == Back::Gone) fprintf(stderr, "[netplay] the router no longer forwards UDP port %u, which an earlier session left\n", m.port);
+        close_file(m, b == Back::Unknown);
+    }
+}
+
 }  // namespace
 
 Result add_udp(uint16_t port, const char* description) {
@@ -734,6 +956,11 @@ Result add_udp(uint16_t port, const char* description) {
     const char* only = getenv("GCN_PORTMAP_ONLY");
     const bool upnp = !only || !strcmp(only, "upnp"), natpmp = !only || !strcmp(only, "natpmp");
     const Gateway gw = find_gateway();
+    {
+        std::lock_guard<std::mutex> lk(g_m);
+        g_removed = false;
+    }
+    clean_left_overs(gw);
     std::string responder, upnp_error;
     if (upnp) {
         if (!gw.error.empty()) r.error = gw.error;
@@ -749,21 +976,24 @@ Result add_udp(uint16_t port, const char* description) {
 
 void remove() {
     std::lock_guard<std::mutex> lk(g_m);
-    if (g_method == "UPnP") {
-        Igd g{g_control, g_service};
-        std::string body;
-        int uerr = 0;
-        soap(g, "DeletePortMapping", mapping_args(g_port, false, 0, "", "", 0), body, uerr,
-             Clock::now() + std::chrono::seconds(3));
-    } else if (g_method == "NAT-PMP") {
-        uint16_t mapped;
-        uint32_t granted;
-        int result;
-        natpmp_map(g_gateway, g_gateway_port, g_internal_port, 0, 0, mapped, granted, result);
-    }
-    g_method.clear();
+    g_removed = true;
     g_mapping++;
     g_cv.notify_all();
+    for (Mapping& m : g_mappings) {
+        const auto t0 = Clock::now();
+        Back b = take_back(m);
+        // Again when the router refused, not when it is silent: the player waits for the program to end.
+        if (b == Back::Unknown && Clock::now() - t0 < std::chrono::milliseconds(1500)) b = take_back(m);
+        if (b == Back::Unknown)
+            fprintf(stderr, "[netplay] the router did not confirm that UDP port %u is closed again; the game asks it at its next start\n", m.port);
+        close_file(m, b == Back::Unknown);
+    }
+    g_mappings.clear();
+}
+
+void clean() {
+    if (left_files().empty()) return;
+    std::thread([] { clean_left_overs(find_gateway()); }).detach();
 }
 
 std::string local_address() {
