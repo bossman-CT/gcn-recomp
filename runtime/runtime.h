@@ -118,11 +118,15 @@ void clock_uncounted_end();
 // RAM page saves the page (RAM is read-only to the host meanwhile, and a write fault does
 // it); end puts every saved page back as it was, but for the bytes of the kept ranges (guest
 // addresses, [low, high)). Pages wholly inside a kept range are never journaled. Only the
-// guest thread may write RAM while a journal is open. Journals don't nest.
+// guest thread may write RAM while a journal is open. Journals don't nest. `user` (0 to
+// kJournalUsers - 1) names the work: a journal saves up front the pages that the last few of the
+// same user wrote, which is much cheaper than a fault for each. So work of another kind takes
+// another number.
 struct MemRange {
     uint32_t low, high;
 };
-void mem_journal_begin(const MemRange* keep, int n);
+constexpr int kJournalUsers = 4;
+void mem_journal_begin(const MemRange* keep, int n, int user = 0);
 void mem_journal_end();
 // The same, telling `undone` about each run of bytes it puts back, as the guest wrote them
 // (guest address, bytes, length; runs a few bytes apart are joined), so that they can be

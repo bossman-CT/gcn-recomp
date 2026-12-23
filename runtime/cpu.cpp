@@ -171,9 +171,14 @@ static std::vector<uint8_t> g_journal_data;     // their contents, a page each
 // rather than waiting for the write fault: a pass that runs every frame writes much the same
 // pages each time, and a fault costs a couple of microseconds where a copy costs a tenth of
 // that. What is put back is the same either way, since the page is saved before anything in
-// the journal writes it.
-static uint8_t g_journal_heat[kJournalPages];
+// the journal writes it. Each user of the journal has a record of its own: with one for all of
+// them, a user that opens one journal a frame finds only the pages of the others' journals since.
+static uint8_t g_journal_heat[kJournalUsers][kJournalPages];
+static int g_journal_user;
 static constexpr uint8_t kJournalHot = 0x0F;
+// A stretch of at most this many pages between two that stay writable is saved too: protecting it
+// is one more system call, which costs more than the copies.
+static constexpr uint32_t kJournalGap = 4;
 
 static bool journal_fault(void* addr) {
     const uint8_t* a = (const uint8_t*)addr;
@@ -184,8 +189,10 @@ static bool journal_fault(void* addr) {
     return plat_protect(g_mem + page, kJournalPage, true);
 }
 
-void mem_journal_begin(const MemRange* keep, int n) {
+void mem_journal_begin(const MemRange* keep, int n, int user) {
     if (g_journal_on) fatal("mem_journal_begin: a journal is already open");
+    g_journal_user = user >= 0 && user < kJournalUsers ? user : 0;
+    const uint8_t* heat = g_journal_heat[g_journal_user];
     g_journal_keep.assign(keep, keep + n);
     g_journal_pages.clear();
     g_journal_data.clear();
@@ -198,12 +205,21 @@ void mem_journal_begin(const MemRange* keep, int n) {
         const uint32_t hi = std::min<uint32_t>(k.high - (k.low & ~0x01FFFFFFu), RAM_SIZE) & ~(kJournalPage - 1);
         for (uint32_t pg = lo / kJournalPage; pg < hi / kJournalPage; pg++) writable[pg] = 1;
     }
-    for (uint32_t pg = 0; pg < kJournalPages; pg++) {
-        if (writable[pg] || !(g_journal_heat[pg] & kJournalHot)) continue;
+    const auto save = [](uint32_t pg) {
         writable[pg] = 2;
         const uint32_t page = pg * kJournalPage;
         g_journal_pages.push_back(page);
         g_journal_data.insert(g_journal_data.end(), g_mem + page, g_mem + page + kJournalPage);
+    };
+    uint32_t after = 0;  // the page after the last one that stays writable; 0: none yet
+    for (uint32_t pg = 0; pg < kJournalPages; pg++) {
+        if (!writable[pg]) {
+            if (!(heat[pg] & kJournalHot)) continue;
+            save(pg);
+        }
+        if (after && pg - after <= kJournalGap)
+            for (uint32_t between = after; between < pg; between++) save(between);
+        after = pg + 1;
     }
     // The rest is made read-only, a run at a time.
     for (uint32_t pg = 0; pg < kJournalPages;) {
@@ -222,7 +238,8 @@ void mem_journal_end_undone(MemUndoneFn undone, void* user) {
     if (!g_journal_on) return;
     g_journal_on = false;
     if (!plat_protect(g_mem, RAM_SIZE, true)) fatal("mem_journal_end: could not unprotect RAM");
-    for (uint32_t pg = 0; pg < kJournalPages; pg++) g_journal_heat[pg] <<= 1;
+    uint8_t* heat = g_journal_heat[g_journal_user];
+    for (uint32_t pg = 0; pg < kJournalPages; pg++) heat[pg] <<= 1;
     // Each saved page goes back, but for the bytes of kept ranges in it, which keep what was
     // written: they are copied into the saved page first.
     for (size_t i = 0; i < g_journal_pages.size(); i++) {
@@ -230,7 +247,7 @@ void mem_journal_end_undone(MemUndoneFn undone, void* user) {
         uint8_t* saved = &g_journal_data[i * kJournalPage];
         // A page saved up front that nothing wrote is left as it is, and cools.
         if (!memcmp(g_mem + page, saved, kJournalPage)) continue;
-        g_journal_heat[page / kJournalPage] |= 1;
+        heat[page / kJournalPage] |= 1;
         for (const MemRange& k : g_journal_keep) {
             const uint32_t lo = std::max(k.low & 0x01FFFFFFu, page);
             const uint32_t hi = std::min((k.low & 0x01FFFFFFu) + (k.high - k.low), end);

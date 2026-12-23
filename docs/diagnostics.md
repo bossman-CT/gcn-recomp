@@ -985,7 +985,12 @@ A pass that runs every frame writes much the same pages each time, and a fault c
 any page one of the last four journals changed when it begins, and leaves it writable; only
 the rest of RAM is made read-only, a run of pages at a time. At the end a page saved up front
 that nothing changed is left alone and drops out after four journals. What is put back is
-the same either way, since every page is saved before the journal's work writes it. On a
+the same either way, since every page is saved before the journal's work writes it. The
+record of those pages is kept for each user of the journal: `mem_journal_begin(keep, n, user)`
+takes a number (0 to 3) that names the work. With one record for all, work that opens one
+journal a frame finds only the pages of the others' journals since, and faults on all its
+own. A stretch of up to four pages between two that stay writable is saved too, as protecting
+it is one more system call. On a
 24 MB RAM, making it read-only and writable again costs about 0.1 ms each way on Windows,
 so each journal costs about 0.2 ms whatever it saves; a pass that needs one should open one
 per frame, not one per object.
