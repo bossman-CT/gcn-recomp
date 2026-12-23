@@ -109,6 +109,16 @@ int main() {
     cut.resize(140);
     CHECK(!decode(cut.data(), cut.size(), im, why));
     CHECK(!decode(dds(Format::BC1, 8, 8, 1, "ATI2", 0).data(), 160, im, why));
+    // A smaller level with nothing in it goes, and the ones after it. A picture that is
+    // empty from the top stays as it is.
+    CHECK(decode(files[0].data(), files[0].size(), im, why) && !drop_empty_levels(im) && im.levels.size() == 5);
+    std::fill_n(im.data.begin() + (ptrdiff_t)im.levels[2].offset, im.levels[2].size, (uint8_t)0);
+    const size_t kept = im.levels[2].offset;
+    CHECK(drop_empty_levels(im) && im.levels.size() == 2 && im.data.size() == kept && !drop_empty_levels(im));
+    CHECK(decode(files[0].data(), files[0].size(), im, why));
+    std::fill(im.data.begin(), im.data.end(), (uint8_t)0);
+    CHECK(!drop_empty_levels(im) && im.levels.size() == 5);
+
     auto big = files[0];
     put32(big, 16, 60000);
     CHECK(!decode(big.data(), big.size(), im, why) && why.find("over the limit") != std::string::npos);

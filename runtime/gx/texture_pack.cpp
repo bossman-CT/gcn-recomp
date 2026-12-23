@@ -306,6 +306,11 @@ static bool read_picture(const fs::path& p, Image& out, std::string& why) {
     return decode(file.data(), file.size(), out, why);
 }
 
+static void check_levels(const File& f, Image& im) {
+    if (!drop_empty_levels(im)) return;
+    fprintf(stderr, "[textures] %s: its level %zu is empty. The levels before it are used.\n", f.name.c_str(), im.levels.size());
+}
+
 static bool load_file(const File& f, Image& out) {
     std::string why;
     try {
@@ -313,7 +318,10 @@ static bool load_file(const File& f, Image& out) {
             fprintf(stderr, "[textures] %s: %s. The game's own texture is drawn.\n", f.name.c_str(), why.c_str());
             return false;
         }
-        if (out.levels.size() > 1) return true;
+        if (out.levels.size() > 1) {
+            check_levels(f, out);
+            return true;
+        }
         // Its smaller levels, each a file of its own, as far as they go without a gap.
         for (const auto& [level, path] : f.mips) {
             const Level& top = out.levels[0];
@@ -333,6 +341,7 @@ static bool load_file(const File& f, Image& out) {
             out.levels.push_back({w, h, out.data.size(), size});
             out.data.insert(out.data.end(), mip.data.begin(), mip.data.begin() + size);
         }
+        check_levels(f, out);
         return true;
     } catch (const std::exception& e) {
         fprintf(stderr, "[textures] %s: %s. The game's own texture is drawn.\n", f.name.c_str(), e.what());
@@ -524,11 +533,12 @@ void release(const Image& image) {
 
 size_t memory_limit() { return (size_t)s_memory.get() << 20; }
 
-static std::atomic<int> g_shown{0}, g_loading{0};
+static std::atomic<int> g_shown{0}, g_loading{0}, g_failed{0};
 static std::atomic<size_t> g_bytes{0};
 void set_stats(const Stats& s) {
     g_shown = s.shown;
     g_loading = s.loading;
+    g_failed = s.failed;
     g_bytes = s.bytes;
 }
 static const bool s_perf = [] {
@@ -540,6 +550,10 @@ static const bool s_perf = [] {
                  !g_with_mods ? "texture pack" : pack ? "texture pack and mods" : "textures of mods", g_shown.load(),
                  g_loading.load(), g_bytes.load() >> 20, (int)s_memory.value());
         out.push_back(s);
+        if (const int n = g_failed.load()) {
+            snprintf(s, sizeof s, "%d of its files cannot be drawn: the log says why", n);
+            out.push_back(s);
+        }
     });
     return true;
 }();

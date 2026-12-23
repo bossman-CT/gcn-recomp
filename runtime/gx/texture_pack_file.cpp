@@ -267,6 +267,21 @@ static bool decode_dds(const uint8_t* file, size_t n, Image& out, std::string& w
     return true;
 }
 
+bool drop_empty_levels(Image& im) {
+    const auto empty = [&](const Level& l) {
+        const auto at = im.data.begin() + (ptrdiff_t)l.offset;
+        return std::all_of(at, at + (ptrdiff_t)l.size, [](uint8_t b) { return b == 0; });
+    };
+    for (size_t l = 1; l < im.levels.size(); l++) {
+        if (!empty(im.levels[l])) continue;
+        if (empty(im.levels[l - 1])) return false;  // an empty picture, all the way down
+        im.data.resize(im.levels[l].offset);
+        im.levels.resize(l);
+        return true;
+    }
+    return false;
+}
+
 bool encode_png(const char* path, const void* rgba, uint32_t w, uint32_t h) {
     FILE* f = fopen(path, "wb");
     if (!f) return false;

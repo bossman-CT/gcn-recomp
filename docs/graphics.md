@@ -1343,7 +1343,13 @@ this applies to them. With such a mod on, the loader works with Original picked 
 palettes they are read through. A swapped picture (above) wins over a pack's.
 
 **Failures.** A file that is missing, damaged, too large or in a format that the driver lacks
-gets one line in the log, and the game's texture stays.
+gets one line in the log, and the game's texture stays. The performance overlay counts them.
+The renderer asks the driver after each slice whether it took it (`pack_check`), since a texture
+with a refused slice is black. A compressed file then starts again with each level in one call.
+If the driver refuses that too, the game's texture stays. `GCN_TEXPACK_FAIL` tests both
+(`diagnostics.md`). A smaller level with nothing in it but zeros is not used, nor are the ones
+after it (`drop_empty_levels`): it would be black, and an emulator that uses a file's smaller
+levels only where the game has mipmaps may never show it.
 
 **The dump** (Developer > Textures, `dev.dump_textures`) writes each texture that the game draws
 as `<save folder>/texture-dump/<disc ID>/<name>.png`, each level a file, and leaves a file that

@@ -1547,6 +1547,7 @@ struct PackUpload {
     PackTex t;
     size_t level = 0;
     uint32_t row = 0;        // the next of the level's rows
+    bool whole = false;      // a compressed level in one call: the driver refused slices
     double ms = 0;
 };
 static std::unique_ptr<PackUpload> g_pack_up;        // the file on its way to the GPU
@@ -1710,7 +1711,10 @@ static bool pack_begin(PackUpload& u) {
                      GL_UNSIGNED_BYTE, nullptr);
 #endif
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)u.t.levels - 1);
-    if (const GLenum e = glGetError(); e != GL_NO_ERROR) {
+    const GLenum e = glGetError();
+    if (e != GL_NO_ERROR && e != GL_OUT_OF_MEMORY && im.format != texpack::Format::RGBA8) {
+        u.whole = true;  // no storage without a picture: see pack_check
+    } else if (e != GL_NO_ERROR) {
         fprintf(stderr, "[textures] %s: the graphics driver has no memory for it (0x%04X). The game's own texture is drawn.\n",
                 name.c_str(), e);
         glDeleteTextures(1, &u.t.tex);
@@ -1723,6 +1727,12 @@ static bool pack_begin(PackUpload& u) {
     return true;
 }
 
+// GCN_TEXPACK_FAIL: 1 has each compressed file's first slice refused, 2 every file's upload.
+static int pack_fail_test() {
+    static const int n = [] { const char* e = getenv("GCN_TEXPACK_FAIL"); return e ? atoi(e) : 0; }();
+    return n;
+}
+
 // Uploads one slice of g_pack_up. True once all of it is there.
 static bool pack_step(PackUpload& u) {
     const texpack::Image& im = u.file.image;
@@ -1730,10 +1740,13 @@ static bool pack_step(PackUpload& u) {
     const bool blocks = im.format != texpack::Format::RGBA8;
     const uint32_t row_h = blocks ? 4 : 1;
     const size_t row_bytes = texpack::level_bytes(im.format, l.w, row_h);
-    const uint32_t rows = std::min<uint32_t>(l.h - u.row, (uint32_t)std::max<size_t>(kPackSlice / row_bytes, 1) * row_h);
+    const uint32_t rows =
+        u.whole ? l.h : std::min<uint32_t>(l.h - u.row, (uint32_t)std::max<size_t>(kPackSlice / row_bytes, 1) * row_h);
     const uint8_t* px = im.data.data() + l.offset + u.row / row_h * row_bytes;
     glBindTexture(GL_TEXTURE_2D, u.t.tex);
-    if (blocks)
+    if (u.whole)
+        glCompressedTexImage2D(GL_TEXTURE_2D, (GLint)u.level, pack_gl_format(im.format), l.w, l.h, 0, (GLsizei)l.size, px);
+    else if (blocks)
         glCompressedTexSubImage2D(GL_TEXTURE_2D, (GLint)u.level, 0, (GLint)u.row, l.w, rows, pack_gl_format(im.format),
                                   (GLsizei)texpack::level_bytes(im.format, l.w, rows), px);
     else
@@ -1744,6 +1757,38 @@ static bool pack_step(PackUpload& u) {
     if (++u.level < im.levels.size()) return false;
     if (im.levels.size() < u.t.levels) glGenerateMipmap(GL_TEXTURE_2D);
     return true;
+}
+
+// After a slice: whether g_pack_up can go on. A texture whose slice the driver refused is
+// black where the slice belongs, so it is never drawn. A compressed file starts again with
+// each level in one call, which also makes the level's storage: a driver can take that and
+// refuse slices into storage made without a picture. False when that fails too.
+static bool pack_check(PackUpload& u, bool& done) {
+    GLenum e = glGetError();
+    const texpack::Format f = u.file.image.format;
+    const bool blocks = f != texpack::Format::RGBA8;
+    if (pack_fail_test() == 2 || (pack_fail_test() == 1 && blocks && !u.whole)) e = GL_INVALID_OPERATION;
+    if (e == GL_NO_ERROR) return true;
+    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {}
+    const std::string name = texpack::file_name(u.file.id);
+    if (blocks && !u.whole && e != GL_OUT_OF_MEMORY) {
+        if (texpack::logging())
+            fprintf(stderr, "[textures] %s: the graphics driver refused a slice (0x%04X, %s). It is sent again, a level at a time.\n",
+                    name.c_str(), e, texpack::format_name(f));
+        u.whole = true;
+        u.level = 0;
+        u.row = 0;
+        done = false;
+        return true;
+    }
+    fprintf(stderr, "[textures] %s: the graphics driver refused it (0x%04X, %s %ux%u). The game's own texture is drawn.\n",
+            name.c_str(), e, texpack::format_name(f), u.t.w, u.t.h);
+    glDeleteTextures(1, &u.t.tex);
+    g_pack_bytes -= u.t.bytes;
+    u.t.tex = 0;
+    u.t.bytes = 0;
+    u.t.state = PackTex::Failed;
+    return false;
 }
 
 static void pack_frame() {
@@ -1758,6 +1803,7 @@ static void pack_frame() {
     glActiveTexture(GL_TEXTURE0);
     if (g_pack_bytes > texpack::memory_limit()) pack_make_room(0);  // the player lowered it
     bool worked = false;
+    if (g_pack_up) for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {}  // the draws' are not this file's
     do {
         if (!g_pack_up) {
             auto u = std::make_unique<PackUpload>();
@@ -1777,8 +1823,15 @@ static void pack_frame() {
         worked = true;
         PackUpload& u = *g_pack_up;
         const auto ts = std::chrono::steady_clock::now();
-        const bool done = pack_step(u);
+        bool done = pack_step(u);
+        const bool ok = pack_check(u, done);
         u.ms += ms_since(ts);
+        if (!ok) {
+            texpack::release(u.file.image);
+            g_pack_tex[u.file.id] = u.t;
+            g_pack_up.reset();
+            continue;
+        }
         if (!done) continue;
         u.t.state = PackTex::Ready;
         if (texpack::logging()) {
@@ -1800,6 +1853,7 @@ static void pack_frame() {
     for (const auto& [id, t] : g_pack_tex) {
         st.shown += t.state == PackTex::Ready;
         st.loading += t.state == PackTex::Loading;
+        st.failed += t.state == PackTex::Failed;
     }
     texpack::set_stats(st);
     if (!texpack::logging()) return;

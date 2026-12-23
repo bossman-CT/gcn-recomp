@@ -65,6 +65,10 @@ constexpr uint32_t kMaxSide = 8192;  // a larger picture is refused before it is
 // A PNG (one level) or a DDS (BC1, BC2, BC3, BC7 or 32-bit RGBA/BGRA, with its mipmaps) from
 // memory. False, with why, for anything else and for a file that is cut short.
 bool decode(const uint8_t* file, size_t n, Image& out, std::string& why);
+// Drops the first smaller level whose bytes are all zero, and the ones after it, unless the
+// level before it is all zero too: the file has room for the level and no picture in it. True
+// if there was one.
+bool drop_empty_levels(Image& im);
 
 // ---- the textures of mods ----
 struct ModFolder {
@@ -101,7 +105,7 @@ bool take(Loaded& out);           // the next one that is done
 void release(const Image& image); // its memory is free again: call once for each one taken
 size_t memory_limit();            // what the pack's textures may take on the GPU, in bytes
 bool logging();                   // GCN_TEXPACK_LOG
-struct Stats { int shown = 0, loading = 0; size_t bytes = 0; };
+struct Stats { int shown = 0, loading = 0, failed = 0; size_t bytes = 0; };
 void set_stats(const Stats& s);   // for the performance overlay
 
 // ---- the dump (Developer > Textures) ----

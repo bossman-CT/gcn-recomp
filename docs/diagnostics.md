@@ -1059,6 +1059,9 @@ read it and the renderer to upload it. When nothing is left to load, a line has 
 the longest time that one frame spent on the pack. `GCN_TEXLOG`'s lines have each texture's
 name in a pack (`name=`).
 
+`GCN_TEXPACK_FAIL=1` acts as if the graphics driver refused every slice of a compressed file, so
+each goes up a level at a time. With `2` every upload fails, so the game's textures stay.
+
 The texture cache checks a texture's texels once per frame, assuming a game does not rewrite
 a texture between two draws of one frame. `GCN_TEXHASH_ALWAYS=1` checks on every lookup; if
 an artifact goes away under it, the game is doing exactly that. (Palettes are not subject to
