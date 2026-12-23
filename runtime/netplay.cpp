@@ -1702,6 +1702,7 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
         if (g_delay_given) say("[netplay] --netplay-delay is the host's: the joiner takes the host's delay\n");
     }
     say_delay();
+    set_neutral_host(true);
     rtc_set_base((time_t)g_epoch);
     // The clock's catch-up jumps depend on the host's speed; in lockstep they would part the two.
     clock_set_catchup(false);
@@ -2037,6 +2038,9 @@ bool parse_arg(const char* a) {
 bool wanted() { return g_wanted; }
 bool active() { return g_active; }
 int player() { return g_host ? 0 : 1; }
+int local_port() { return g_local_port; }
+int channel_of_port(int port) { return !g_wanted ? port : port == g_local_port ? player() : -1; }
+int port_of_channel(int chan) { return g_wanted ? g_local_port : chan; }
 int delay() { return g_delay; }
 long long epoch() { return g_epoch; }
 const std::string& host_settings() { return g_host_settings; }

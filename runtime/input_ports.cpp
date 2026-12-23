@@ -3,6 +3,7 @@
 #include "input_map.h"
 #include "input_script.h"
 #include "menu.h"
+#include "netplay.h"
 #include "runtime.h"
 #include "settings.h"
 #include <algorithm>
@@ -640,8 +641,10 @@ void merge(int port, PadState& p) {
     if (pad_down(P, h)) P.used = Used::Pad;
     input_map_apply(port, p, P.ctl, P.type, map == nullptr);
     if (P.ctl) gyro(P, p);
-    // The pad's rumble motor on the controller, renewed while it runs.
-    const bool motor = pad_motor(port) && !guest_paused() && s_rumble.get() > 0;  // a paused game leaves its motor on
+    // The pad's rumble motor on the controller, renewed while it runs. In netplay, the motor of
+    // the channel this port plays, which on the joiner is not its own number.
+    const int chan = netplay::channel_of_port(port);
+    const bool motor = chan >= 0 && pad_motor(chan) && !guest_paused() && s_rumble.get() > 0;  // a paused game leaves its motor on
     if (P.ctl && (motor || P.rumbling)) {
         const float k = s_rumble.get() / 100.0f;
         SDL_GameControllerRumble(P.ctl, motor ? (Uint16)(0x6000 * k) : 0, motor ? (Uint16)(0xA000 * k) : 0, motor ? 200 : 0);

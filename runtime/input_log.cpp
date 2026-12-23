@@ -160,6 +160,7 @@ bool input_log_start(const std::string& dir, const std::string& memcard_path, lo
     strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", localtime(&now));
     rtc_set_base(now);
     fprintf(g_out, "# gcn-recomp input log v6\n# game %s  started %s\n# epoch %lld\n", GCN_DISC_ID, stamp, (long long)now);
+    if (neutral_host()) fprintf(g_out, "# neutral-host\n");  // a netplay session: see runtime.h
     fprintf(g_out, "# poll frame chan connected buttons stick_x stick_y cstick_x cstick_y trig_l trig_r tick\n");
     fprintf(g_out, "# (hex but the tick; each line is that channel's state from that pad poll on, and the\n");
     fprintf(g_out, "#  tick is the poll's virtual time in time-base ticks, decimal)\n");
@@ -232,6 +233,7 @@ bool input_replay_load(const std::string& dir, std::string& memcard_out) {
                 g_replay_epoch = epoch;
                 rtc_set_base((time_t)epoch);
             }
+            if (!strncmp(line, "# neutral-host", 14)) set_neutral_host(true);
             unsigned long long mdigest;
             if (sscanf(line, "# mods %16llx", &mdigest) == 1) g_replay_mods_digest = mdigest;
             if (!strncmp(line, "# mod ", 6)) {

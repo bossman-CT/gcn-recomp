@@ -892,7 +892,8 @@ void pe_write16(uint32_t off, uint16_t v) {
 // not show. Both the group and the frame are functions of what the guest did, not of timing,
 // so a replay reads the same values. They do depend on how the frames were drawn: the depth
 // at a point differs a hair between internal scales at the edge of a model, and with the
-// widescreen map; a game that kept the answer in state a replay depends on would see it.
+// widescreen map; a game that kept the answer in state a replay depends on would see it. So
+// in a netplay session, whose two PCs draw differently, every read gives 0 (neutral_host).
 // Nothing before the first kPeekLag frames or a group the earlier frame did not have reads
 // anything but 0.
 static constexpr uint32_t kPeekRing = 16;
@@ -901,7 +902,7 @@ static uint32_t g_peek_frame = ~0u, g_peek_group;
 static uint64_t g_peek_at = ~0ull;
 
 GCN_WEAK uint32_t efb_peek(uint32_t addr) {
-    if (!(addr & 0x00400000) || !gx::g_renderer_peeks.load(std::memory_order_relaxed)) return 0;
+    if (!(addr & 0x00400000) || neutral_host() || !gx::g_renderer_peeks.load(std::memory_order_relaxed)) return 0;
     const uint32_t x = (addr >> 2) & 0x3FF, y = (addr >> 12) & 0x3FF;
     const uint32_t frame = gx::g_frames_submitted.load();
     if (frame != g_peek_frame) {

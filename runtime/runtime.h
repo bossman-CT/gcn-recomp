@@ -157,6 +157,16 @@ void guest_pause_gate();     // the guest thread, at a frame boundary
 void irq_request();          // make the running guest thread poll at its next back-edge
 uint64_t host_ns();          // wall clock since start, for diagnostics
 void rtc_set_base(time_t utc);  // what the RTC reads at guest time zero (hw/exi.cpp)
+// A neutral host: the guest sees nothing that differs between two players' PCs. For a netplay
+// session, whose two guests must compute the same, and for a replay of its input log (which
+// says so). Before boot. What it takes from the guest's view of the PC:
+// - the time zone: the RTC then runs in UTC, not in the PC's own zone (hw/exi.cpp);
+// - the depth the renderer drew: a read of the EFB's Z then gives 0, as with GCN_EFB_PEEK=0
+//   (gx/fifo.cpp). The value depends on the internal scale, the aspect ratio, the GPU and what
+//   a game's hooks add to the picture;
+// - the player's own IPL dump: the system fonts are then the Rounded substitute (hw/exi.cpp).
+void set_neutral_host(bool on);
+bool neutral_host();
 
 // Guest consistency checks (builds with GCN_GUEST_CHECKS). A game project may install a
 // function that inspects the guest's own data structures -- its heap, say -- and returns

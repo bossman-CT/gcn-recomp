@@ -329,6 +329,7 @@ int main(int argc, char** argv) {
         else if (!strncmp(argv[i], "--aspect=", 9)) aspect = argv[i] + 9;
         else if (!strncmp(argv[i], "--dump-dir=", 11)) { gx::g_dump_dir = argv[i] + 11; gx::g_keep_every_frame = true; }
         else if (!strncmp(argv[i], "--dump-every=", 13)) gx::g_dump_every = atoi(argv[i] + 13);
+        else if (!strncmp(argv[i], "--save-dir=", 11)) g_save_dir = argv[i] + 11;
         else if (argv[i][0] != '-') iso = argv[i];
     }
     // --import-save=<file or folder> [--force], --export-save=<folder>, --backup-save,

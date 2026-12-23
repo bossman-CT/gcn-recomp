@@ -270,7 +270,9 @@ can set it OFF for a release that should not offer online play yet.
 
 The host's player is player 1, the joiner's player 2. `--netplay-pad=<n>` (1 to 4, default
 1) is the local controller port the instance sends: on one PC with two controllers, the host
-takes port 1 and the joiner port 2, and each ignores the other's. `<address>` is an IPv4
+takes port 1 and the joiner port 2, and each ignores the other's. Whatever is the local
+player's own (their rumble, a game's control scheme, the names of their buttons) asks
+`netplay::channel_of_port` which game channel a local port plays. `<address>` is an IPv4
 address, a host name, or an IPv6 address in brackets (`[2001:db8::1]:7000`).
 
 **The join code.** An online host that knows its public IPv4 address prints a code,
@@ -326,7 +328,12 @@ another build ID (both versions named), another disc, or a check a game added wi
 The host then sends its start time for the RTC, its `AffectsGuest` settings and its memory
 card. Both play on a scratch copy of that card (`saves/netplay/memcard_p1.raw` and `_p2.raw`):
 saves made during a session are thrown away. After loading, both compare a hash of guest
-memory and of the system fonts. During a session the guest's settings stay as they started
+memory and of the system fonts.
+
+**The neutral host** (`set_neutral_host`, `runtime.h`) takes from the guest what differs between
+two PCs: the RTC runs in UTC, not in the PC's time zone; a read of the EFB's depth gives 0
+(graphics.md, "Depth peeks"); the system fonts are the Rounded substitute, also with an IPL dump
+at hand. A session's input log says `# neutral-host`, and a replay of it does the same. During a session the guest's settings stay as they started
 (a change waits for the session's end), and the clock's own catch-up jumps are off: when
 they come depends on each PC's speed. Shared jumps take their place. With its input for
 tick T, each side sends how far its guest clock is behind its host clock (`clock_behind_ns`,
@@ -425,6 +432,12 @@ in a few seconds with no request off the gateway. No real router is asked anythi
 The summary line at the end says how many ticks ran, how many hashes were compared, the
 packets sent, dropped and ignored as damaged, how often and how long the instance waited for
 the other, and the round trip.
+
+## Another save folder
+
+`--save-dir=<dir>` puts the memory card, its backups, the texture dumps and the search for an IPL
+dump in that folder instead of `saves/`. The folder must exist. A test that must not touch the
+player's card gives its own. A netplay host shares the card in it.
 
 ## Frame dumps
 
@@ -1466,5 +1479,6 @@ shows the same text under the setting.
 2 MiB file with the substitutes at the two offsets checks the path without a real dump.
 
 The font is guest data, so a replay must use the font its recording used. Runs with
-different fonts part at the first frame that lays out system text. Netplay compares a digest
-of the fonts in use (`exi_font_digest()`) when the players connect.
+different fonts part at the first frame that lays out system text. In a netplay session both
+players use the Rounded substitute, and they compare a digest of the fonts in use
+(`exi_font_digest()`) when they connect.

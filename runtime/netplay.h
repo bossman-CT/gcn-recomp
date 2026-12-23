@@ -116,6 +116,16 @@ bool wanted();
 bool active();
 // 0 for the host, 1 for the joiner: the game channel this instance's player has.
 int player();
+// The local controller port (0 to 3) whose pad this instance sends for its player.
+int local_port();
+// The game channel that a local controller port plays: the port itself without a session. In a
+// session, this instance's player for the port it sends, and -1 for the others, which reach no
+// game. Whatever is the local player's own (the scheme their pad goes through, their rumble,
+// the names of their buttons) asks here: the joiner's port 1 plays the game's second channel.
+int channel_of_port(int port);
+// The local port to ask about the player of a game channel: the port itself without a session,
+// and in one the only port that plays here, for either player.
+int port_of_channel(int chan);
 // The input delay in SI ticks (1/120 s each).
 int delay();
 

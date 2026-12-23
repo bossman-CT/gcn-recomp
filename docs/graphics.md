@@ -1407,9 +1407,9 @@ for a live renderer however late it is; after 30 s (`kRendererGoneSeconds`) it g
 one, and says that a replay can part there. It does depend on the drawing: at a model's edge the depth at a pixel
 can differ between internal scales, and the widescreen map moves the point read. Replays
 compared at internal scales 1 and 4 stayed identical; at different aspect ratios the state can differ for
-a frame while a test's result is changing, so peers that compare state need the same aspect
-ratio. `GCN_EFB_PEEK=0` turns depth peeks off (a read is 0, as before), which removes the
-dependence. A renderer with no GL depth read-back (ES) and the headless mode have none and
+a frame while a test's result is changing, and what a game's hooks add to the picture (more
+scenery on one PC than on another) moves it further. So in a netplay session, and in a replay of
+one, every read is 0 (`neutral_host`). `GCN_EFB_PEEK=0` does the same for any run. A renderer with no GL depth read-back (ES) and the headless mode have none and
 read 0.
 
 `GCN_PEEKLOG=1` logs each read with its value, each marker with the draw it lies after, the

@@ -150,12 +150,14 @@ static bool load_ipl_fonts(std::string& why) {
 // good, else the substitutes. Says which, once, in the log and in the menu.
 static void load_system_fonts() {
     std::string why;
-    const int choice = s_system_font.get();
+    // Two players may differ in the setting and in having a dump.
+    const int choice = neutral_host() ? (int)kFontRounded : s_system_font.get();
     if (choice == kFontConsole && load_ipl_fonts(why)) {
         snprintf(g_font_note, sizeof(g_font_note), "In use: the console's font, from %s.", why.c_str());
     } else {
         const bool droid = choice == kFontDroid;
-        if (choice != kFontConsole) why = "it is chosen";
+        if (neutral_host()) why = "both players of a netplay session use it";
+        else if (choice != kFontConsole) why = "it is chosen";
         const char* sub = droid ? "" : "rounded/";
         g_font_ansi = load_rom_font(sub, "font_western.bin");
         g_font_sjis = load_rom_font(sub, "font_japanese.bin");
@@ -195,6 +197,10 @@ static void sram_init() {
 
 // The RTC runs on guest time from a base the frontend sets (the input log's start time
 // on a replay, the wall clock otherwise), so a replay sees the recording's calendar.
+static bool g_neutral_host;
+void set_neutral_host(bool on) { g_neutral_host = on; }
+bool neutral_host() { return g_neutral_host; }
+
 static time_t g_rtc_base;
 void rtc_set_base(time_t utc) { g_rtc_base = utc; }
 
@@ -202,7 +208,7 @@ static uint32_t rtc_now() {
     // seconds since 2000-01-01 00:00:00 local time
     if (!g_rtc_base) g_rtc_base = time(nullptr);
     time_t t = g_rtc_base + (time_t)(now_ticks() / TB_FREQ);
-    time_t local = t + plat_utc_offset_seconds();
+    time_t local = neutral_host() ? t : t + plat_utc_offset_seconds();
     return (uint32_t)(local - 946684800);
 }
 

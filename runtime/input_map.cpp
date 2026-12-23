@@ -3,6 +3,7 @@
 #include "ffb.h"
 #include "input_defaults.h"
 #include "input_ports.h"
+#include "netplay.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -604,7 +605,7 @@ void input_map_event(const SDL_Event& e) {
 }
 
 void input_map_apply(int port, PadState& p, SDL_GameController* pad, int type, bool gamepad_buttons) {
-    if (port == 0) ffb_update(pad_motor(0));
+    if (port == 0) { const int chan = netplay::channel_of_port(0); ffb_update(chan >= 0 && pad_motor(chan)); }
     if (g_bindings.empty()) return;
     const uint8_t* keys = input_ports::keyboard_state();  // with scripted keys
     float v[(int)Target::Count] = {};
