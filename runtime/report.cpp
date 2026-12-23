@@ -1,5 +1,6 @@
 // A bug report's text and its link. See report.h.
 #include "report.h"
+#include "netplay.h"
 #include "platform.h"
 #include "settings.h"
 
@@ -124,7 +125,7 @@ std::string scrub(const std::string& text) {
 
 static std::string clean(const std::string& s) {
     std::string out;
-    for (char c : scrub(s))
+    for (char c : netplay::redact(scrub(s)))
         if (c != '\r') out += c;
     while (!out.empty() && isspace((unsigned char)out.back())) out.pop_back();
     return out;
@@ -195,6 +196,7 @@ Report build(const char* renderer, const char* renderer_version) {
     for (std::string& l : changed) l = clean(l);
     std::string crash = clean(plat_last_fatal());
     cut(crash, kMaxCrash);
+    const std::string online = clean(netplay::last_session());
 
     static const char* kNoChanges = "No settings differ from their defaults.";
     Report r;
@@ -203,11 +205,13 @@ Report build(const char* renderer, const char* renderer_version) {
     r.text += "System: " + system + "\n";
     r.text += "Where in the game: " + (where.empty() ? "unknown" : where) + "\n\n";
     r.text += "Settings that differ from the defaults:\n" + indented(changed.empty() ? "none" : lines_of(changed));
+    if (!online.empty()) r.text += "\n\nLast online match:\n" + indented(online);
     r.text += "\n\nLast crash message:\n" + indented(crash.empty() ? "none" : crash);
 
     if (!g_repository || !*g_repository) return r;
     std::string settings = changed.empty() ? kNoChanges : lines_of(changed);
-    std::string logs = crash.empty() ? "" : "Last crash message:\n" + crash;
+    std::string logs = online.empty() ? "" : "Last online match:\n" + online;
+    if (!crash.empty()) logs += (logs.empty() ? "" : "\n\n") + ("Last crash message:\n" + crash);
     const auto url = [&] {
         std::string u = std::string(g_repository) + "/issues/new?template=bug_report.yml";
         const auto field = [&](const char* id, const std::string& value) {

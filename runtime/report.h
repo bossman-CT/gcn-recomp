@@ -5,8 +5,9 @@
 // browser, and the player reads it on GitHub and submits it there.
 //
 // The text holds the build, the system (OS, CPU, GPU), the settings that differ from their
-// defaults, where the player is, and the last message in crash.txt. Every free text in it
-// goes through scrub(), which takes out file paths and the user's name.
+// defaults, where the player is, the last message in crash.txt, and how the last online match of
+// today went (netplay::last_session). Every free text in it goes through scrub(), which takes out
+// file paths and the user's name, and netplay::redact, which takes out addresses and join codes.
 //
 // A game says what only it knows from its SOURCES, in a static initializer. Each call is
 // optional, and each string must live as long as the run:

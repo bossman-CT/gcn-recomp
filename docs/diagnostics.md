@@ -455,6 +455,16 @@ input packet. Both guests stay paused while either player's pause is on, each si
 only its own, and both windows say who paused. Both sides keep sending packets while paused,
 so the 20 s timeout still finds a player who is gone.
 
+**The record and the log.** `saves/netplay/last-session.txt` says how the last session went: the
+player, the ping, the delay, the lost packets (each input packet has a number), the time, the
+frame rate, the waits, the state checks, and how it ended: finished, connection lost, a desync with
+its frame, or why it did not start. It is written when the match starts and again at its end, so
+a crash leaves one too. Help > Report a problem shows the record for 24 hours, and the end screen copies
+the same report. Everything that netplay prints goes through `netplay::redact`, which puts
+`<address>` and `<code>` for IP addresses and join codes; so does every text of a report. Lines that
+the player needs with an address or a code in them (the code to give away) are printed only for a
+session from the command line. A session from the menu prints none.
+
 Exit codes: 0 normal (also when the other player leaves), 3 desync, 4 the other player
 stopped answering for 20 s (paused or not), 5 the host refused.
 
@@ -470,6 +480,8 @@ To test without a network or a second PC:
 | `GCN_NETPLAY_START=<request>` | starts the session that the menu would start (above) |
 | `GCN_NETPLAY_SHOT=<folder>` | writes a picture of each different state of the netplay screens |
 | `GCN_NETPLAY_PRESS=<name>` | presses that button of the page or the screens when it is there: `host`, `join` (the code in `GCN_NETPLAY_CODE`), `again`, `alone`, `cancel`, `quit` |
+| `GCN_NETPLAY_PRIVATE_LOG=1` | with `GCN_NETPLAY_LOOPBACK`, prints only what a real session from the menu prints: no code |
+| `GCN_NETPLAY_RECORD=<file>` | the record goes there, for two instances in one folder |
 | `GCN_EXIT_AT_FRAME=<n>` | stops cleanly at the end of submitted frame n, netplay or not: give both sides the same n |
 | `GCN_PORTMAP_SSDP=<ip>:<port>`, `GCN_PORTMAP_GATEWAY=<ip>[:<port>]`, `GCN_PORTMAP_ONLY=upnp\|natpmp` | send the router's UPnP search and NAT-PMP requests elsewhere, and try only one: a fake router on 127.0.0.1 |
 | `GCN_PORTMAP_LOCAL=<ip>` | the address that this PC seems to have: a test of a PC with a public address of its own |

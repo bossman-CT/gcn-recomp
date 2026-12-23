@@ -182,6 +182,14 @@ std::string banner(bool menu_open);
 // host, which uses its own. settings.cpp applies them at start_guest.
 const std::string& host_settings();
 
+// ---- for a log or a bug report ----
+// `s` without any IP address or join code: <address> and <code> stand for them. Everything that
+// netplay prints goes through it, and a bug report (report.cpp).
+std::string redact(const std::string& s);
+// The record of the last session of the last 24 hours, as lines of text: the ping, the delay, the
+// lost packets, the frame rate and how it ended. Empty when there was none.
+std::string last_session();
+
 // ---- for a frontend's own screens (netplay_screens.h) ----
 // Whether this build may play over the network (GCN_NETPLAY_ONLINE).
 bool offered();
@@ -240,6 +248,7 @@ struct End {
     bool bad = false;          // not one of the players' wish
     std::string text, advice;
     bool before_play = false;  // it had not started
+    std::string how;           // the same for the record (last_session)
 };
 bool has_ended();
 End ended();

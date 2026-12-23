@@ -6,6 +6,8 @@
 #include "netplay.h"
 #include "overlay.h"
 #include "platform.h"
+#include "report.h"
+#include "gx/gl.h"
 
 #include <SDL.h>
 #include <algorithm>
@@ -58,6 +60,29 @@ static void start_pending() {
 
 static char g_code[64];
 
+// The field for a friend's code. True when the player asks to join with a good one.
+static bool code_field() {
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18);
+    const bool enter = ImGui::InputTextWithHint("##code", "Your friend's code", g_code, sizeof g_code,
+                                                ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if (ImGui::Button("Paste")) {
+        // The code alone, or the whole invite with the code in it.
+        if (char* clip = SDL_GetClipboardText()) {
+            snprintf(g_code, sizeof g_code, "%s", netplay::find_code(clip).c_str());
+            SDL_free(clip);
+        }
+    }
+    std::string why;
+    const bool good = g_code[0] && netplay::check_code(g_code, why);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!good);
+    const bool join = ImGui::Button("Join") || (enter && good);
+    ImGui::EndDisabled();
+    if (g_code[0] && !good) wrapped(kNote, why);
+    return join;
+}
+
 static void draw_page() {
     if (netplay::active()) {
         const netplay::Status st = netplay::status();
@@ -92,27 +117,10 @@ static void draw_page() {
     }
     ImGui::TextWrapped("The next screen checks your connection, then gives you the code for your friend.");
     ImGui::Spacing();
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18);
-    const bool enter = ImGui::InputTextWithHint("##code", "Your friend's code", g_code, sizeof g_code,
-                                                ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::SameLine();
-    if (ImGui::Button("Paste")) {
-        // The code alone, or the whole invite with the code in it.
-        if (char* clip = SDL_GetClipboardText()) {
-            snprintf(g_code, sizeof g_code, "%s", netplay::find_code(clip).c_str());
-            SDL_free(clip);
-        }
-    }
-    std::string why;
-    const bool good = g_code[0] && netplay::check_code(g_code, why);
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!good);
-    if (ImGui::Button("Join") || (enter && good)) {
+    if (code_field()) {
         g_pending = std::string("join:") + g_code;
         menu::ask("Start the game again and join your friend's match?", start_pending);
     }
-    ImGui::EndDisabled();
-    if (g_code[0] && !good) wrapped(kNote, why);
 }
 
 static bool offered() { return netplay::offered() && !input_replay_active(); }
@@ -150,6 +158,20 @@ static Choice ways_out(bool again) {
     ImGui::SameLine();
     if (ImGui::Button("Quit") || pressed("quit")) c = Choice::Quit;
     return c;
+}
+
+// The numbers of the match, and a report to send with them (report.h).
+static void draw_record() {
+    static const std::string record = netplay::last_session();
+    static uint32_t copied;
+    if (record.find("Ping: ") != std::string::npos) {  // it was played; else the error above says it all
+        ImGui::SeparatorText("This match");
+        ImGui::TextWrapped("%s", record.c_str());
+    }
+    ImGui::Spacing();
+    copy_button("Copy a report", report::build((const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION)).text, copied);
+    ImGui::TextWrapped("The report has your system, your settings and the numbers of the match. It has no address, no code and "
+                       "no game data. Help > Report a problem shows it too, after you play offline.");
 }
 
 // What the host's connection check found (netplay::Reach), and what to do about it.
@@ -199,8 +221,14 @@ Choice draw_connect() {
     using Step = netplay::Step;
     if (st.step == Step::Failed) {
         wrapped(kBad, st.error);
-        ImGui::TextUnformatted("");
-        c = ways_out(true);
+        if (!st.host) {
+            static bool first = true;
+            if (first && netplay::request().rfind("join:", 0) == 0) snprintf(g_code, sizeof g_code, "%s", netplay::request().c_str() + 5);
+            first = false;
+            if (code_field()) start_again(std::string("join:") + g_code);
+        }
+        draw_record();
+        c = ways_out(st.host || netplay::request().empty());
         ImGui::End();
         return c;
     }
@@ -259,9 +287,13 @@ Choice draw_end() {
     begin("Online match###online");
     wrapped(e.bad ? kBad : kGood, e.text);
     if (!e.advice.empty()) ImGui::TextWrapped("%s", e.advice.c_str());
-    // The next match, with a new code.
+    draw_record();
+    // The next match, with the same roles or the other way round. Each has a code of its own.
+    ImGui::SeparatorText("Play again");
     const std::string last = netplay::request();
     if (ImGui::Button("Host the next match") || pressed("again")) start_again(last.rfind("host", 0) == 0 ? last : "host");
+    ImGui::TextWrapped("Or your friend hosts and sends you the new code:");
+    if (code_field()) start_again(std::string("join:") + g_code);
     const Choice c = ways_out(false);
     ImGui::End();
     return c;

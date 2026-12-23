@@ -35,13 +35,16 @@ class Side:
     """One instance, its log read as it grows."""
 
     def __init__(self, exe, folder, name, start, env, args=()):
-        self.name, self.log, self.t0 = name, "", time.time()
+        self.name, self.folder, self.log = name, folder, ""
         os.makedirs(folder, exist_ok=True)
+        if os.path.exists(os.path.join(folder, name + "-record.txt")):
+            os.remove(os.path.join(folder, name + "-record.txt"))
         settings = os.path.join(folder, name + "-settings.txt")
         with open(settings, "w") as f:
             f.write("# empty: every setting at its default\n")
         full = dict(os.environ, SDL_AUDIODRIVER="dummy", GCN_NETPLAY_LOOPBACK="1", GCN_NETPLAY_START=start,
-                    GCN_NETPLAY_SHOT=os.path.join(folder, name + "-shots"), **env)
+                    GCN_NETPLAY_SHOT=os.path.join(folder, name + "-shots"),
+                    GCN_NETPLAY_RECORD=os.path.join(folder, name + "-record.txt"), **env)
         flags = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
         self.env = env
         self.p = subprocess.Popen([exe, "--hidden", "--settings=" + settings, "--input-log=" + os.path.join(folder, name + "-inputs"),
@@ -74,6 +77,13 @@ class Side:
             return self.p.wait(seconds)
         except subprocess.TimeoutExpired:
             return None
+
+    def record(self):
+        """What a bug report says of the session."""
+        try:
+            return open(os.path.join(self.folder, self.name + "-record.txt")).read()
+        except OSError:
+            return ""
 
     def stop(self):
         again = started_by(self.p.pid) if "GCN_NETPLAY_PRESS" in self.env else []
@@ -133,6 +143,8 @@ def main():
         for s in (host, j):
             expect(re.search(r"\[netplay\] \d+ ticks, ([1-9]\d*) state hashes compared and equal", s.log) is not None,
                    f"{s.name}: the states were compared and equal")
+            for part in ("Ping: ", "Input delay: ", "Lost packets: ", "frames/s", "How it ended: finished"):
+                expect(part in s.record(), f"{s.name}: the record has '{part.strip()}'")
         expect(not fake_router.STATE.mappings, "the router's mapping is gone")
 
     case("play", "host and join, then play", dict(GCN_EXIT_AT_FRAME=frames), dict(GCN_EXIT_AT_FRAME=frames), body=play)
@@ -152,6 +164,7 @@ def main():
         expect(j.exit_code(60) == 0, "the joiner leaves")
         expect(host.wait_for(r"the other player left the session", 30) is not None, "the host is told")
         expect(host.exit_code(20) == 0, "and its end screen's Quit works")
+        expect("How it ended: finished: the other player left" in host.record(), "the record says so")
     case("leaves", "the joiner leaves during the match", dict(GCN_NETPLAY_PRESS="quit"), dict(GCN_EXIT_AT_FRAME="300"), body=leaves)
 
     # The program starts again in between (Try again): the port must be free, and the mapping new.
@@ -174,6 +187,7 @@ def main():
         j = joiner(code_of(host))
         for s in (host, j):
             expect(s.exit_code(120) == 0 and "desync at frame" in s.log, f"{s.name}: a desync ends in the end screen")
+            expect(re.search(r"How it ended: desync at frame \d+", s.record()) is not None, f"{s.name}: the record has its frame")
     case("desync", "one side's memory changes", dict(GCN_NETPLAY_PRESS="quit"),
          dict(GCN_NETPLAY_PRESS="quit", GCN_NETPLAY_DESYNC_AT="300"), body=desync)
 
@@ -195,6 +209,16 @@ def main():
         expect(not fake_router.STATE.mappings, "and none has a mapping")
         time.sleep(3)
     case("direct", "a PC with a public address of its own", dict(GCN_PORTMAP_LOCAL="203.0.113.9"), body=direct)
+
+    # What a session from the menu writes into the log on a real network: no address, no code.
+    def private(host, joiner):
+        expect(host.wait_for(r"the connection check: the router forwards the port", 60) is not None, "the log says what the check found")
+        j = joiner("AFQS-2P3K-3GJT-6WV6-4NG")  # 203.0.113.7:47000 with another session's secret
+        time.sleep(6)
+        for s in (host, j):
+            text = s.log + s.record()
+            expect(not re.search(r"203\.0\.113|SAE6|-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-", text), f"{s.name}: no address and no code in the log")
+    case("private", "the log holds no address and no code", dict(GCN_NETPLAY_PRIVATE_LOG="1"), dict(GCN_NETPLAY_PRIVATE_LOG="1"), body=private)
 
     def differs(host, joiner):
         j = joiner(code_of(host))

@@ -496,6 +496,10 @@ std::string g_host_settings;
 bool g_fuzz;                 // the fuzz test: nothing is sent, a stop is an exception
 bool g_quiet;                // the fuzz test: nothing is printed
 
+std::string g_private_host;           // joiner: the host's name as the player typed it, kept out of the log
+bool g_screens;                       // the frontend shows screens: started from the menu
+bool g_loopback_test;                 // GCN_NETPLAY_LOOPBACK: "online", but only on 127.0.0.1
+
 std::mutex g_m;
 std::condition_variable g_cv;
 
@@ -564,6 +568,8 @@ bool local_paused() { return g_menu_paused || g_test_paused; }
 std::atomic<bool> g_waiting{false};   // the guest thread waits for the other player now
 Clock::time_point g_wait_since;
 Clock::time_point g_active_since;
+std::atomic<int64_t> g_paused_us{0};  // the time either side's pause was on
+std::atomic<uint32_t> g_frame{0}, g_first_frame{0};  // the last submitted frame, and the session's first
 
 // The live round trip: each INPUT carries the sender's clock and an echo of the other's.
 uint32_t g_peer_ms;                   // the newest sender clock seen from the other side
@@ -584,6 +590,13 @@ struct Delayed { Clock::time_point due; std::vector<uint8_t> data; };
 std::deque<Delayed> g_delayed;
 std::mutex g_send_m;
 
+// Every INPUT has a number, so each side knows how many of the other's never came.
+std::atomic<uint32_t> g_input_seq{0}, g_input_seq_in{0}, g_inputs_in{0};
+double lost_share() {
+    const uint32_t sent = g_input_seq_in, got = g_inputs_in;
+    return sent > got ? (double)(sent - got) / sent : 0.0;
+}
+
 // Counters, for the summary at the end.
 // The summary reads these from any thread (a stop), so they are atomic.
 std::atomic<uint64_t> g_shared_jumps{0}, g_shared_jump_ms_total{0};  // see shared_jump
@@ -593,9 +606,34 @@ const Clock::time_point g_t0 = Clock::now();
 
 std::atomic<bool> g_net_run{false};
 
+// What a log may say of an address: where it is, not what it is.
+const char* addr_kind(const Addr& a) {
+    if (addr_is_loopback(a)) return "this PC";
+    const std::string text = addr_text(a);
+    if (text[0] == '[') return text.rfind("[fe80:", 0) == 0 || text.rfind("[fd", 0) == 0 || text.rfind("[fc", 0) == 0
+                                   ? "the home network" : "the internet (IPv6)";
+    return portmap::is_private_ipv4(text.substr(0, text.rfind(':'))) ? "the home network" : "the internet (IPv4)";
+}
+
+// Everything netplay prints goes through here, and into the log file that a player may paste into a
+// bug report. So no address and no code gets there, whoever's it is (redact).
 void say(const char* fmt, ...) GCN_PRINTF_FMT(1, 2);
 void say(const char* fmt, ...) {
     if (g_quiet) return;
+    char b[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    fputs(redact(b).c_str(), stderr);
+}
+// What the player at the command line needs with its address or code: the code to give away, say.
+// A session with screens shows it there and prints nothing. A test on this PC alone prints it,
+// unless GCN_NETPLAY_PRIVATE_LOG is set.
+void say_private(const char* fmt, ...) GCN_PRINTF_FMT(1, 2);
+void say_private(const char* fmt, ...) {
+    static const bool show = g_loopback_test && !getenv("GCN_NETPLAY_PRIVATE_LOG");
+    if (g_quiet || (g_screens && !show)) return;
     va_list ap;
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -711,8 +749,6 @@ std::string first_check_difference(const std::string& host, const std::string& j
 }
 
 // ---- what a frontend's screens show ----
-bool g_screens;                       // the frontend shows screens: started from the menu
-bool g_loopback_test;                 // GCN_NETPLAY_LOOPBACK: "online", but only on 127.0.0.1
 std::string g_request;                // what the menu asked to start: see set_request
 std::atomic<bool> g_cancel{false};
 std::atomic<Step> g_step{Step::Idle};
@@ -723,6 +759,9 @@ Reach g_reach;
 End g_end;
 std::atomic<bool> g_ended{false};
 uint16_t g_outer_port;                // host: the port the code names
+
+constexpr const char* kUnfinished = "the program stopped without an end (a crash?)";
+void write_record(const std::string& how, bool played);
 
 // "the host refused" -> "The host refused."
 std::string sentence(std::string s) {
@@ -744,6 +783,7 @@ bool fail(const std::string& player, const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(g_status_m);
     g_error = sentence(player.empty() ? b : player);
     g_step = Step::Failed;
+    if (!g_cancel) write_record("it did not start: " + g_error, false);
     return false;
 }
 bool cancelled() { return fail("", "cancelled"); }
@@ -760,6 +800,7 @@ void release_router() {
 // for the frontend, as this thread never goes on.
 [[noreturn]] void stop(int code, const End& e = {}, bool holds_m = false) {
     if (g_fuzz) throw FuzzStop{code};
+    if (!e.how.empty()) write_record(e.how, g_lockstep);
     if (g_screens && !e.text.empty()) {
         const bool playing = g_active.exchange(false);
         {
@@ -779,21 +820,62 @@ void release_router() {
     plat_exit_now(code);
 }
 
+// The record of the last session, for a bug report (report.cpp): saves/netplay/last-session.txt.
+// How it was and how it ended, with nothing that says who or where the players are.
+// GCN_NETPLAY_RECORD names another file, for a test with two instances in one folder.
+const std::string kRecord = getenv("GCN_NETPLAY_RECORD") ? getenv("GCN_NETPLAY_RECORD") : "saves/netplay/last-session.txt";
+void write_record(const std::string& how, bool played) {
+    if (g_fuzz || g_quiet) return;
+    static std::mutex m;
+    static bool done = false;
+    std::lock_guard<std::mutex> lk(m);
+    if (done) return;
+    done = how != kUnfinished;
+    std::string s = "Player " + std::to_string(player() + 1) + (g_host ? " (host)\n" : " (joined)\n");
+    char b[256];
+    const char* chosen = !g_host ? "chosen by the host" : g_delay_given ? "set by hand" : "chosen from the ping";
+    if (played) {
+        snprintf(b, sizeof b, "Ping: %.0f ms at the start, %.0f ms at the end\nInput delay: %d ticks (%.0f ms), %s\n",
+                 std::max(0.0, g_handshake_rtt_ms), std::max(0.0, g_rtt_ms.load()), g_delay, g_delay * 1000.0 / 120, chosen);
+        s += b;
+        const double all_s = std::chrono::duration<double>(Clock::now() - g_active_since).count();
+        const double paused_s = g_paused_us / 1e6, play_s = std::max(0.001, all_s - paused_s);
+        const uint32_t frames = g_first_frame ? g_frame - g_first_frame + 1 : 0;
+        snprintf(b, sizeof b, "Lost packets: %.1f%% of the other player's %u\n", lost_share() * 100, g_input_seq_in.load());
+        s += b;
+        snprintf(b, sizeof b, "Time: %.0f s, %.0f s of it paused; %u frames, %.1f frames/s on average\n", all_s, paused_s,
+                 frames, frames / play_s);
+        s += b;
+        snprintf(b, sizeof b, "Waits for the other player: %llu, %.0f ms in all, the longest %.0f ms\n",
+                 (unsigned long long)g_waits.load(), g_wait_us / 1000.0, g_max_wait_us / 1000.0);
+        s += b;
+        snprintf(b, sizeof b, "State checks passed: %u\n", g_compared.load());
+        s += b;
+    }
+    s += "How it ended: " + how + "\n";
+    s = redact(s);
+    if (FILE* f = fopen(kRecord.c_str(), "wb")) {
+        fwrite(s.data(), 1, s.size(), f);
+        fclose(f);
+    }
+}
+
 void say_summary() {
     const uint64_t waits = g_waits.load();
     say("[netplay] %u ticks, %u state hashes compared and equal; %llu packets sent (%llu dropped by "
         "GCN_NETPLAY_DROP), %llu received (%llu ignored as damaged); waited for the other player %llu times, "
-        "%.1f ms in all, %.1f ms at most; round trip %.1f ms; %llu shared clock jumps (%llu ms)\n",
+        "%.1f ms in all, %.1f ms at most; round trip %.1f ms; %llu shared clock jumps (%llu ms); %.1f%% of the "
+        "other player's packets lost\n",
         g_tick.load(), g_compared.load(), (unsigned long long)g_sent.load(), (unsigned long long)g_dropped.load(),
         (unsigned long long)g_received.load(), (unsigned long long)g_bad.load(), (unsigned long long)waits,
         g_wait_us.load() / 1000.0, g_max_wait_us.load() / 1000.0, g_rtt_ms.load(),
-        (unsigned long long)g_shared_jumps.load(), (unsigned long long)g_shared_jump_ms_total.load());
+        (unsigned long long)g_shared_jumps.load(), (unsigned long long)g_shared_jump_ms_total.load(), lost_share() * 100);
 }
 
 End desync_end(uint32_t frame) {
     return {true, "The two games were not the same any more at frame " + std::to_string(frame) + ", so the match stopped.",
             "This is a fault in this program, not in your connection. Please report it: play offline, then Help > Report "
-            "a problem."};
+            "a problem.", false, "desync at frame " + std::to_string(frame)};
 }
 
 // Two hash reports for one frame that differ. Called with g_m held.
@@ -840,6 +922,7 @@ void compare_hashes() {
 void send_input_locked(Writer& w) {
     const uint32_t first = g_peer_ack + 1;
     const uint32_t count = g_local_last >= first ? std::min<uint32_t>(g_local_last - first + 1, kMaxInputsPerPacket) : 0;
+    w.u32(++g_input_seq);
     w.u32(first);
     w.u8((uint8_t)count);
     for (uint32_t t = first; t < first + count; t++) { w.pad(g_local[t % kRing].pad); w.u8(g_local[t % kRing].lag_ms); }
@@ -1000,7 +1083,7 @@ void count_wrong(const Addr& from, const Tag& tag, Clock::time_point now) {
     at->who = who;
     at->at = now;
     if (++at->n % kWrongPerAddress == 0) at->until = now + std::chrono::seconds(kWrongWaitS);
-    say("[netplay] a player at %s tried a wrong code (%d from that address)\n", addr_text(from).c_str(), at->n);
+    say("[netplay] a player on %s tried a wrong code (%d from that address)\n", addr_kind(from), at->n);
     if (++g_wrong_in_all >= kWrongInAll && g_closed.empty()) {
         g_closed = "there were " + std::to_string(kWrongInAll) + " tries with a wrong code: somebody may be guessing. "
                    "Host again for a new code";
@@ -1048,7 +1131,7 @@ void on_proof(const uint8_t* p, Reader& r, const Addr& from) {
         if (now - g_last_reject < std::chrono::milliseconds(200)) return;
         g_last_reject = now;
         refuse(from, nonce, why);
-        say("[netplay] refused the player who joined from %s: %s\n", addr_text(from).c_str(), why.c_str());
+        say("[netplay] refused the player who joined from %s: %s\n", addr_kind(from), why.c_str());
         return;  // the next one may match
     }
     g_peer = from;
@@ -1076,7 +1159,7 @@ void on_proof(const uint8_t* p, Reader& r, const Addr& from) {
     g_last_heard = now;
     send(w);
     say("[netplay] player 2 joined from %s; sending the session and the %u-byte memory card\n",
-        addr_text(from).c_str(), g_card_size);
+        addr_kind(from), g_card_size);
     if (!g_peer_toolchain.empty() && g_peer_toolchain != GCN_BUILD_TOOLCHAIN)
         say("[netplay] note: player 2's build was made with %s, this one with %s. The source is the same, so "
             "the games should agree; a desync check stops the match if they do not.\n",
@@ -1121,7 +1204,7 @@ void on_challenge(Reader& r) {
 // Host, before READY: forget the would-be player 2, ignore its address for kBanS, and wait for
 // another. g_m held.
 void drop_joiner(const char* why) {
-    say("[netplay] dropped the player at %s: %s; waiting for player 2 again\n", addr_text(g_peer).c_str(), why);
+    say("[netplay] dropped the player on %s: %s; waiting for player 2 again\n", addr_kind(g_peer), why);
     g_bans[g_ban_next++ % kBans] = Ban{g_peer, Clock::now() + std::chrono::seconds(kBanS)};
     g_have_peer = false;
     g_keyed = false;
@@ -1346,6 +1429,7 @@ void on_packet(const uint8_t* p, size_t n, const Addr& from) {
     }
     case INPUT: {
         if (!g_lockstep) return;
+        const uint32_t seq = r.u32();
         const uint32_t first = r.u32();
         const uint32_t count = r.u8();
         if (count > kMaxInputsPerPacket) { g_bad++; return; }
@@ -1364,6 +1448,8 @@ void on_packet(const uint8_t* p, size_t n, const Addr& from) {
             for (int i = 0; i < kBlocks; i++) h.blocks[i] = r.u32();
         }
         if (!r.ok) { g_bad++; return; }  // nothing of a damaged packet is used
+        g_inputs_in++;
+        if (seq > g_input_seq_in && seq - g_input_seq_in < 10000000u) g_input_seq_in = seq;
         for (uint32_t i = 0; i < count; i++) {
             const uint32_t t = first + i;
             // Within the ring, and never so far ahead that it would take the slot of a tick
@@ -1413,7 +1499,8 @@ void on_packet(const uint8_t* p, size_t n, const Addr& from) {
         lk.unlock();
         say("\n[netplay] the other player left the session; stopping\n");
         say_summary();
-        stop(0, {false, g_active ? "The other player left the match." : "The other player left before the match began.", ""});
+        stop(0, {false, g_active ? "The other player left the match." : "The other player left before the match began.", "", false,
+                 g_active ? "finished: the other player left" : "the other player left before the start"});
     default:
         g_bad++;
         break;
@@ -1441,6 +1528,7 @@ void receive_all() {
 void net_thread() {
     auto last_input = Clock::now();
     auto last_ready = Clock::now();
+    auto last_turn = Clock::now();
     while (g_net_run) {
         fd_set rd;
         FD_ZERO(&rd);
@@ -1449,6 +1537,9 @@ void net_thread() {
         if (select((int)g_sock + 1, &rd, nullptr, nullptr, &tv) > 0) receive_all();
         flush_delayed();
         const auto now = Clock::now();
+        if (g_active && (local_paused() || g_remote_paused))
+            g_paused_us += std::chrono::duration_cast<std::chrono::microseconds>(now - last_turn).count();
+        last_turn = now;
         // Inputs again every 4 ms while the session runs, so a lost packet costs at most that
         // much, and the acknowledgements, the pause and the hash keep flowing while a guest
         // is held up.
@@ -1474,7 +1565,8 @@ void net_thread() {
             say("\n[netplay] nothing from the other player for %d s; stopping\n", kPeerTimeoutS);
             say_summary();
             stop(kExitPeerGone, {true, "The connection to the other player is lost: nothing came for " + std::to_string(kPeerTimeoutS) + " seconds.",
-                                 "Check the internet connection on both sides. A cable is more reliable than Wi-Fi."});
+                                 "Check the internet connection on both sides. A cable is more reliable than Wi-Fi.", false,
+                                 "connection lost: nothing came for " + std::to_string(kPeerTimeoutS) + " s"});
         }
     }
 }
@@ -1788,8 +1880,8 @@ void give_code(const std::string& router_ip, uint16_t port) {
                             "--netplay-join=" + join_text("<address>", port);
     in_addr a{};
     if (ip.empty() || inet_pton(AF_INET, ip.c_str(), &a) != 1) {
-        if (from_router) say("[netplay] the code for player 2 needs your public address, and the router did not give it. %s\n", how.c_str());
-        else say("[netplay] --netplay-public=%s is not an IPv4 address, so there is no code. %s\n", printable(ip, 60).c_str(), how.c_str());
+        if (from_router) say_private("[netplay] the code for player 2 needs your public address, and the router did not give it. %s\n", how.c_str());
+        else say_private("[netplay] --netplay-public=%s is not an IPv4 address, so there is no code. %s\n", printable(ip, 60).c_str(), how.c_str());
         return;
     }
     if (!portmap::is_public_ipv4(ip)) {
@@ -1801,11 +1893,11 @@ void give_code(const std::string& router_ip, uint16_t port) {
                 std::lock_guard<std::mutex> lk(g_status_m);
                 g_reach.behind_nat = true;
             }
-            say("[netplay] the router says its public address is %s, which is a private one: your provider may put the "
+            say_private("[netplay] the router says its public address is %s, which is a private one: your provider may put the "
                 "router behind another NAT (carrier-grade NAT), and then player 2 cannot reach you. Let player 2 host, "
                 "or ask your provider for a public address. %s\n", ip.c_str(), how.c_str());
         } else
-            say("[netplay] %s %s cannot be a public address, so there is no code. %s\n",
+            say_private("[netplay] %s %s cannot be a public address, so there is no code. %s\n",
                 from_router ? "the router's answer" : "--netplay-public=", ip.c_str(), how.c_str());
         return;
     }
@@ -1815,13 +1907,13 @@ void give_code(const std::string& router_ip, uint16_t port) {
         g_code_text = code;
         g_reach.public_ok = true;
     }
-    say("[netplay] give player 2 this code:  %s\n"
+    say_private("[netplay] give player 2 this code:  %s\n"
         "[netplay] they start with --netplay-join=%s\n"
         "[netplay] whoever has the code can join, and can read your public address from it: send it only to player 2, "
         "in private. The next session has another code\n",
         code.c_str(), code.c_str());
     if (from_router)
-        say("[netplay] the router says your public address is %s. If player 2 cannot join, check your public address "
+        say_private("[netplay] the router says your public address is %s. If player 2 cannot join, check your public address "
             "on the router's status page and give it to --netplay-public\n", ip.c_str());
 }
 
@@ -1830,7 +1922,7 @@ void give_lan_code(const std::string& lan, int port) {
     in_addr a{};
     if (lan.empty() || inet_pton(AF_INET, lan.c_str(), &a) != 1) return;
     const std::string code = make_code(a, (uint16_t)port, g_secret);
-    say("[netplay] on the same network as this PC (%s), player 2 takes this code instead:  %s\n", lan.c_str(), code.c_str());
+    say_private("[netplay] on the same network as this PC (%s), player 2 takes this code instead:  %s\n", lan.c_str(), code.c_str());
     std::lock_guard<std::mutex> lk(g_status_m);
     g_lan_code = code;
 }
@@ -1847,6 +1939,10 @@ void open_router(int port) {
         g_reach.method = r.method;
         g_reach.lan_ip = r.local_ip.empty() ? lan : r.local_ip;
         g_reach.done = true;
+        say("[netplay] the connection check: %s; the public address is %s\n",
+            g_reach.direct ? "no router" : r.mapped ? ("the router forwards the port by " + r.method).c_str()
+                     : ("the router does not forward the port" + (r.error.empty() ? "" : " (" + r.error + ")")).c_str(),
+            g_reach.behind_nat ? "a private one" : g_reach.public_ok ? "known" : "not known");
     };
     // A PC straight on the internet (a modem without a router): nothing to forward, and its own
     // address is the one for the code.
@@ -1863,7 +1959,7 @@ void open_router(int port) {
     // A test on 127.0.0.1 asks only the router it names.
     const bool ask = g_portmap && !(g_loopback_test && !getenv("GCN_PORTMAP_SSDP") && !getenv("GCN_PORTMAP_GATEWAY"));
     if (!ask) {
-        say("[netplay] no router mapping (--netplay-no-portmap): UDP port %d must be forwarded to this PC (%s) by hand\n",
+        say_private("[netplay] no router mapping (--netplay-no-portmap): UDP port %d must be forwarded to this PC (%s) by hand\n",
             port, lan.empty() ? "its address on your network" : lan.c_str());
         give_code(std::string(), (uint16_t)port);
         give_lan_code(lan, port);
@@ -1874,11 +1970,11 @@ void open_router(int port) {
     const portmap::Result r = portmap::add_udp((uint16_t)port, "GameCube netplay (gcn-recomp)");
     const std::string local = r.local_ip.empty() ? lan : r.local_ip;
     if (!r.mapped) {
-        say("[netplay] the router did not forward the port (%s).\n"
+        say_private("[netplay] the router did not forward the port (%s).\n"
             "[netplay] Forward UDP port %d on your router to this PC (%s) by hand, or player 2 cannot reach you.\n",
             r.error.c_str(), port, local.empty() ? "its address on your network" : local.c_str());
     } else {
-        say("[netplay] %s: the router forwards UDP port %u to this PC (%s); the mapping goes when the game closes\n",
+        say_private("[netplay] %s: the router forwards UDP port %u to this PC (%s); the mapping goes when the game closes\n",
             r.method.c_str(), r.external_port, local.c_str());
     }
     if (r.mapped) g_outer_port = r.external_port;
@@ -2043,7 +2139,7 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
         if (g_cancel) return cancelled();
         if (!make_socket(g_port, g_online && g_bind.empty() && !g_loopback_test ? AF_INET6 : AF_INET)) return false;
         if (g_online && g_bind.empty()) open_router(g_port);
-        else if (!g_secret.empty()) say("[netplay] player 2 joins with --netplay-join=%s\n", join_text(bind_text, (unsigned)g_port).c_str());
+        else if (!g_secret.empty()) say_private("[netplay] player 2 joins with --netplay-join=%s\n", join_text(bind_text, (unsigned)g_port).c_str());
         if (g_cancel) return cancelled();
         g_step = Step::Waiting;
         deadline = Clock::now() + std::chrono::seconds(timeout_s);  // the wait for player 2 starts now
@@ -2066,7 +2162,7 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
             std::string hostport;
             if (!read_code(g_join, hostport, g_secret, why)) return fail(why, "--netplay-join: %s", why.c_str());
             if (g_loopback_test) hostport = "127.0.0.1" + hostport.substr(hostport.rfind(':'));
-            say("[netplay] the code says the host is at %s\n", hostport.c_str());
+            say_private("[netplay] the code says the host is at %s\n", hostport.c_str());
             g_join = hostport;
             // A code is an address on the internet; one that is this PC (a test) stays on loopback.
             if (hostport.rfind("127.", 0) != 0) g_online = true;
@@ -2079,6 +2175,10 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
                 g_online = g_join.rfind("127.", 0) != 0;
             }
         }
+        // A name says as much as an address, and redact cannot tell it from a word.
+        if (const size_t colon = g_join.rfind(':'); colon != std::string::npos && g_join.find('[') == std::string::npos &&
+            g_join.substr(0, colon).find_first_not_of("0123456789.") != std::string::npos)
+            g_private_host = g_join.substr(0, colon);
         if (g_cancel) return cancelled();
         if (!local_only_ok()) return false;
         if (!resolve(g_join, g_peer, why)) return fail(why, "--netplay-join=%s: %s", g_join.c_str(), why.c_str());
@@ -2098,7 +2198,7 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
         g_net_run = true;
         std::thread(net_thread).detach();
         g_step = Step::Joining;
-        say("[netplay] joining %s (%s)\n", g_join.c_str(), addr_text(g_peer).c_str());
+        say("[netplay] joining a host on %s\n", addr_kind(g_peer));
         netplay_auth::random_bytes(g_nonce_joiner.data(), g_nonce_joiner.size());
         std::vector<uint8_t> hello, proof;
         {
@@ -2287,7 +2387,7 @@ int fuzz() {
     { Writer w(START_ACK); keep(w); }
     { Writer w(BOOT); w.u64(1); w.u64(2); w.u8(0); keep(w); }
     for (int withhash = 0; withhash < 2; withhash++) {
-        Writer w(INPUT); w.u32(3); w.u8(20);
+        Writer w(INPUT); w.u32(9); w.u32(3); w.u8(20);
         for (int i = 0; i < 20; i++) { PadState s; s.buttons = 0xFFFF; w.pad(s); w.u8(250); }
         w.u32(2); w.u8(withhash ? 3 : 1); w.u32(1234); w.u32(1000); w.u16(5);
         if (withhash) { w.u32(60); w.u64(9); w.u64(8); for (int i = 0; i < kBlocks; i++) w.u32((uint32_t)i); }
@@ -2763,6 +2863,95 @@ bool parse_arg(const char* a) {
 }
 bool wanted() { return g_wanted; }
 
+// ---- for a log or a report ----
+std::string redact(const std::string& text) {
+    std::string s = text;
+    if (!g_private_host.empty())
+        for (size_t at = 0; (at = s.find(g_private_host, at)) != std::string::npos; at += 9) s.replace(at, g_private_host.size(), "<address>");
+    auto word = [](char c) { return isalnum((unsigned char)c) != 0; };
+    std::string out;
+    size_t i = 0;
+    while (i < s.size()) {
+        const bool start = i == 0 || !(word(s[i - 1]) || s[i - 1] == '.' || s[i - 1] == ':');
+        if (start) {
+            // IPv4: four numbers up to 255 with dots, and no fifth.
+            size_t j = i;
+            int parts = 0;
+            while (parts < 4) {
+                const size_t from = j;
+                while (j < s.size() && isdigit((unsigned char)s[j]) && j - from < 4) j++;
+                if (j == from || j - from > 3 || atoi(s.substr(from, j - from).c_str()) > 255) break;
+                if (++parts < 4) {
+                    if (j >= s.size() || s[j] != '.') break;
+                    j++;
+                }
+            }
+            if (parts == 4 && (j >= s.size() || (!word(s[j]) && !(s[j] == '.' && j + 1 < s.size() && isdigit((unsigned char)s[j + 1]))))) {
+                out += "<address>";
+                i = j;
+                continue;
+            }
+            // IPv6: hex digits and colons (and an IPv4 end), with "::" or seven colons.
+            j = i;
+            int colons = 0;
+            while (j < s.size() && (isxdigit((unsigned char)s[j]) || s[j] == ':' || (s[j] == '.' && colons > 1))) colons += s[j++] == ':';
+            while (j > i && s[j - 1] == '.') j--;  // the end of a sentence
+            const std::string t = s.substr(i, j - i);
+            if ((colons >= 2 && t.find("::") != std::string::npos && t.size() > 2) || colons == 7) {
+                out += "<address>";
+                i = j;
+                continue;
+            }
+            // A join code or a key: groups of four code characters with dashes, as digits_text makes
+            // them, the prefix before a code. In any case, as a player may type it.
+            j = i;
+            const size_t prefix = strlen(GCN_NETPLAY_CODE_PREFIX);
+            bool named = false;
+            if (s.size() - i > prefix && s[i + prefix] == '-') {
+                named = true;
+                for (size_t k = 0; k < prefix; k++) named = named && toupper((unsigned char)s[i + k]) == GCN_NETPLAY_CODE_PREFIX[k];
+                if (named) j = i + prefix + 1;
+            }
+            int groups = 0;
+            size_t last = 0, end = j;
+            while (j < s.size()) {
+                const size_t from = j;
+                while (j < s.size() && word(s[j])) j++;
+                last = j - from;
+                if (!last || last > 4) break;
+                groups++;
+                end = j;
+                if (last < 4 || j >= s.size() || s[j] != '-') break;
+                j++;
+            }
+            // A key alone is two groups and its check character, and comes after a '/'.
+            const bool key = !named && i > 0 && s[i - 1] == '/' && groups == 3 && last == 1;
+            const bool code = groups >= (named ? 2 : 4) && last <= 4;
+            if (key || code) {
+                out += "<code>";
+                i = end;
+                continue;
+            }
+        }
+        out += s[i++];
+    }
+    return out;
+}
+std::string last_session() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto when = fs::last_write_time(kRecord, ec);
+    // An old one says nothing about a problem of today.
+    if (ec || fs::file_time_type::clock::now() - when > std::chrono::hours(24)) return "";
+    std::vector<uint8_t> data;
+    if (!read_whole(kRecord, data)) return "";
+    std::string s;
+    for (uint8_t c : data)
+        if (c == '\n' || (c >= 0x20 && c < 0x7F)) s += (char)c;
+    while (!s.empty() && s.back() == '\n') s.pop_back();
+    return s.substr(0, 1500);
+}
+
 // ---- for a frontend's screens ----
 bool offered() {
 #ifdef GCN_NETPLAY_LOCAL_ONLY
@@ -2951,6 +3140,36 @@ int code_test() {
         checked++;
         if (read_code(bad, hp, got, why)) { fprintf(stderr, "[netplay code test] %s was taken\n", bad); fails++; }
     }
+    // What a log may not hold (redact).
+    for (int i = 0; i < 300; i++) {
+        in_addr a{};
+        a.s_addr = htonl(rnd() << 16 ^ rnd());
+        const Digits secret = new_secret();
+        char ip[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &a, ip, sizeof ip);
+        const std::string code = make_code(a, (i & 1) ? kCodePort : 7001, secret), key = make_key(secret);
+        std::string lower = code;
+        for (char& ch : lower) ch = (char)tolower((unsigned char)ch);
+        const std::string text = "a " + code + ", " + lower + " " + code.substr(prefix + 1) + " join=" + ip + ":7000/" + key +
+                                 " (" + ip + ") [2001:db8::" + std::to_string(i + 1) + "]:7000 1:2:3:4:5:6:7:" + std::to_string(i % 9) + ".";
+        checked++;
+        if (redact(text) != "a <code>, <code> <code> join=<address>:7000/<code> (<address>) [<address>]:7000 <address>.") {
+            fprintf(stderr, "[netplay code test] redact left something: %s\n", redact(text).c_str());
+            fails++;
+        }
+    }
+    g_private_host = "my.home.example";
+    checked++;
+    if (redact("cannot find the address of my.home.example, my.home.example:7000") != "cannot find the address of <address>, <address>:7000") {
+        fprintf(stderr, "[netplay code test] redact left a host name\n");
+        fails++;
+    }
+    g_private_host.clear();
+    for (const char* plain : {"2026-12-23 10:53:01 ping 1.5 ms", "Clang 23.1.4, v0.3.1", "RAM 80500000-806FFFFF ARAM a:000000-a:0FFFFF",
+                              "commit 2eadd81 with local changes", "std::vector", "half-open non-code"}) {
+        checked++;
+        if (redact(plain) != plain) { fprintf(stderr, "[netplay code test] redact changed: %s\n", plain); fails++; }
+    }
     in_addr ex{};
     inet_pton(AF_INET, "203.0.113.5", &ex);
     fprintf(stderr, "[netplay code test] e.g. 203.0.113.5:%u is %s, port 7001 %s\n", kCodePort,
@@ -3016,6 +3235,7 @@ bool check_boot() {
     lk.unlock();
     g_active = true;
     g_step = Step::Playing;
+    write_record(kUnfinished, true);
     say("[netplay] both loaded the same state; playing as player %d of 2 on local port %d's controller\n",
         player() + 1, g_local_port + 1);
     return true;
@@ -3169,6 +3389,10 @@ void frame_end(uint32_t frame) {
         const char* c = e ? strchr(e, ':') : nullptr;
         return std::make_pair(e ? (uint32_t)strtoul(e, nullptr, 10) : 0u, c ? atof(c + 1) : 0.0);
     }();
+    if (g_active) {
+        if (!g_first_frame) g_first_frame = frame;
+        g_frame = frame;
+    }
     if (g_active && pause_at.first && frame == pause_at.first) {
         bool was = local_paused();
         g_test_paused = true;
@@ -3210,7 +3434,10 @@ void frame_end(uint32_t frame) {
 void shutdown() {
     if (!g_net_run) { release_router(); return; }
     send_now(Writer(BYE), 3);
-    if (g_active) say_summary();
+    if (g_active) {
+        say_summary();
+        write_record("finished: this player left", true);
+    }
     g_active = false;
     release_router();
 }
