@@ -257,7 +257,8 @@ Choice draw_connect() {
                            "Do not post it in public and do not show it in a stream. The next match has another code.");
         }
         if (!st.lan_code.empty()) {
-            ImGui::TextDisabled("On your own network (same router), your friend takes this code: %s", st.lan_code.c_str());
+            ImGui::TextDisabled("On your own network (same router), your friend takes this code:");
+            ImGui::TextUnformatted(st.lan_code.c_str());
             ImGui::SameLine();
             ImGui::PushID("lan");
             copy_button("Copy", st.lan_code, copied_lan);
