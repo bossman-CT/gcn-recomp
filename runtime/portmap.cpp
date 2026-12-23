@@ -696,7 +696,11 @@ void remove() {
     g_method.clear();
 }
 
-std::string local_address() { return local_address_to("203.0.113.1"); }
+std::string local_address() {
+    // A test names the address this PC seems to have.
+    if (const char* e = getenv("GCN_PORTMAP_LOCAL")) return e;
+    return local_address_to("203.0.113.1");
+}
 
 bool is_private_ipv4(const std::string& ip) {
     in_addr a;

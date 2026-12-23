@@ -189,6 +189,13 @@ def main():
         time.sleep(3)
     case("behind-nat", "the router has a private address of its own", body=behind, external_ip="100.64.3.4")
 
+    def direct(host, joiner):
+        code_of(host)
+        expect("no router to ask" in host.log, "no router is asked")
+        expect(not fake_router.STATE.mappings, "and none has a mapping")
+        time.sleep(3)
+    case("direct", "a PC with a public address of its own", dict(GCN_PORTMAP_LOCAL="203.0.113.9"), body=direct)
+
     def differs(host, joiner):
         j = joiner(code_of(host))
         expect(j.wait_for(r"the host refused: a setting both players must share differs", 60) is not None, "the joiner is told why")

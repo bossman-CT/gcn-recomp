@@ -214,6 +214,7 @@ struct Reach {
     std::string method;       // how: UPnP or NAT-PMP
     std::string lan_ip;       // this PC on its own network
     bool public_ok = false;   // the public address is known, and is a public one
+    bool direct = false;      // this PC has a public address of its own: no router to ask
     bool behind_nat = false;  // the router's own address is private: another NAT is in front of it
 };
 struct Status {

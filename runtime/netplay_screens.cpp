@@ -72,6 +72,11 @@ static void draw_page() {
     ImGui::Spacing();
     ImGui::TextWrapped("The game starts again to go online. Save first: what you did since your last save is lost.");
     ImGui::Spacing();
+#ifdef _WIN32
+    ImGui::TextWrapped("The first time, Windows asks if this program may use the network. Allow it for the kind of network "
+                       "you are on (at home, mostly Private). Without it, your friend's packets do not arrive.");
+    ImGui::Spacing();
+#endif
     if (pressed("host")) {
         g_pending = "host";
         start_pending();
@@ -156,11 +161,12 @@ static void draw_check(const netplay::Status& st) {
         ImGui::TextUnformatted("Asking your router to let your friend's packets in...");
         return;
     }
-    if (r.mapped) wrapped(kGood, "OK: your router (" + r.method + ") sends UDP port " + port + " to this PC.");
+    if (r.direct) wrapped(kGood, "OK: this PC is on the internet without a router, so no port needs to be opened.");
+    else if (r.mapped) wrapped(kGood, "OK: your router (" + r.method + ") sends UDP port " + port + " to this PC.");
     else
         wrapped(kBad, "Your router did not open the port. Your friend can probably not reach you. Do one of these: turn on "
                       "UPnP in your router's settings and try again; forward UDP port " + port + " to " + pc +
-                      " in your router's settings; or let your friend host.");
+                      " in your router's settings; or let your friend host. If you forwarded the port already, go on.");
     if (r.behind_nat)
         wrapped(kBad, "Your router has no public address of its own: another router, or your provider, stands between it "
                       "and the internet. Your friend cannot reach you. Let your friend host, or ask your provider for a "
@@ -178,8 +184,11 @@ static void draw_check(const netplay::Status& st) {
         if (!why.empty()) wrapped(kNote, why);
     }
     ImGui::TextWrapped("This check asks only your router. It cannot prove that packets from the internet arrive: a "
-                       "firewall on this PC or your provider can still stop them. If Windows asks about the firewall, "
-                       "allow the program. Only your friend's try shows that it works.");
+                       "firewall on this PC or your provider can still stop them. Only your friend's try shows that it works.");
+#ifdef _WIN32
+    ImGui::TextWrapped("If Windows asks about the firewall, allow the program for the kind of network you are on. Windows "
+                       "Settings > Network & internet says which it is: Private or Public.");
+#endif
 }
 
 Choice draw_connect() {

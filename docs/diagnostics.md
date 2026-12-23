@@ -433,6 +433,14 @@ process opens the window first and connects on a thread, so the window answers w
 `python tools/netplay_menu_test.py <game> <folder> [case ...]` runs both sides this way with
 hidden windows and a fake router, reads their logs and leaves pictures of the screens.
 
+**The connection check.** Before the host sends the code, its screen says what the router told:
+whether it forwards the port (and what to do when it does not), and whether the address is a
+public one. A router whose own address is private is behind another one or a provider's
+NAT, and nobody can reach the host; the screen says to let the other player host. With no address
+from the router, the host types it there, and the code appears. A PC with a public address of its own
+needs no router. The check asks nothing outside the home network, so it cannot prove that packets
+from the internet arrive, and the screen says that too.
+
 **In play.** At each SI tick the instance sends its pad for the tick `delay` ahead and waits
 for the other's for this tick; the pad registers then return the latched pads until the next
 tick. A wait stops guest time; after one longer than 50 ms the pacer starts again from the
@@ -464,6 +472,7 @@ To test without a network or a second PC:
 | `GCN_NETPLAY_PRESS=<name>` | presses that button of the page or the screens when it is there: `host`, `join` (the code in `GCN_NETPLAY_CODE`), `again`, `alone`, `cancel`, `quit` |
 | `GCN_EXIT_AT_FRAME=<n>` | stops cleanly at the end of submitted frame n, netplay or not: give both sides the same n |
 | `GCN_PORTMAP_SSDP=<ip>:<port>`, `GCN_PORTMAP_GATEWAY=<ip>[:<port>]`, `GCN_PORTMAP_ONLY=upnp\|natpmp` | send the router's UPnP search and NAT-PMP requests elsewhere, and try only one: a fake router on 127.0.0.1 |
+| `GCN_PORTMAP_LOCAL=<ip>` | the address that this PC seems to have: a test of a PC with a public address of its own |
 
 `python tools/fake_router.py <game>` runs `--netplay-portmap-test=<port>` against a fake router
 on 127.0.0.1 (UPnP with plain and chunked answers and with permanent leases only, NAT-PMP,

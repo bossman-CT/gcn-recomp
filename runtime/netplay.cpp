@@ -1675,7 +1675,8 @@ void firewall_notice(const char* bind_text, int port) {
     }
     say("\n[netplay] Online play opens UDP port %d on %s, so the other player's packets can reach this PC.\n"
         "[netplay] %s. It asks because a program wants packets from the network.\n"
-        "[netplay] Allow it for Private networks (your home network). Without it the other player cannot reach you.\n"
+        "[netplay] Allow it for the kind of network this PC is on (at home, mostly Private). Without it the other "
+        "player cannot reach you.\n"
         "[netplay] The game asks only for online play: a session on one PC uses 127.0.0.1 and never asks.\n"
         "[netplay] You can take the permission away later in %s.\n\n",
         port, bind_text, asks, where);
@@ -1847,6 +1848,18 @@ void open_router(int port) {
         g_reach.lan_ip = r.local_ip.empty() ? lan : r.local_ip;
         g_reach.done = true;
     };
+    // A PC straight on the internet (a modem without a router): nothing to forward, and its own
+    // address is the one for the code.
+    if (portmap::is_public_ipv4(lan)) {
+        say("[netplay] this PC has a public address of its own, so there is no router to ask\n");
+        {
+            std::lock_guard<std::mutex> lk(g_status_m);
+            g_reach.direct = true;
+        }
+        give_code(lan, (uint16_t)port);
+        done({});
+        return;
+    }
     // A test on 127.0.0.1 asks only the router it names.
     const bool ask = g_portmap && !(g_loopback_test && !getenv("GCN_PORTMAP_SSDP") && !getenv("GCN_PORTMAP_GATEWAY"));
     if (!ask) {
