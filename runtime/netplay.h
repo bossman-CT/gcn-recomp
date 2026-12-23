@@ -6,16 +6,18 @@
 //
 //   host:   --netplay-host=<port> [--netplay-online] [--netplay-public=<IPv4>] [--netplay-delay=<ticks>]
 //           [--netplay-pad=<n>]
-//   joiner: --netplay-join=<address>:<port> [--netplay-online] [--netplay-pad=<n>]
-//           --netplay-join=<code> [--netplay-pad=<n>]
+//   joiner: --netplay-join=<code> [--netplay-pad=<n>]
+//           --netplay-join=<address>:<port>[/<key>] [--netplay-online] [--netplay-pad=<n>]
 //
 // <address> is an IPv4 address, a host name, or an IPv6 address in brackets ([2001:db8::1]:7000).
-// <code> is a join code (PREFIX-XXXX-XXXX, the prefix from gcn_add_game's CODE_PREFIX): the
-// host's public IPv4 address and port, in base 31 with no look-alike characters and with a
-// check character, so a typo is refused before anything is sent. The host prints it when it
-// knows its public address: from the router (UPnP or NAT-PMP) or from --netplay-public. The
-// code is made and read here alone; no server is asked. It is not secret: it is the host's
-// address. A code always means the internet, so it implies --netplay-online.
+// <code> is a join code (PREFIX-XXXX-XXXX-XXXX-XXXX, the prefix from gcn_add_game's
+// CODE_PREFIX): the host's IPv4 address and port and a secret of 8 random digits, in base 31
+// with no look-alike characters and with a check character, so a typo is refused before
+// anything is sent. The host prints it when it knows its public address: from the router (UPnP
+// or NAT-PMP) or from --netplay-public. The code is made and read here alone; no server is
+// asked. Whoever has it can join and knows the host's address, so it goes to player 2 alone, in
+// private. Each session has a new secret. A code implies --netplay-online. <key> is the secret
+// alone, for a host reached by name or IPv6.
 //
 // The socket binds to 127.0.0.1, so a session on one PC opens nothing to the network. Only
 // --netplay-online binds to every address (IPv4 and IPv6 on one socket where the PC has
@@ -32,8 +34,9 @@
 //
 // The steps, in order:
 //
-//   1. connect(), before the boot loader: the joiner says hello with the protocol version,
-//      the build ID, a digest of its disc's content and its checks (add_check); the host
+//   1. connect(), before the boot loader: the joiner proves that it has the secret (netplay.cpp,
+//      "the secret", has the steps) and sends with the proof the build ID, a digest of its
+//      disc's content and its checks (add_check); the host
 //      compares them and refuses with a message naming the first that differs, or answers
 //      with the session: its start time (for the RTC), the values of its settings the guest
 //      reads (settings.h, AffectsGuest) and its memory card. Both play on a scratch copy of
@@ -77,9 +80,13 @@
 // text is printed only as printable ASCII, and from the host's settings the joiner takes only
 // its own AffectsGuest keys, each clamped to its range (settings.cpp).
 //
-// A hello's sender address can be forged, so a hello alone gets the host little: it is
-// padded to kHelloBytes and a shorter one gets no answer, the welcome is no larger, and the
-// card goes only after the joiner's first acknowledgement, which needs the welcome. A joiner
+// A host on the network takes only a player with the secret, and keeps nothing for a hello: a
+// stranger can neither hold it nor learn from it more than that it is there. Hellos and proofs
+// are padded to kHelloBytes, a shorter one gets no answer, and no answer is larger, so a forged
+// sender address gains nothing. Five wrong codes from one address make it wait for a minute;
+// a hundred thousand in all close the session. From the welcome on, every packet ends in a tag under a
+// key that only the two sides have. The packets are not encrypted: who can listen on the way can
+// read the inputs, the settings and the memory card. A joiner
 // that sends no acknowledgement for 3 s is dropped, its address ignored for 10 s, and the host
 // waits for player 2 again. A damaged card starts again from 0 (the acknowledgement's attempt
 // count), 3 times at most. The 20 s peer-gone timeout holds while either side is paused, since
@@ -104,8 +111,9 @@ bool parse_arg(const char* arg);
 //       as tools/fake_router.py runs it). Exit code 0 when mapped and removed.
 //   --netplay-portmap-fuzz=<count>[:<seed>]  feeds random and damaged HTTP responses, SSDP
 //       answers and router descriptions to the port mapping's parsers (portmap::fuzz)
-//   --netplay-squat-test           a hello with no acknowledgement, then the real joiner: the
-//       first is dropped and gets no more bytes than it sent, the second gets the card
+//   --netplay-squat-test           what a stranger can do to a waiting host (hellos, wrong
+//       codes, forged addresses), then the real joiner, who gets the card; and the
+//       cryptography's published test vectors
 //   --netplay-code-test            checks that join codes read back and that typos are refused
 //   --netplay-disc-digest=<image>  prints the digest of the disc's content that the handshake
 //       compares, so two players can check their images match before a session.

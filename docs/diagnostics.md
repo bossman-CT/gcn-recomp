@@ -260,8 +260,8 @@ Two players, each on their own instance, in delay-based lockstep (`runtime/netpl
 the design). Only pad inputs cross the network; both instances compute the same game.
 
     host:   game --netplay-host=<port> [--netplay-online] [--netplay-public=<IPv4>] [--netplay-delay=<ticks>] [--netplay-pad=<n>]
-    joiner: game --netplay-join=<address>:<port> [--netplay-online] [--netplay-pad=<n>]
-            game --netplay-join=<code> [--netplay-pad=<n>]
+    joiner: game --netplay-join=<code> [--netplay-pad=<n>]
+            game --netplay-join=<address>:<port>[/<key>] [--netplay-online] [--netplay-pad=<n>]
 
 A build configured with `-DGCN_NETPLAY_ONLINE=OFF` (the option is ON by default) plays
 netplay on this PC only: it refuses `--netplay-online`, `--netplay-bind`, and a join code or
@@ -276,17 +276,43 @@ player's own (their rumble, a game's control scheme, the names of their buttons)
 address, a host name, or an IPv6 address in brackets (`[2001:db8::1]:7000`).
 
 **The join code.** An online host that knows its public IPv4 address prints a code,
-`<PREFIX>-XXXX-XXXX` (the prefix is `gcn_add_game`'s `CODE_PREFIX`, default `GC`). It is that
-address with port 7000; another port makes it `<PREFIX>-XXXX-XXXX-XXX`. The characters are
-base-31 digits with no look-alikes (no 0, O, 1, I or L) and a check character: one wrong
-character, two neighbours swapped or a wrong length is refused before anything is sent, with
-a message that says to check the code with the host. Case, dashes and the prefix do not
-matter. The code is made and read on the two PCs alone; no server is asked. It is not
-secret: it is the host's address. A code implies `--netplay-online`. The public address comes
-from the router's UPnP or NAT-PMP answer, or from `--netplay-public=<IPv4>`; without either,
-the host is told to look it up (the router's status page) and give it to `--netplay-public`.
-There is no IPv6 code. `--netplay-code-test` checks 20,000 codes, every one-character typo
-and every swap of neighbours, and exits 0 when all pass.
+`<PREFIX>-XXXX-XXXX-XXXX-XXXX` (the prefix is `gcn_add_game`'s `CODE_PREFIX`, default `GC`). It
+holds that address, port 7000 and a secret of 8 random digits; another port makes it 3 characters
+longer. The characters are base-31 digits with no look-alikes (no 0, O, 1, I or L) and a check
+character: one wrong character, two neighbours swapped or a wrong length is refused before
+anything is sent, with a message that says to check the code with the host. Case, dashes and the
+prefix do not matter. The code is made and read on the two PCs alone; no server is asked.
+Whoever has the code can join, and can read the host's address from it. A code implies
+`--netplay-online`. The public address comes from the router's UPnP or NAT-PMP answer, or from
+`--netplay-public=<IPv4>`; without either, the host is told to look it up (the router's status
+page) and give it to `--netplay-public`. A second code holds the PC's address on its own
+network, for a player there. There is no IPv6 code: the joiner takes `<address>:<port>/<key>`,
+where `<key>` is the secret alone (`XXXX-XXXX-X`). `--netplay-code-test` checks 3,000 codes and
+keys, every one-character typo and every swap of neighbours, and exits 0 when all pass.
+
+**The secret.** A host that the network can reach always has a secret, a new one for each
+session, and takes nobody without it. A host on 127.0.0.1 has none, unless `--netplay-key` asks
+for one (`--netplay-key=<key>` sets it: a test). The joiner proves that it has the secret without
+sending it (`netplay.cpp`, "the secret"): HELLO, CHALLENGE (a salt and a cookie), PROOF (a tag
+under a key made from the secret with PBKDF2, 100,000 rounds), WELCOME. The session's keys come
+from the secret and a nonce of each side, and every later packet ends in a 16-byte tag
+(HMAC-SHA-256). What this gives:
+
+- The host keeps nothing for a hello, and before the proof it says only which protocol it
+  speaks, that it wants a code, or that the code is wrong. No version, setting or mod name goes to a
+  stranger.
+- A proof needs the cookie that the host sent to the joiner's address, so a forged address gets
+  nowhere.
+- Five wrong codes from one address (one /48 for IPv6) make that address wait for a minute. The
+  same proof again is no new try. A hundred thousand in all close the session; the chance to guess
+  the code before that is about one in 8.5 million.
+- A packet with a forged address cannot end a match or change it.
+
+What it does not give: the packets are not encrypted, so who can listen between the two PCs
+can read the inputs, the shared settings and the memory card. Such a listener can also try
+secrets on a recording, about 850 thousand million of them with 100,000 rounds each; the next session has
+another secret. And player 2 is trusted with the code: whoever gets it from them can join in
+their place.
 
 **The input delay.** After the card, the host sends 20 pings, 25 ms apart, and picks the
 delay in ticks of the SI's 120 Hz poll timer from the round trips: half the median trip,
@@ -348,30 +374,30 @@ input log like any jump. The summary line counts them.
 a delay outside 1 to 30 or an input count over 100 is dropped or refused; buttons a pad does
 not have are cleared; text is printed as printable ASCII only; inputs are taken only within
 the ring of ticks still to play. From the host's settings the joiner takes only the keys its
-own build marks `AffectsGuest`, each clamped to its range. Hellos from strangers are answered
-at most five times a second, and a repeated hello at most every 100 ms. A packet too large
-to send whole (a text over 1000 bytes) stops the instance with a message; nothing goes out
+own build marks `AffectsGuest`, each clamped to its range. A repeated proof is answered at most
+every 100 ms. A packet too large to
+send whole (a text over 1000 bytes) stops the instance with a message; nothing goes out
 cut.
 
-**Forged hellos.** A UDP sender address can be forged, so a hello alone gets little:
+**Forged addresses.** A UDP sender address can be forged:
 
-- A hello is padded to 1400 bytes, and a shorter one gets no answer. The welcome is no
-  larger, and no card data goes before the joiner's first acknowledgement, which needs the
-  welcome. So a forged hello cannot make the host send more to that address than it got.
+- A hello and a proof are padded to 1400 bytes, and a shorter one gets no answer. No answer is
+  larger, and no card data goes before the joiner's first acknowledgement. So a forged hello
+  cannot make the host send more to that address than it got.
 - A joiner that sends no acknowledgement for 3 s is dropped, its address is ignored for
   10 s, and the host waits for player 2 again. The joiner says hello again when the card
   stops coming.
 - A card that arrives damaged starts again from 0 (the acknowledgement carries an attempt
   count), 3 times at most.
-- Anyone who reaches the port with the same build and disc can still join first, since
-  nothing in the hello is secret. The host prints the address of each player who joins.
 
 `--netplay-fuzz=<packets>[:<seed>]` tests the parser: it feeds random, mutated and truncated
-packets as both sides and at each step of a session, checks every bound after each, and
-exits 0 when all held. `--netplay-squat-test` sends a hello with no acknowledgement, then the
-real joiner's, and checks that the first is dropped, gets no more bytes back than it sent,
-and that the second gets the card, again from 0 after a damaged one. Neither test needs a
-disc or opens a socket.
+packets, most with a right tag, as both sides and at each step of a session, checks every bound
+after each, and exits 0 when all held. `--netplay-squat-test` does what a stranger can do to a
+waiting host: hellos, proofs with another address's cookie, wrong codes from one address and from
+many. Then the real joiner joins, is dropped after a silence, joins again and gets the card,
+again from 0 after a damaged one, while packets with a wrong tag change nothing. It also checks
+SHA-256, HMAC and PBKDF2 against their published test vectors. Neither test needs a disc or opens a
+socket.
 
 **The router is not trusted either.** Any device on the network can answer the SSDP search,
 and a router's description can name any address. So only the gateway (the default route's

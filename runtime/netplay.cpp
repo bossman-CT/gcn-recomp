@@ -1,5 +1,6 @@
 // Netplay in delay-based lockstep. See netplay.h.
 #include "netplay.h"
+#include "netplay_auth.h"
 #include "runtime.h"
 #include "platform.h"
 #include "portmap.h"
@@ -7,6 +8,7 @@
 #include "input_log.h"
 #include "hw/memcard.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -68,19 +70,56 @@ using Clock = std::chrono::steady_clock;
 
 // ---- the protocol ----
 constexpr uint32_t kMagic = 0x504E4347;  // "GCNP"
-constexpr uint32_t kProtocol = 3;
+constexpr uint32_t kProtocol = 4;
 enum Type : uint8_t {
     HELLO = 1, REJECT, WELCOME, CARD, CARD_ACK, READY, BOOT, INPUT, DESYNC, BYE, PING, PONG, START, START_ACK,
+    CHALLENGE, PROOF,
 };
 constexpr int kTicksPerHash = 60;          // submitted frames between state hashes (GCN_NETPLAY_HASH_EVERY)
 constexpr int kMaxDelay = 30;              // ticks
 constexpr size_t kMaxPacket = 1400;        // nothing larger is sent, and nothing larger is read
 constexpr size_t kMaxText = 1000;          // the longest string field
-// A hello is padded to this size, and a shorter one gets no answer. No answer to a hello is
-// larger (the welcome is at most kMaxPacket too, and no card data goes before the joiner's
-// first acknowledgement), so a hello with a forged sender address cannot make the host send
-// more to that address than the forger sent.
+// A hello and a proof are padded to this size, and a shorter one gets no answer. No answer to
+// one is larger (the welcome is at most kMaxPacket too, and no card data goes before the
+// joiner's first acknowledgement), so a hello with a forged sender address cannot make the host
+// send more to that address than the forger sent.
 constexpr size_t kHelloBytes = kMaxPacket;
+
+// ---- the secret ----
+// A host that the network can reach takes nobody but the holder of the join code. The code
+// holds, beside the address, kSecretDigits random digits, new for each session. Neither side
+// sends them, or anything they could be read from. The steps:
+//
+//   joiner -> host  HELLO      the protocol, a nonce
+//   host -> joiner  CHALLENGE  the nonce again, a salt, a cookie
+//   joiner -> host  PROOF      the nonce, the cookie, what verify_hello compares, a tag
+//   host -> joiner  WELCOME    the host's nonce, the session, a tag
+//
+// - The key K is PBKDF2 of the secret with the salt, kKeyRounds rounds (netplay_auth.h).
+// - The cookie is a tag over the joiner's address, its nonce and the time, under a key only the
+//   host has. The host keeps nothing for a hello: a proof brings the cookie back, which shows
+//   that its sender gets what is sent to its address.
+// - The proof's tag is under a key from K. Only a joiner with the secret can make it. Until it
+//   is right, the host says nothing about itself but "you need the code" or "a wrong code".
+// - The session's two keys, one for each direction, come from K and both nonces. Every packet
+//   from the welcome on ends in a tag under the sender's key; one without it is not read. So
+//   nobody who does not have the secret can end a match, or play in it, by a forged address.
+//   And the welcome's tag shows the joiner that the host has the secret too.
+//
+// A guess needs an answer from the host for each try: see kWrongPerAddress and kWrongInAll. A
+// listener on the way who records a session can try secrets on its own; the rounds and a new
+// secret for each session are against that. The tags do not hide the packets: a listener can
+// read the inputs and the memory card.
+//
+// A host on 127.0.0.1 has no secret unless --netplay-key asks for one: the same steps with an
+// empty one.
+constexpr size_t kTag = 16, kNonce = 16;
+constexpr size_t kSecretDigits = 8;        // base 31: 39.6 bits
+constexpr uint32_t kKeyRounds = 100000;
+constexpr int kCookieS = 30;               // a cookie is good for this long, up to twice
+constexpr int kWrongPerAddress = 5;        // wrong codes from one address, then nothing from it for kWrongWaitS
+constexpr int kWrongWaitS = 60;
+constexpr int kWrongInAll = 100000;        // wrong codes in all: then the host closes the session
 constexpr int kJoinQuietS = 3;             // host: a joiner that sends no acknowledgement for this long is dropped
 constexpr int kBanS = 10;                  // and its address is ignored for this long
 constexpr uint8_t kCardAttempts = 3;       // a card that arrives damaged this often stops the join
@@ -143,9 +182,10 @@ struct Digest {
 uint64_t digest_of(const std::string& s) { Digest d; d.add(s.data(), s.size()); return d.done(); }
 
 // A packet being written. Anything that does not fit (a string longer than kMaxText, or more
-// than kMaxPacket in all) sets `overflow`, and send() refuses the packet: nothing goes out cut.
+// than kMaxPacket in all, with the tag) sets `overflow`, and send() refuses the packet: nothing
+// goes out cut.
 struct Writer {
-    uint8_t buf[kMaxPacket];
+    uint8_t buf[kMaxPacket - kTag];
     size_t n = 0;
     bool overflow = false;
     explicit Writer(Type t) { u32(kMagic); u8(t); }
@@ -182,6 +222,11 @@ struct Reader {
     uint32_t u32() { const uint32_t lo = u16(); return lo | ((uint32_t)u16() << 16); }
     uint64_t u64() { const uint64_t lo = u32(); return lo | ((uint64_t)u32() << 32); }
     const uint8_t* bytes(size_t k) { if (!need(k)) return nullptr; const uint8_t* q = p + i; i += k; return q; }
+    template <size_t N> bool take(std::array<uint8_t, N>& out) {
+        const uint8_t* q = bytes(N);
+        if (q) memcpy(out.data(), q, N);
+        return q != nullptr;
+    }
     std::string str() {
         const uint16_t k = u16();
         if (k > kMaxText) { ok = false; return std::string(); }
@@ -292,16 +337,19 @@ bool resolve(const std::string& spec, Addr& out, std::string& why) {
 }
 
 // ---- join codes ----
-// A join code is the host's public IPv4 address and port in a form that is easy to read out
-// and type: PREFIX-XXXX-XXXX. It holds nothing else, and nothing is looked up to make or read
-// it. It is not a secret: anyone with the code has the host's address.
+// A join code is the host's IPv4 address and port and the session's secret, in a form that is
+// easy to read out and type: PREFIX-XXXX-XXXX-XXXX-XXXX. Nothing is looked up to make or read
+// it. Whoever has the code can join, and has the host's address: it is for player 2 alone.
 //
 // The digits are base 31 with no characters that look alike (no 0, O, 1, I or L). With the
-// usual port (kCodePort) the code holds the address alone: 7 digits and a check character.
-// With another port it holds both: 10 digits and a check character (PREFIX-XXXX-XXXX-XXX).
-// The check character makes a weighted sum of all the characters come out right, modulo 31.
-// Since 31 has no divisors but 1 and itself, and the weights 1..11 differ, one wrong
-// character or two neighbours swapped never pass.
+// usual port (kCodePort) the code holds the address in 7 digits, then the secret in
+// kSecretDigits and a check character: 16 characters. With another port the address and the
+// port take 10 digits: 19 characters. The check character makes a weighted sum of all the
+// characters come out right, modulo 31. Since 31 has no divisors but 1 and itself, and the
+// weights 1..19 differ, one wrong character or two neighbours swapped never pass.
+//
+// A host reached by name or by IPv6 has no code. Then player 2 joins <address>:<port>/<key>,
+// where the key is the secret with a check character of its own: XXXX-XXXX-X.
 #ifndef GCN_NETPLAY_CODE_PREFIX
 #define GCN_NETPLAY_CODE_PREFIX "GC"
 #endif
@@ -317,60 +365,84 @@ uint64_t code_check(const uint8_t* d, size_t n) {
         if ((n + 1) * c % kCodeBase == want) return c;
     return 0;
 }
-// The code for an IPv4 address (in network order) and port.
-std::string make_code(const in_addr& ip, uint16_t port) {
-    uint64_t v = ntohl(ip.s_addr);
-    const size_t n = port == kCodePort ? 7 : 10;
-    if (port != kCodePort) v = (v << 16) | port;
-    uint8_t d[10];
-    for (size_t i = n; i-- > 0;) { d[i] = (uint8_t)(v % kCodeBase); v /= kCodeBase; }
-    std::string chars;
-    for (size_t i = 0; i < n; i++) chars += kCodeDigits[d[i]];
-    chars += kCodeDigits[code_check(d, n)];
-    std::string out = GCN_NETPLAY_CODE_PREFIX;
+using Digits = std::vector<uint8_t>;
+// Digits as text, with their check character, in groups of four after the prefix (if any).
+std::string digits_text(const Digits& d, const std::string& prefix) {
+    std::string chars, out = prefix;
+    for (uint8_t v : d) chars += kCodeDigits[v];
+    chars += kCodeDigits[code_check(d.data(), d.size())];
     for (size_t i = 0; i < chars.size(); i++) {
-        if (i % 4 == 0) out += '-';
+        if (i % 4 == 0 && !out.empty()) out += '-';
         out += chars[i];
     }
     return out;
 }
-// Whether `text` is meant as a code: it has no ':' (an address always has a port).
-bool looks_like_code(const std::string& text) { return text.find(':') == std::string::npos; }
-// A code back to "<IPv4>:<port>"; false with the reason for a code with a typo.
-bool read_code(const std::string& text, std::string& hostport, std::string& why) {
+// Text back to digits, the check character taken off; false with the reason for a typo. `what`
+// names it in the reason, `lengths` are the lengths it may have with its check character.
+bool read_digits(const std::string& text, const std::string& prefix, const char* what,
+                 std::initializer_list<size_t> lengths, const std::string& expected, Digits& d, std::string& why) {
     std::string c;
     for (char ch : text) {
         if (ch == '-' || ch == ' ') continue;
         c += (char)toupper((unsigned char)ch);
     }
-    const std::string prefix = GCN_NETPLAY_CODE_PREFIX;
-    if (c.size() > prefix.size() && c.compare(0, prefix.size(), prefix) == 0 &&
-        (c.size() - prefix.size() == 8 || c.size() - prefix.size() == 11))
+    auto fits = [&](size_t n) { return std::find(lengths.begin(), lengths.end(), n) != lengths.end(); };
+    if (!prefix.empty() && c.size() > prefix.size() && c.compare(0, prefix.size(), prefix) == 0 && fits(c.size() - prefix.size()))
         c.erase(0, prefix.size());
     for (char ch : c)
-        if (!strchr(kCodeDigits, ch) || !ch) {
-            const bool alike = strchr("0O1IL", ch) != nullptr;
-            why = std::string("the code has '") + (ch >= 0x20 && ch < 0x7F ? ch : '?') + "', which " +
-                  (alike ? "no code uses (codes never use 0, O, 1, I or L)" : "is not part of a code") +
-                  ". Check the code with the host.";
+        if (!ch || !strchr(kCodeDigits, ch)) {
+            const bool alike = ch && strchr("0O1IL", ch) != nullptr;
+            why = std::string("the ") + what + " has '" + (ch >= 0x20 && ch < 0x7F ? ch : '?') + "', which " +
+                  (alike ? "is never used (there is no 0, O, 1, I or L)" : "cannot be part of it") +
+                  ". Check the " + what + " with the host.";
             return false;
         }
-    if (c.size() != 8 && c.size() != 11) {
-        why = "a code has 8 or 11 characters after " + prefix + "- (for example " + prefix +
-              "-ABCD-EFGH). Check the code with the host.";
+    if (!fits(c.size())) {
+        why = std::string("the ") + what + " has " + std::to_string(c.size()) + " characters; it should look like " + expected +
+              ". Check the " + what + " with the host.";
         return false;
     }
-    const size_t n = c.size() - 1;
-    uint8_t d[10];
+    d.clear();
+    for (char ch : c) d.push_back((uint8_t)(strchr(kCodeDigits, ch) - kCodeDigits));
+    const uint8_t check = d.back();
+    d.pop_back();
+    if (check != code_check(d.data(), d.size())) {
+        why = std::string("the ") + what + " has a typo (its check character does not match). Check the " + what + " with the host.";
+        return false;
+    }
+    return true;
+}
+
+// The code for an IPv4 address (in network order), a port and a secret.
+std::string make_code(const in_addr& ip, uint16_t port, const Digits& secret) {
+    uint64_t v = ntohl(ip.s_addr);
+    const size_t n = port == kCodePort ? 7 : 10;
+    if (port != kCodePort) v = (v << 16) | port;
+    Digits d(n);
+    for (size_t i = n; i-- > 0;) { d[i] = (uint8_t)(v % kCodeBase); v /= kCodeBase; }
+    d.insert(d.end(), secret.begin(), secret.end());
+    return digits_text(d, GCN_NETPLAY_CODE_PREFIX);
+}
+std::string make_key(const Digits& secret) { return digits_text(secret, ""); }
+Digits new_secret() {
+    Digits d;
+    while (d.size() < kSecretDigits) {
+        uint8_t b;
+        netplay_auth::random_bytes(&b, 1);
+        if (b < 248) d.push_back(b % 31);  // 248 = 8 * 31: every digit as likely
+    }
+    return d;
+}
+// Whether `text` is meant as a code: it has no ':' (an address always has a port).
+bool looks_like_code(const std::string& text) { return text.find(':') == std::string::npos; }
+// A code back to "<IPv4>:<port>" and the secret; false with the reason for a code with a typo.
+bool read_code(const std::string& text, std::string& hostport, Digits& secret, std::string& why) {
+    Digits d;
+    if (!read_digits(text, GCN_NETPLAY_CODE_PREFIX, "code", {8 + kSecretDigits, 11 + kSecretDigits},
+                     GCN_NETPLAY_CODE_PREFIX "-ABCD-EFGH-JKMN-PQRS", d, why)) return false;
+    const size_t n = d.size() - kSecretDigits;
     uint64_t v = 0;
-    for (size_t i = 0; i < n; i++) {
-        d[i] = (uint8_t)(strchr(kCodeDigits, c[i]) - kCodeDigits);
-        v = v * kCodeBase + d[i];
-    }
-    if ((uint8_t)(strchr(kCodeDigits, c[n]) - kCodeDigits) != code_check(d, n)) {
-        why = "the code has a typo (its check character does not match). Check the code with the host.";
-        return false;
-    }
+    for (size_t i = 0; i < n; i++) v = v * kCodeBase + d[i];
     uint64_t ip = v;
     uint16_t port = kCodePort;
     if (n == 10) { ip = v >> 16; port = (uint16_t)(v & 0xFFFF); }
@@ -379,13 +451,19 @@ bool read_code(const std::string& text, std::string& hostport, std::string& why)
     snprintf(buf, sizeof buf, "%u.%u.%u.%u:%u", (unsigned)(ip >> 24), (unsigned)(ip >> 16) & 255,
              (unsigned)(ip >> 8) & 255, (unsigned)ip & 255, port);
     hostport = buf;
+    secret.assign(d.begin() + (ptrdiff_t)n, d.end());
     return true;
+}
+bool read_key(const std::string& text, Digits& secret, std::string& why) {
+    return read_digits(text, "", "key", {kSecretDigits + 1}, "ABCD-EFGH-J", secret, why);
 }
 
 // ---- configuration (the command line) ----
 bool g_wanted, g_host;
 int g_port;
-std::string g_join;          // address:port, or a join code
+std::string g_join;          // address:port[/key], or a join code
+bool g_key_wanted;           // --netplay-key: a secret on a loopback host too
+std::string g_key;           // --netplay-key=<key>: this one (loopback only: a test)
 std::string g_public;        // --netplay-public: the host's public IPv4 address, for the code
 bool g_code_test;            // --netplay-code-test
 int g_delay = 2;
@@ -421,7 +499,25 @@ bool g_quiet;                // the fuzz test: nothing is printed
 std::mutex g_m;
 std::condition_variable g_cv;
 
+// The secret and the keys from it ("the secret" above).
+Digits g_secret;                      // empty: none
+using Nonce = std::array<uint8_t, kNonce>;
+using Tag = std::array<uint8_t, kTag>;
+Nonce g_salt, g_nonce_joiner, g_nonce_host;
+netplay_auth::Hash g_key_k;           // K
+bool g_key_ready;                     // joiner: K is made, with the salt of the last challenge
+netplay_auth::Hash g_cookie_key;      // host: random
+bool g_challenged, g_challenge_wants_code;  // joiner: the challenge came
+Tag g_cookie;                         // joiner: from the challenge
+bool g_keyed;                         // the session's keys are there
+netplay_auth::Hmac g_tx{netplay_auth::Hash{}}, g_rx{netplay_auth::Hash{}};  // keyed; copied for each packet
+struct Wrong { std::array<uint8_t, 16> who{}; int n = 0; Clock::time_point until{}, at{}; Tag last{}; };
+Wrong g_wrong[64];                    // host: the addresses that sent a wrong code
+int g_wrong_in_all;
+std::string g_closed;                 // host: why the session closed before a player joined
+
 // Handshake state.
+uint64_t g_disc_digest;
 std::string g_reject;                 // the host's refusal, on the joiner
 bool g_welcomed;                      // joiner: the session arrived; host: it was sent
 std::string g_peer_label, g_peer_toolchain;
@@ -513,19 +609,51 @@ uint32_t now_ms() { return (uint32_t)std::chrono::duration_cast<std::chrono::mil
 struct Sent { Addr to; std::vector<uint8_t> data; };
 std::vector<Sent>* g_sink;
 
+void raw_send_to(const Addr& to, const uint8_t* p, size_t n) {
+    if (g_sink) { g_sink->push_back(Sent{to, std::vector<uint8_t>(p, p + n)}); return; }
+    if (g_fuzz || g_sock == kNoSock) return;
+    sendto(g_sock, (const char*)p, (int)n, 0, (const sockaddr*)&to.ss, to.len);
+}
 void raw_send(const uint8_t* p, size_t n) {
-    if (g_sink && g_have_peer) { g_sink->push_back(Sent{g_peer, std::vector<uint8_t>(p, p + n)}); return; }
-    if (!g_have_peer || g_fuzz || g_sock == kNoSock) return;
-    sendto(g_sock, (const char*)p, (int)n, 0, (const sockaddr*)&g_peer.ss, g_peer.len);
+    if (g_have_peer) raw_send_to(g_peer, p, n);
 }
 
-// Every packet goes out through here, where the simulated network drops or holds it.
-void send(const Writer& w) {
-    if (w.overflow) {
-        if (g_fuzz) return;
+// Whether a packet of this type ends in a tag under the session's key. The others belong to the
+// steps before it; a proof has a tag of its own.
+bool is_sealed(uint8_t type) { return type != HELLO && type != CHALLENGE && type != PROOF && type != REJECT; }
+Tag tag_of(netplay_auth::Hmac keyed, const uint8_t* p, size_t n) {
+    keyed.add(p, n);
+    const netplay_auth::Hash h = keyed.done();
+    Tag t;
+    memcpy(t.data(), h.data(), t.size());
+    return t;
+}
+// The packet as it goes out, with its tag when its type has one. g_send_m held (the keys).
+std::vector<uint8_t> sealed(const Writer& w) {
+    if (w.overflow && !g_fuzz)
         fatal("netplay: a packet of type %d does not fit in %zu bytes (a text in it is too long)", w.buf[4], kMaxPacket);
+    std::vector<uint8_t> v(w.buf, w.buf + w.n);
+    if (is_sealed(w.buf[4])) {
+        const Tag t = tag_of(g_tx, v.data(), v.size());
+        v.insert(v.end(), t.begin(), t.end());
     }
+    return v;
+}
+// `times` copies at once, past the simulated network: a last word before a stop.
+void send_now(const Writer& w, int times) {
     std::lock_guard<std::mutex> lk(g_send_m);
+    const std::vector<uint8_t> v = sealed(w);
+    for (int i = 0; i < times; i++) raw_send(v.data(), v.size());
+}
+
+// Every packet of the session goes out through here, where the simulated network drops or holds it.
+void send_bytes(std::vector<uint8_t> v);
+void send(const Writer& w) {
+    if (w.overflow && g_fuzz) return;
+    std::lock_guard<std::mutex> lk(g_send_m);
+    send_bytes(sealed(w));
+}
+void send_bytes(std::vector<uint8_t> v) {
     g_sent++;
     if (g_drop > 0 && std::uniform_real_distribution<double>(0, 1)(g_rng) < g_drop) {
         g_dropped++;
@@ -534,14 +662,14 @@ void send(const Writer& w) {
     if (g_lag_ms > 0 || g_jitter_ms > 0) {
         int ms = g_lag_ms;
         if (g_jitter_ms > 0) ms += std::uniform_int_distribution<int>(0, g_jitter_ms)(g_rng);
-        Delayed d{Clock::now() + std::chrono::milliseconds(ms), std::vector<uint8_t>(w.buf, w.buf + w.n)};
+        Delayed d{Clock::now() + std::chrono::milliseconds(ms), std::move(v)};
         // Packets may overtake each other under jitter, as on a real network.
         auto it = std::upper_bound(g_delayed.begin(), g_delayed.end(), d.due,
                                    [](Clock::time_point t, const Delayed& e) { return t < e.due; });
         g_delayed.insert(it, std::move(d));
         return;
     }
-    raw_send(w.buf, w.n);
+    raw_send(v.data(), v.size());
 }
 
 void flush_delayed() {
@@ -630,7 +758,7 @@ void say_summary() {
         a.frame, where.c_str(), g_hash_every, a.frame);
     Writer w(DESYNC);
     w.u32(a.frame);
-    for (int i = 0; i < 5; i++) raw_send(w.buf, w.n);
+    send_now(w, 5);
     say_summary();
     stop(kExitDesync);
 }
@@ -703,8 +831,232 @@ void send_boot(bool have_yours) {
     send(w);
 }
 
-// The host's answer to a hello. g_m held.
+bool banned(const Addr& a, Clock::time_point now) {
+    for (const Ban& b : g_bans)
+        if (b.until > now && same_addr(b.addr, a)) return true;
+    return false;
+}
+
+// What the host has against a joiner that proved the secret; empty: nothing. g_m held.
 std::string verify_hello(Reader& r);
+
+// ---- the steps before the session's keys ("the secret" above) ----
+netplay_auth::Hash derive(const netplay_auth::Hash& from, const char* what, const Nonce* a = nullptr, const Nonce* b = nullptr) {
+    netplay_auth::Hmac h(from);
+    h.add(what);
+    if (a) h.add(a->data(), a->size());
+    if (b) h.add(b->data(), b->size());
+    return h.done();
+}
+netplay_auth::Hash key_from_secret(const Digits& secret, const Nonce& salt) {
+    std::string text;
+    for (uint8_t d : secret) text += kCodeDigits[d];
+    return netplay_auth::pbkdf2(text, salt.data(), salt.size(), kKeyRounds);
+}
+// The session's keys, from K and both nonces: this side's for what it sends, the other's for
+// what it reads. g_m held.
+void make_session_keys() {
+    const netplay_auth::Hash s = derive(g_key_k, "netplay session", &g_nonce_joiner, &g_nonce_host);
+    const netplay_auth::Hash host = derive(s, "from the host"), joiner = derive(s, "from the joiner");
+    std::lock_guard<std::mutex> lk(g_send_m);
+    g_tx = netplay_auth::Hmac(g_host ? host : joiner);
+    g_rx = netplay_auth::Hmac(g_host ? joiner : host);
+    g_keyed = true;
+}
+// The address of a sender as 16 bytes, IPv4 in its IPv6 form. Without its port: a stranger can
+// have as many of those as they like. Of an IPv6 address the network's half, for the same reason.
+std::array<uint8_t, 16> address_key(const Addr& a) {
+    std::array<uint8_t, 16> k{};
+    k[10] = k[11] = 0xFF;
+    if (a.ss.ss_family == AF_INET) memcpy(&k[12], &((const sockaddr_in&)a.ss).sin_addr, 4);
+    else if (a.ss.ss_family == AF_INET6) {
+        const uint8_t* b = ((const sockaddr_in6&)a.ss).sin6_addr.s6_addr;
+        static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+        if (!memcmp(b, mapped, 12)) memcpy(k.data(), b, 16);
+        else { k.fill(0); memcpy(k.data(), b, 6); }  // a home gets a /48 at most
+    }
+    return k;
+}
+uint32_t cookie_time() { return now_ms() / (kCookieS * 1000u); }
+Tag cookie_for(const Addr& a, const Nonce& nonce, uint32_t when) {
+    netplay_auth::Hmac h(g_cookie_key);
+    const std::string who = addr_text(a);  // with the port
+    h.add(who.c_str());
+    h.add(nonce.data(), nonce.size());
+    uint8_t t[4];
+    memcpy(t, &when, 4);
+    h.add(t, 4);
+    const netplay_auth::Hash full = h.done();
+    Tag c;
+    memcpy(c.data(), full.data(), c.size());
+    return c;
+}
+void refuse(const Addr& to, const Nonce& nonce, const std::string& why) {
+    Writer w(REJECT);
+    w.bytes(nonce.data(), nonce.size());
+    w.str(why);
+    raw_send_to(to, w.buf, w.n);
+}
+
+// Host: a hello gets a challenge, whatever else goes on, and the host keeps nothing for it.
+void on_hello(Reader& r, const Addr& from) {
+    const uint32_t proto = r.u32();
+    Nonce nonce{};
+    if (r.ok && proto != kProtocol) {
+        // A hello of any version starts with its protocol and has 16 bytes after it.
+        if (r.take(nonce))
+            refuse(from, nonce, "the two builds speak different netplay protocols (the host " + std::to_string(kProtocol) +
+                                    ", the joiner " + std::to_string(proto) + "): both players need the same version");
+        return;
+    }
+    if (!r.take(nonce)) { g_bad++; return; }
+    const Tag c = cookie_for(from, nonce, cookie_time());
+    Writer w(CHALLENGE);
+    w.bytes(nonce.data(), nonce.size());
+    w.bytes(g_salt.data(), g_salt.size());
+    w.bytes(c.data(), c.size());
+    w.u8(g_secret.empty() ? 0 : 1);
+    raw_send_to(from, w.buf, w.n);
+}
+
+// Host: whether this address may try a code now. g_m held.
+bool may_try(const Addr& from, Clock::time_point now) {
+    const auto who = address_key(from);
+    for (const Wrong& x : g_wrong)
+        if (x.n && x.who == who) return x.until <= now;
+    return true;
+}
+// `tag` is the proof's: a joiner sends its proof again until it has an answer, and the same proof
+// again is no new guess.
+void count_wrong(const Addr& from, const Tag& tag, Clock::time_point now) {
+    const auto who = address_key(from);
+    Wrong* at = nullptr;
+    for (Wrong& x : g_wrong)
+        if (x.n && x.who == who) at = &x;
+    if (!at) at = std::min_element(std::begin(g_wrong), std::end(g_wrong), [](const Wrong& a, const Wrong& b) { return a.at < b.at; });
+    if (at->who != who) *at = Wrong{};
+    if (at->n && at->last == tag) return;
+    at->last = tag;
+    at->who = who;
+    at->at = now;
+    if (++at->n % kWrongPerAddress == 0) at->until = now + std::chrono::seconds(kWrongWaitS);
+    say("[netplay] a player at %s tried a wrong code (%d from that address)\n", addr_text(from).c_str(), at->n);
+    if (++g_wrong_in_all >= kWrongInAll && g_closed.empty()) {
+        g_closed = "there were " + std::to_string(kWrongInAll) + " tries with a wrong code: somebody may be guessing. "
+                   "Host again for a new code";
+        g_cv.notify_all();
+    }
+}
+
+// Host: a proof. Nothing of it is used before its cookie and its tag are right. g_m held.
+void on_proof(const uint8_t* p, Reader& r, const Addr& from) {
+    const auto now = Clock::now();
+    const uint32_t proto = r.u32();
+    Nonce nonce{};
+    Tag cookie{};
+    if (proto != kProtocol || !r.take(nonce) || !r.take(cookie)) { g_bad++; return; }
+    const uint32_t when = cookie_time();
+    const Tag a = cookie_for(from, nonce, when), b = cookie_for(from, nonce, when - 1);
+    // An old cookie, or a forged address: no answer. A joiner says hello again after a while.
+    if (!netplay_auth::same(a.data(), cookie.data(), kTag) && !netplay_auth::same(b.data(), cookie.data(), kTag)) return;
+    if (g_have_peer) {
+        // The same proof again: the welcome was lost. Again, but not faster than every 100 ms. No
+        // card data: that waits for the joiner's acknowledgement. Anyone else waits.
+        if (!same_addr(from, g_peer) || nonce != g_nonce_joiner || g_welcome_pkt.empty() || g_ready) return;
+        if (now - g_welcome_resent < std::chrono::milliseconds(100)) return;
+        g_welcome_resent = now;
+        raw_send(g_welcome_pkt.data(), g_welcome_pkt.size());
+        return;
+    }
+    if (banned(from, now) || !g_closed.empty()) return;
+    if (!may_try(from, now)) {
+        refuse(from, nonce, "too many wrong codes from this address. Wait a minute, then try again with the host's current code");
+        return;
+    }
+    const Tag want = tag_of(netplay_auth::Hmac(derive(g_key_k, "netplay proof")), p, kHelloBytes - kTag);
+    if (!netplay_auth::same(want.data(), p + kHelloBytes - kTag, kTag)) {
+        Tag tag;
+        memcpy(tag.data(), p + kHelloBytes - kTag, kTag);
+        count_wrong(from, tag, now);
+        refuse(from, nonce, "the code is not the one this host gives now. The host makes a new code for each session: "
+                            "ask for the current one");
+        return;
+    }
+    // From here on it is somebody with the code.
+    const std::string why = verify_hello(r);
+    if (!why.empty()) {
+        if (now - g_last_reject < std::chrono::milliseconds(200)) return;
+        g_last_reject = now;
+        refuse(from, nonce, why);
+        say("[netplay] refused the player who joined from %s: %s\n", addr_text(from).c_str(), why.c_str());
+        return;  // the next one may match
+    }
+    g_peer = from;
+    g_have_peer = true;
+    g_nonce_joiner = nonce;
+    netplay_auth::random_bytes(g_nonce_host.data(), g_nonce_host.size());
+    make_session_keys();
+    Writer w(WELCOME);
+    w.bytes(g_nonce_host.data(), g_nonce_host.size());
+    w.u64((uint64_t)g_epoch);
+    w.u32(g_card_size);
+    w.u64(g_card_digest);
+    w.str(g_host_settings);
+    w.str(GCN_BUILD_LABEL);
+    w.str(GCN_BUILD_TOOLCHAIN);
+    {
+        std::lock_guard<std::mutex> lk(g_send_m);
+        g_welcome_pkt = sealed(w);
+    }
+    g_welcomed = true;
+    g_card_acked = false;
+    g_card_got = 0;
+    g_card_attempt = 0;
+    g_peer_alive_at = now;
+    g_last_heard = now;
+    send(w);
+    say("[netplay] player 2 joined from %s; sending the session and the %u-byte memory card\n",
+        addr_text(from).c_str(), g_card_size);
+    if (!g_peer_toolchain.empty() && g_peer_toolchain != GCN_BUILD_TOOLCHAIN)
+        say("[netplay] note: player 2's build was made with %s, this one with %s. The source is the same, so "
+            "the games should agree; a desync check stops the match if they do not.\n",
+            g_peer_toolchain.c_str(), GCN_BUILD_TOOLCHAIN);
+}
+
+// Joiner: the proof for this challenge, whole; empty when what it must hold does not fit.
+std::vector<uint8_t> make_proof(const Tag& cookie) {
+    Writer w(PROOF);
+    w.u32(kProtocol);
+    w.bytes(g_nonce_joiner.data(), g_nonce_joiner.size());
+    w.bytes(cookie.data(), cookie.size());
+    w.str(GCN_BUILD_ID);
+    w.str(GCN_BUILD_LABEL);
+    w.str(GCN_BUILD_TOOLCHAIN);
+    w.u64(g_disc_digest);
+    w.str(checks_text());
+    if (w.overflow) return {};
+    while (w.n < sizeof w.buf) w.u8(0);
+    const Tag t = tag_of(netplay_auth::Hmac(derive(g_key_k, "netplay proof")), w.buf, w.n);
+    std::vector<uint8_t> v(w.buf, w.buf + w.n);
+    v.insert(v.end(), t.begin(), t.end());
+    return v;
+}
+
+// Joiner: the host's challenge. The proof is made by connect(), which has the time for the
+// key's rounds. g_m held.
+void on_challenge(Reader& r) {
+    Nonce nonce{}, salt{};
+    Tag cookie{};
+    if (!r.take(nonce) || nonce != g_nonce_joiner || !r.take(salt) || !r.take(cookie)) return;
+    const bool wants = r.u8() != 0;
+    if (!r.ok || g_challenged || g_welcomed) return;
+    if (salt != g_salt) g_key_ready = false;
+    g_salt = salt;
+    g_cookie = cookie;
+    g_challenge_wants_code = wants;
+    g_challenged = true;
+    g_cv.notify_all();
+}
 
 // Host, before READY: forget the would-be player 2, ignore its address for kBanS, and wait for
 // another. g_m held.
@@ -712,26 +1064,21 @@ void drop_joiner(const char* why) {
     say("[netplay] dropped the player at %s: %s; waiting for player 2 again\n", addr_text(g_peer).c_str(), why);
     g_bans[g_ban_next++ % kBans] = Ban{g_peer, Clock::now() + std::chrono::seconds(kBanS)};
     g_have_peer = false;
+    g_keyed = false;
     g_welcomed = false;
     g_welcome_pkt.clear();
     g_card_got = 0;
     g_card_acked = false;
     g_card_attempt = 0;
 }
-bool banned(const Addr& a, Clock::time_point now) {
-    for (const Ban& b : g_bans)
-        if (b.until > now && same_addr(b.addr, a)) return true;
-    return false;
-}
 
-// Host, in the handshake: the joiner must acknowledge within kJoinQuietS, or it is dropped. A
-// hello is easy to send with a forged sender address; an acknowledgement needs the welcome,
-// which only the real sender gets. And the card again when its acknowledgements stall. g_m held.
+// Host, in the handshake: the joiner must acknowledge within kJoinQuietS, or it is dropped: its
+// connection broke, and it may come back. And the card again when its acknowledgements stall. g_m held.
 void handshake_timers(Clock::time_point now) {
     if (!g_host || !g_welcomed || g_ready) return;
     if (now - g_peer_alive_at > std::chrono::seconds(kJoinQuietS)) {
         drop_joiner(g_card_acked ? "its acknowledgements stopped"
-                                 : "no answer to the welcome in 3 s (a lost player, or a hello with a forged address)");
+                                 : "no answer to the welcome in 3 s");
         return;
     }
     if (g_card_acked && now - g_card_sent > std::chrono::milliseconds(40)) send_card_window();
@@ -744,79 +1091,57 @@ void on_packet(const uint8_t* p, size_t n, const Addr& from) {
     Reader r(p, n);
     if (r.u32() != kMagic || !r.ok) return;
     const Type type = (Type)r.u8();
+    if (!r.ok) return;
     std::unique_lock<std::mutex> lk(g_m);
-    if (g_host && !g_have_peer) {
-        if (type != HELLO || n != kHelloBytes) return;
-        // A stranger's hellos cost a check and a refusal each: not more than a few a second.
-        const auto now = Clock::now();
-        if (now - g_last_reject < std::chrono::milliseconds(200) || banned(from, now)) return;
-        g_peer = from;
-        g_have_peer = true;
-    } else if (g_have_peer && !same_addr(from, g_peer)) {
-        return;  // not the other player
+    // The host's answers to strangers.
+    if (type == HELLO || type == PROOF) {
+        if (!g_host || n != kHelloBytes || g_lockstep) return;
+        g_received++;
+        if (type == HELLO) { on_hello(r, from); return; }
+        Reader body(p + 5, kHelloBytes - kTag - 5);
+        on_proof(p, body, from);
+        return;
+    }
+    if (!g_have_peer || !same_addr(from, g_peer)) return;  // not the other player
+    if (is_sealed(type)) {
+        // The tag, before anything else of the packet. The joiner has no key before the welcome,
+        // whose nonce makes it.
+        if (n < 5 + kTag) { g_bad++; return; }
+        n -= kTag;
+        r = Reader(p, n);
+        r.bytes(5);
+        if (type == WELCOME && !g_host && !g_welcomed && g_challenged) {
+            // Without K made from the secret, the tag would prove nothing: anyone knows zeros.
+            if (!g_key_ready) return;
+            if (!r.take(g_nonce_host)) { g_bad++; return; }
+            make_session_keys();
+        }
+        if (!g_keyed) return;
+        const Tag want = tag_of(g_rx, p, n);
+        if (!netplay_auth::same(want.data(), p + n, kTag)) { g_bad++; return; }
     }
     g_received++;
     g_last_heard = Clock::now();
     switch (type) {
-    case HELLO: {
-        if (!g_host || n != kHelloBytes) { g_bad++; return; }
-        if (!g_welcome_pkt.empty()) {
-            // A repeated hello: the welcome was lost. Again, but not faster than every 100 ms.
-            // No card data: that waits for the joiner's acknowledgement.
-            const auto now = Clock::now();
-            if (now - g_welcome_resent < std::chrono::milliseconds(100)) return;
-            g_welcome_resent = now;
-            raw_send(g_welcome_pkt.data(), g_welcome_pkt.size());
-            return;
-        }
-        const std::string why = verify_hello(r);
-        if (!why.empty()) {
-            Writer w(REJECT);
-            w.str(why);
-            for (int i = 0; i < 3; i++) raw_send(w.buf, w.n);
-            say("[netplay] refused the player who joined from %s: %s\n", addr_text(from).c_str(), why.c_str());
-            g_have_peer = false;  // the next to say hello may match
-            g_last_reject = Clock::now();
-            return;
-        }
-        Writer w(WELCOME);
-        w.u32(kProtocol);
-        w.u64((uint64_t)g_epoch);
-        w.u32(g_card_size);
-        w.u64(g_card_digest);
-        w.str(g_host_settings);
-        w.str(GCN_BUILD_LABEL);
-        w.str(GCN_BUILD_TOOLCHAIN);
-        g_welcome_pkt.assign(w.buf, w.buf + w.n);
-        g_welcomed = true;
-        g_card_acked = false;
-        g_card_got = 0;
-        g_card_attempt = 0;
-        g_peer_alive_at = Clock::now();
-        send(w);
-        say("[netplay] player 2 joined from %s; sending the session and the %u-byte memory card\n",
-            addr_text(from).c_str(), g_card_size);
-        if (!g_peer_toolchain.empty() && g_peer_toolchain != GCN_BUILD_TOOLCHAIN)
-            say("[netplay] note: player 2's build was made with %s, this one with %s. The source is the same, so "
-                "the games should agree; a desync check stops the match if they do not.\n",
-                g_peer_toolchain.c_str(), GCN_BUILD_TOOLCHAIN);
+    case CHALLENGE:
+        if (!g_host) on_challenge(r);
         break;
-    }
-    case REJECT:
-        if (g_host || g_welcomed) return;
+    case REJECT: {
+        Nonce nonce{};
+        if (g_host || g_welcomed || !r.take(nonce) || nonce != g_nonce_joiner) return;
         g_reject = printable(r.str(), 600);
         if (g_reject.empty()) g_reject = "refused";
         g_cv.notify_all();
         break;
+    }
     case WELCOME: {
-        if (g_host || g_welcomed) return;
-        const uint32_t proto = r.u32();
+        if (g_host || g_welcomed || !g_challenged) return;
         const long long epoch = (long long)r.u64();
         const uint32_t size = r.u32();
         const uint64_t dig = r.u64();
         std::string settings_text = r.str();
         std::string label = r.str(), toolchain = r.str();
-        if (!r.ok || proto != kProtocol) { g_bad++; return; }
+        if (!r.ok) { g_bad++; return; }
         if (size != kCardBytes || epoch < kEpochMin || epoch > kEpochMax) {
             g_reject = "the host sent a session this build cannot use (a memory card of " + std::to_string(size) +
                        " bytes, or a start time out of range)";
@@ -1252,14 +1577,8 @@ bool disc_digest(const char* iso, uint64_t& out) {
     return true;
 }
 
-uint64_t g_disc_digest;
 
 std::string verify_hello(Reader& r) {
-    const uint32_t proto = r.u32();
-    if (!r.ok) return "a damaged hello";
-    if (proto != kProtocol)
-        return "the two builds speak different netplay protocols (the host " + std::to_string(kProtocol) + ", the joiner " +
-               std::to_string(proto) + "): both players need the same version";
     const std::string id = r.str(), label = r.str(), toolchain = r.str();
     const uint64_t disc = r.u64();
     const std::string checks = r.str();
@@ -1383,6 +1702,11 @@ void make_socket(int port, int family) {
         fatal("netplay: cannot listen on UDP port %d (another program has it?)", port);
 }
 
+// What a player types to join this host's address and port by hand, with the key when there is one.
+std::string join_text(const std::string& host, unsigned port) {
+    return host + ":" + std::to_string(port) + (g_secret.empty() ? "" : "/" + make_key(g_secret));
+}
+
 // The join code for player 2, from --netplay-public or else the router's public address. Only
 // a public address makes a code: a router that gives a private, loopback or invalid one is
 // wrong or behind another NAT, and the host is told to check its public address.
@@ -1390,8 +1714,8 @@ void give_code(const std::string& router_ip, uint16_t port) {
     const bool from_router = g_public.empty();
     const std::string ip = from_router ? router_ip : g_public;
     const std::string how = "Check your public address (the router's status page shows it) and start again with "
-                            "--netplay-public=<that address>, or give player 2 the address and port: "
-                            "--netplay-join=<address>:" + std::to_string(port);
+                            "--netplay-public=<that address>, or give player 2 the address, the port and the key: "
+                            "--netplay-join=" + join_text("<address>", port);
     in_addr a{};
     if (ip.empty() || inet_pton(AF_INET, ip.c_str(), &a) != 1) {
         if (from_router) say("[netplay] the code for player 2 needs your public address, and the router did not give it. %s\n", how.c_str());
@@ -1411,14 +1735,23 @@ void give_code(const std::string& router_ip, uint16_t port) {
                 from_router ? "the router's answer" : "--netplay-public=", ip.c_str(), how.c_str());
         return;
     }
-    const std::string code = make_code(a, port);
+    const std::string code = make_code(a, port, g_secret);
     say("[netplay] give player 2 this code:  %s\n"
-        "[netplay] they start with --netplay-join=%s (or --netplay-join=%s:%u --netplay-online)\n"
-        "[netplay] the code is your public address in another form: give it only to player 2\n",
-        code.c_str(), code.c_str(), ip.c_str(), port);
+        "[netplay] they start with --netplay-join=%s\n"
+        "[netplay] whoever has the code can join, and can read your public address from it: send it only to player 2, "
+        "in private. The next session has another code\n",
+        code.c_str(), code.c_str());
     if (from_router)
         say("[netplay] the router says your public address is %s. If player 2 cannot join, check your public address "
             "on the router's status page and give it to --netplay-public\n", ip.c_str());
+}
+
+// The code for a player on the host's own network.
+void give_lan_code(const std::string& lan, int port) {
+    in_addr a{};
+    if (lan.empty() || inet_pton(AF_INET, lan.c_str(), &a) != 1) return;
+    say("[netplay] on the same network as this PC (%s), player 2 takes this code instead:  %s\n", lan.c_str(),
+        make_code(a, (uint16_t)port, g_secret).c_str());
 }
 
 // The host on the internet: the router's port, and the code to give player 2.
@@ -1428,7 +1761,7 @@ void open_router(int port) {
         say("[netplay] no router mapping (--netplay-no-portmap): UDP port %d must be forwarded to this PC (%s) by hand\n",
             port, lan.empty() ? "its address on your network" : lan.c_str());
         give_code(std::string(), (uint16_t)port);
-        if (!lan.empty()) say("[netplay] on the same network as this PC, player 2 joins %s:%d instead\n", lan.c_str(), port);
+        give_lan_code(lan, port);
         return;
     }
     say("[netplay] asking the router to forward UDP port %d to this PC (UPnP, then NAT-PMP)\n", port);
@@ -1443,8 +1776,7 @@ void open_router(int port) {
             r.method.c_str(), r.external_port, local.c_str());
     }
     give_code(r.mapped ? r.external_ip : std::string(), r.mapped ? r.external_port : (uint16_t)port);
-    if (!local.empty())
-        say("[netplay] on the same network as this PC, player 2 joins %s:%d instead\n", local.c_str(), port);
+    give_lan_code(local, port);
 }
 
 bool read_whole(const std::string& path, std::vector<uint8_t>& out) {
@@ -1584,29 +1916,52 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
                 g_host_settings.size(), kMaxText);
             return false;
         }
+        // The session's secret ("the secret" above): on the network always, and a new one each time.
+        Addr bound;
+        std::string why;
+        const std::string bind_text = g_bind.empty() ? "127.0.0.1" : g_bind.find(':') != std::string::npos ? "[" + g_bind + "]" : g_bind;
+        if (!g_bind.empty()) resolve(bind_text + ":1", bound, why);
+        const bool reachable = g_bind.empty() ? g_online : !addr_is_loopback(bound);
+        if (!g_key.empty()) {
+            if (reachable) {
+                say("[netplay] --netplay-key=<key> is for a test on this PC: on the network each session has a new key\n");
+                return false;
+            }
+            if (!read_key(g_key, g_secret, why)) { say("--netplay-key: %s\n", why.c_str()); return false; }
+        } else if (reachable || g_key_wanted) {
+            g_secret = new_secret();
+        }
+        netplay_auth::random_bytes(g_salt.data(), g_salt.size());
+        netplay_auth::random_bytes(g_cookie_key.data(), g_cookie_key.size());
+        g_key_k = key_from_secret(g_secret, g_salt);
         make_socket(g_port, g_online && g_bind.empty() ? AF_INET6 : AF_INET);
         if (g_online && g_bind.empty()) open_router(g_port);
+        else if (!g_secret.empty()) say("[netplay] player 2 joins with --netplay-join=%s\n", join_text(bind_text, (unsigned)g_port).c_str());
         deadline = Clock::now() + std::chrono::seconds(timeout_s);  // the wait for player 2 starts now
         g_net_run = true;
         std::thread(net_thread).detach();
         say("[netplay] hosting on UDP port %d (build %s, %s); waiting for player 2\n", g_port, GCN_BUILD_ID, GCN_BUILD_LABEL);
         {
             std::unique_lock<std::mutex> lk(g_m);
-            if (!g_cv.wait_until(lk, deadline, [] { return g_ready; })) {
+            if (!g_cv.wait_until(lk, deadline, [] { return g_ready || !g_closed.empty(); })) {
                 say("[netplay] nobody joined in %d s\n", timeout_s);
                 return false;
             }
+            if (!g_ready) { say("[netplay] the session is closed: %s\n", g_closed.c_str()); return false; }
         }
         if (!host_measure_and_start(deadline + std::chrono::seconds(10))) return false;
     } else {
         std::string why;
         if (looks_like_code(g_join)) {
             std::string hostport;
-            if (!read_code(g_join, hostport, why)) { say("--netplay-join=%s: %s\n", g_join.c_str(), why.c_str()); return false; }
-            say("[netplay] code %s: the host is at %s\n", g_join.c_str(), hostport.c_str());
+            if (!read_code(g_join, hostport, g_secret, why)) { say("--netplay-join: %s\n", why.c_str()); return false; }
+            say("[netplay] the code says the host is at %s\n", hostport.c_str());
             g_join = hostport;
             // A code is an address on the internet; one that is this PC (a test) stays on loopback.
             if (hostport.rfind("127.", 0) != 0) g_online = true;
+        } else if (const size_t slash = g_join.find('/'); slash != std::string::npos) {
+            if (!read_key(g_join.substr(slash + 1), g_secret, why)) { say("--netplay-join: %s\n", why.c_str()); return false; }
+            g_join.resize(slash);
         }
         if (!local_only_ok()) return false;
         if (!resolve(g_join, g_peer, why)) { say("--netplay-join=%s: %s\n", g_join.c_str(), why.c_str()); return false; }
@@ -1628,21 +1983,69 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
         g_net_run = true;
         std::thread(net_thread).detach();
         say("[netplay] joining %s (%s)\n", g_join.c_str(), addr_text(g_peer).c_str());
-        Writer hello(HELLO);
-        hello.u32(kProtocol);
-        hello.str(GCN_BUILD_ID);
-        hello.str(GCN_BUILD_LABEL);
-        hello.str(GCN_BUILD_TOOLCHAIN);
-        hello.u64(g_disc_digest);
-        hello.str(checks_text());
-        while (hello.n < kHelloBytes) hello.u8(0);  // padded: see kHelloBytes
+        netplay_auth::random_bytes(g_nonce_joiner.data(), g_nonce_joiner.size());
+        std::vector<uint8_t> hello, proof;
+        {
+            Writer w(HELLO);
+            w.u32(kProtocol);
+            w.bytes(g_nonce_joiner.data(), g_nonce_joiner.size());
+            hello.assign(w.buf, w.buf + w.n);
+            hello.resize(kHelloBytes, 0);  // padded: see kHelloBytes
+        }
+        // What this side sends until the welcome: the hello, and once the challenge is there the
+        // proof. g_m held; it is let go for the key's rounds and for the sending. False with a
+        // reason when this side cannot go on.
+        Clock::time_point proof_since{};
+        auto knock = [&](std::unique_lock<std::mutex>& lk, std::string& stop_why) {
+            // A proof that gets no answer: its cookie may be too old.
+            if (g_challenged && !proof.empty() && Clock::now() - proof_since > std::chrono::seconds(kJoinQuietS)) {
+                g_challenged = false;
+                proof.clear();
+            }
+            if (g_challenged && proof.empty()) {
+                if (g_challenge_wants_code && g_secret.empty()) {
+                    stop_why = "this host takes only a player with its join code. Ask the host for the code (or, for an "
+                               "address, the key: <address>:<port>/<key>)";
+                    return false;
+                }
+                if (!g_challenge_wants_code && !g_secret.empty()) {
+                    stop_why = "the host at this address did not ask for your code, so it is not the host the code is from";
+                    return false;
+                }
+                const Nonce salt = g_salt;
+                const Tag cookie = g_cookie;
+                if (!g_key_ready) {  // until then on_packet takes no welcome
+                    lk.unlock();
+                    const netplay_auth::Hash k = key_from_secret(g_secret, salt);
+                    lk.lock();
+                    g_key_k = k;
+                    g_key_ready = true;
+                }
+                proof = make_proof(cookie);
+                if (proof.empty()) {
+                    stop_why = "what both players must share (the names of the mods, above all) is too long to send. Use fewer mods";
+                    return false;
+                }
+                proof_since = Clock::now();
+            }
+            const std::vector<uint8_t> out = proof.empty() ? hello : proof;
+            lk.unlock();
+            {
+                std::lock_guard<std::mutex> sl(g_send_m);
+                send_bytes(out);
+            }
+            lk.lock();
+            return true;
+        };
         std::unique_lock<std::mutex> lk(g_m);
         while (!g_welcomed && g_reject.empty()) {
-            if (Clock::now() > deadline) { say("[netplay] no answer from %s in %d s\n", g_join.c_str(), timeout_s); return false; }
-            lk.unlock();
-            send(hello);
-            lk.lock();
-            g_cv.wait_for(lk, std::chrono::milliseconds(100));
+            if (Clock::now() > deadline) {
+                if (g_challenged) say("[netplay] the host at %s answers, but did not let this player in in %d s (it may have a player already)\n", g_join.c_str(), timeout_s);
+                else say("[netplay] no answer from %s in %d s\n", g_join.c_str(), timeout_s);
+                return false;
+            }
+            if (!knock(lk, why)) { say("[netplay] %s\n", why.c_str()); return false; }
+            g_cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return g_welcomed || !g_reject.empty() || (g_challenged && proof.empty()); });
         }
         if (!g_reject.empty()) {
             say("[netplay] the host refused: %s\n", g_reject.c_str());
@@ -1671,15 +2074,15 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
             if (g_welcomed && !was_welcomed) { last_progress = now; last_got = 0; }
             was_welcomed = g_welcomed;
             if (!g_welcomed) {
-                lk.unlock();
-                send(hello);
-                lk.lock();
+                if (!knock(lk, why)) { say("[netplay] %s\n", why.c_str()); return false; }
             } else {
                 if (g_card_got != last_got) { last_got = g_card_got; last_progress = now; }
                 if (now - last_progress > std::chrono::seconds(kJoinQuietS + 1)) {
                     say("[netplay] the memory card stopped coming; saying hello to the host again\n");
                     g_welcomed = false;
                     was_welcomed = false;
+                    g_challenged = false;
+                    proof.clear();
                     continue;
                 }
                 Writer ack(CARD_ACK);
@@ -1736,14 +2139,20 @@ int fuzz() {
     // Valid packets of every type, to mutate.
     std::vector<std::vector<uint8_t>> templates;
     auto keep = [&](const Writer& w) { templates.emplace_back(w.buf, w.buf + w.n); };
+    netplay_auth::random_bytes(g_cookie_key.data(), g_cookie_key.size());
+    g_key_k = key_from_secret(g_secret, g_salt);
+    g_key_ready = true;
     {
-        Writer w(HELLO); w.u32(kProtocol); w.str(GCN_BUILD_ID); w.str("label"); w.str(GCN_BUILD_TOOLCHAIN); w.u64(g_disc_digest); w.str(checks_text());
-        while (w.n < kHelloBytes) w.u8(0);
+        Writer w(HELLO); w.u32(kProtocol); w.bytes(g_nonce_joiner.data(), kNonce);
+        while (w.n < sizeof w.buf) w.u8(0);
         keep(w);
+        templates.back().resize(kHelloBytes, 0);
     }
-    { Writer w(REJECT); w.str("no\x1b[31m red"); keep(w); }
+    templates.push_back(make_proof(cookie_for(peer, g_nonce_joiner, cookie_time())));
+    { Writer w(CHALLENGE); w.bytes(g_nonce_joiner.data(), kNonce); w.bytes(g_salt.data(), kNonce); w.bytes(g_salt.data(), kTag); w.u8(1); keep(w); }
+    { Writer w(REJECT); w.bytes(g_nonce_joiner.data(), kNonce); w.str("no\x1b[31m red"); keep(w); }
     {
-        Writer w(WELCOME); w.u32(kProtocol); w.u64(1700000000); w.u32(kCardBytes); w.u64(0); w.str("a.b=1\nc=2\n"); w.str("x"); w.str("y"); keep(w);
+        Writer w(WELCOME); w.bytes(g_nonce_host.data(), kNonce); w.u64(1700000000); w.u32(kCardBytes); w.u64(0); w.str("a.b=1\nc=2\n"); w.str("x"); w.str("y"); keep(w);
     }
     { Writer w(CARD); w.u32(0); w.u16(kCardChunk); std::vector<uint8_t> z(kCardChunk, 0x5A); w.bytes(z.data(), z.size()); keep(w); }
     { Writer w(CARD_ACK); w.u32(kCardChunk * 3); w.u8(0); keep(w); }
@@ -1770,6 +2179,13 @@ int fuzz() {
         g_have_peer = !host || stage > 0;
         g_peer = peer;
         g_reject.clear();
+        g_nonce_joiner = Nonce{};
+        g_challenged = host || stage >= 1 || rnd(2);
+        g_keyed = false;
+        if (stage >= 1) make_session_keys();
+        for (Wrong& x : g_wrong) x = Wrong{};
+        g_wrong_in_all = 0;
+        g_closed.clear();
         g_welcomed = stage >= 1;
         g_welcome_pkt.clear();
         if (host && stage >= 1) g_welcome_pkt.assign(8, 0);
@@ -1820,6 +2236,28 @@ int fuzz() {
         return bad == nullptr;
     };
 
+    // What the other player can send: the right tag on whatever is in the packet. One in eight
+    // goes without, as a stranger's.
+    auto seal = [&](std::vector<uint8_t>& v) {
+        if (v.size() < 5 || rnd(8) == 0) return;
+        if (v[4] == PROOF) {
+            v.resize(kHelloBytes, 0);
+            const Tag t = tag_of(netplay_auth::Hmac(derive(g_key_k, "netplay proof")), v.data(), kHelloBytes - kTag);
+            memcpy(v.data() + kHelloBytes - kTag, t.data(), kTag);
+        } else if (v[4] == HELLO) {
+            v.resize(kHelloBytes, 0);
+        } else if (is_sealed(v[4])) {
+            netplay_auth::Hmac key = g_rx;
+            if (v[4] == WELCOME && !g_host && !g_welcomed && v.size() >= 5 + kNonce) {
+                Nonce nh;
+                memcpy(nh.data(), v.data() + 5, kNonce);
+                key = netplay_auth::Hmac(derive(derive(g_key_k, "netplay session", &g_nonce_joiner, &nh), "from the host"));
+            }
+            const Tag t = tag_of(key, v.data(), v.size());
+            v.insert(v.end(), t.begin(), t.end());
+        }
+    };
+
     uint64_t stops = 0, done = 0;
     std::vector<uint8_t> pkt;
     for (; done < g_fuzz_packets;) {
@@ -1830,7 +2268,7 @@ int fuzz() {
             if (kind == 0) {  // random bytes, sometimes behind the magic
                 pkt.resize(rnd(1600));
                 for (auto& b : pkt) b = (uint8_t)rng();
-                if (pkt.size() >= 5 && rnd(2)) { const uint32_t m = kMagic; memcpy(pkt.data(), &m, 4); pkt[4] = (uint8_t)(1 + rnd(15)); }
+                if (pkt.size() >= 5 && rnd(2)) { const uint32_t m = kMagic; memcpy(pkt.data(), &m, 4); pkt[4] = (uint8_t)(1 + rnd(17)); }
             } else {
                 pkt = templates[rnd(templates.size())];
                 if (kind == 1) pkt.resize(rnd(pkt.size() + 1));  // truncated
@@ -1845,6 +2283,7 @@ int fuzz() {
                     for (size_t i = 0; i < more; i++) pkt.push_back((uint8_t)rng());
                 }
             }
+            seal(pkt);
             try {
                 on_packet(pkt.data(), pkt.size(), rnd(8) == 0 ? stranger : peer);
             } catch (const FuzzStop&) {
@@ -1865,26 +2304,38 @@ int fuzz() {
     return 0;
 }
 
-// --netplay-squat-test: a hello with no acknowledgement takes the host for kJoinQuietS at most,
-// and gets no more bytes back than it sent; then the real joiner joins and gets the card,
-// again from the start after a damaged one. On on_packet and handshake_timers, with what
-// would be sent collected (g_sink): no socket is opened.
+// --netplay-squat-test: what a stranger can do to a waiting host, on on_packet and
+// handshake_timers with what would be sent collected (g_sink); no socket is opened. A hello holds
+// nothing and gets less back than it sent; a proof counts only with a cookie of its own address;
+// a wrong code gets a refusal that says nothing about the host, and a few of them a pause; too
+// many in all close the session. Then the real joiner joins and gets the card, again from the
+// start after a damaged one, and packets with a forged address change nothing.
 int squat_test() {
     g_fuzz = g_quiet = true;
     std::vector<Sent> sink;
     g_sink = &sink;
-    auto addr = [](uint16_t port) {
+    auto addr = [](uint32_t ip, uint16_t port) {
         Addr a;
         auto& s4 = (sockaddr_in&)a.ss;
         s4.sin_family = AF_INET;
         s4.sin_port = htons(port);
-        s4.sin_addr.s_addr = htonl(0x7F000001);
+        s4.sin_addr.s_addr = htonl(ip);
         a.len = sizeof s4;
         return a;
     };
-    const Addr squatter = addr(7001), joiner = addr(7002);
-    g_host = true;
-    g_have_peer = false;
+    const Addr squatter = addr(0x7F000002, 7001), joiner = addr(0x7F000003, 7002);
+    auto host_state = [&] {
+        g_host = true;
+        g_have_peer = g_welcomed = g_ready = g_keyed = g_card_acked = false;
+        g_welcome_pkt.clear();
+        g_card_got = 0;
+        g_card_attempt = 0;
+        for (Wrong& x : g_wrong) x = Wrong{};
+        for (Ban& b : g_bans) b = Ban{};
+        g_wrong_in_all = 0;
+        g_closed.clear();
+    };
+    host_state();
     g_card.assign(kCardBytes, 0x5A);
     g_card_size = kCardBytes;
     {
@@ -1893,11 +2344,12 @@ int squat_test() {
         g_card_digest = d.done();
     }
     g_epoch = 1700000000;
-    Writer hello(HELLO);
-    hello.u32(kProtocol); hello.str(GCN_BUILD_ID); hello.str(GCN_BUILD_LABEL); hello.str(GCN_BUILD_TOOLCHAIN);
-    hello.u64(g_disc_digest); hello.str(checks_text());
-    const size_t short_n = hello.n;
-    while (hello.n < kHelloBytes) hello.u8(0);
+    g_secret = new_secret();
+    netplay_auth::random_bytes(g_salt.data(), g_salt.size());
+    netplay_auth::random_bytes(g_cookie_key.data(), g_cookie_key.size());
+    const netplay_auth::Hash right = key_from_secret(g_secret, g_salt), wrong = key_from_secret(new_secret(), g_salt);
+    g_key_k = right;
+
     int fails = 0;
     auto expect = [&](bool ok, const char* what) {
         if (!ok) { fprintf(stderr, "[netplay squat test] FAILED: %s\n", what); fails++; }
@@ -1909,42 +2361,125 @@ int squat_test() {
         return n;
     };
     size_t from_squatter = 0;
-    auto feed = [&](const Writer& w, const Addr& a, size_t n) {
-        if (same_addr(a, squatter)) from_squatter += n;
-        on_packet(w.buf, n, a);
+    auto feed = [&](const std::vector<uint8_t>& v, const Addr& a) {
+        if (same_addr(a, squatter)) from_squatter += v.size();
+        on_packet(v.data(), v.size(), a);
     };
+    auto hello = [&](const Nonce& nonce, uint32_t proto = kProtocol) {
+        Writer w(HELLO);
+        w.u32(proto);
+        w.bytes(nonce.data(), nonce.size());
+        std::vector<uint8_t> v(w.buf, w.buf + w.n);
+        v.resize(kHelloBytes, 0);
+        return v;
+    };
+    // The cookie in the last challenge to an address.
+    auto cookie_of = [&](const Addr& a) {
+        Tag c{};
+        for (const Sent& x : sink)
+            if (same_addr(x.to, a) && x.data.size() == 5 + kNonce + kNonce + kTag + 1 && x.data[4] == CHALLENGE)
+                memcpy(c.data(), x.data.data() + 5 + 2 * kNonce, kTag);
+        return c;
+    };
+    // A proof as a joiner with this key makes it.
+    auto proof = [&](const netplay_auth::Hash& k, const Nonce& nonce, const Tag& cookie) {
+        g_nonce_joiner = nonce;
+        g_key_k = k;
+        std::vector<uint8_t> v = make_proof(cookie);
+        g_key_k = right;
+        g_nonce_joiner = Nonce{};
+        return v;
+    };
+    // The text of the last refusal to an address.
+    auto refusal = [&](const Addr& a) {
+        std::string text;
+        for (const Sent& x : sink)
+            if (same_addr(x.to, a) && x.data.size() > 5 + kNonce && x.data[4] == REJECT) {
+                Reader r(x.data.data() + 5 + kNonce, x.data.size() - 5 - kNonce);
+                text = r.str();
+            }
+        return text;
+    };
+    // The joiner's own packets, with the session's tag.
+    auto from_joiner = [&](const Writer& w, bool forged = false) {
+        std::vector<uint8_t> v(w.buf, w.buf + w.n);
+        Tag t = tag_of(g_rx, v.data(), v.size());
+        if (forged) t[0] ^= 1;
+        v.insert(v.end(), t.begin(), t.end());
+        feed(v, joiner);
+    };
+    Nonce ns, nj;
+    netplay_auth::random_bytes(ns.data(), ns.size());
+    netplay_auth::random_bytes(nj.data(), nj.size());
 
-    feed(hello, squatter, short_n);  // an unpadded hello: no answer at all
-    expect(sink.empty() && !g_have_peer, "a short hello got an answer");
-    feed(hello, squatter, hello.n);
-    expect(g_welcomed && same_addr(g_peer, squatter), "a valid hello was not welcomed");
-    expect(bytes_to(squatter, CARD) == 0, "card data went before an acknowledgement");
+    {
+        std::vector<uint8_t> short_one = hello(ns);
+        short_one.resize(kHelloBytes - 1);
+        feed(short_one, squatter);  // an unpadded hello: no answer at all
+        expect(sink.empty() && !g_have_peer, "a short hello got an answer");
+    }
+    for (int i = 0; i < 200; i++) feed(hello(ns), squatter);
+    expect(!g_have_peer && !g_welcomed, "a hello took the host");
+    expect(bytes_to(squatter, CHALLENGE) > 0 && bytes_to(squatter, CHALLENGE) == bytes_to(squatter, (Type)0), "a hello got something other than a challenge");
+    expect(bytes_to(squatter, (Type)0) * 10 <= from_squatter, "hellos got more than a tenth of their size back");
+    feed(hello(ns, kProtocol + 1), squatter);
+    expect(refusal(squatter).find("protocol") != std::string::npos, "a hello of another version was not told so");
+
+    // A forged address: the forger never sees that address's cookie, and its own does not do.
+    const size_t before_forged = sink.size();
+    feed(proof(right, nj, cookie_of(squatter)), joiner);
+    feed(proof(right, nj, Tag{}), joiner);
+    expect(sink.size() == before_forged && !g_have_peer, "a proof with a cookie of another address got an answer");
+
+    // Wrong codes. The same proof again, as a joiner sends it on a slow line, is one try.
+    for (int i = 0; i < 20; i++) feed(proof(wrong, ns, cookie_of(squatter)), squatter);
+    expect(g_wrong_in_all == 1, "the same wrong proof counted more than once");
+    for (int i = 1; i < kWrongPerAddress; i++) {
+        netplay_auth::Hash other = wrong;
+        other[0] ^= (uint8_t)i;
+        feed(proof(other, ns, cookie_of(squatter)), squatter);
+        expect(!g_have_peer && !g_welcomed, "a wrong code was let in");
+        expect(refusal(squatter).find("code") != std::string::npos && refusal(squatter).find(GCN_BUILD_ID) == std::string::npos,
+               "a wrong code was not refused, or was told about the host's build");
+    }
+    feed(proof(right, ns, cookie_of(squatter)), squatter);
+    expect(!g_have_peer && refusal(squatter).find("too many") != std::string::npos, "an address with too many wrong codes could try again at once");
+    for (Wrong& x : g_wrong) x.until = Clock::time_point{};  // as if the pause were over
+    feed(proof(wrong, ns, cookie_of(squatter)), squatter);
+    expect(refusal(squatter).find("too many") == std::string::npos, "the pause after wrong codes did not end");
+    expect(bytes_to(squatter, (Type)0) <= from_squatter, "the host sent the stranger more than it got");
+
+    // The real joiner, through the same port as ever.
+    feed(hello(nj), joiner);
+    const std::vector<uint8_t> good = proof(right, nj, cookie_of(joiner));
+    feed(good, joiner);
+    expect(g_welcomed && g_have_peer && same_addr(g_peer, joiner), "the real joiner was not welcomed");
+    expect(bytes_to(joiner, CARD) == 0, "card data went before an acknowledgement");
     for (int i = 0; i < 20; i++) {
         g_welcome_resent = Clock::time_point{};  // as if 100 ms had passed between them
-        feed(hello, squatter, hello.n);
+        feed(good, joiner);
     }
-    expect(bytes_to(squatter, CARD) == 0, "card data went for repeated hellos");
-    expect(bytes_to(squatter, (Type)0) <= from_squatter, "the host sent the forged address more than it got");
-    feed(hello, joiner, hello.n);
-    expect(bytes_to(joiner, (Type)0) == 0, "a second player was answered while the first held the host");
+    expect(bytes_to(joiner, CARD) == 0, "card data went for repeated proofs");
+    const size_t to_squatter = bytes_to(squatter, WELCOME);
+    feed(proof(right, ns, cookie_of(squatter)), squatter);
+    expect(same_addr(g_peer, joiner) && bytes_to(squatter, WELCOME) == to_squatter, "a second player was answered while the first held the host");
+    // It says nothing for a while: dropped, and its address waits.
     {
         std::lock_guard<std::mutex> lk(g_m);
         handshake_timers(Clock::now() + std::chrono::seconds(kJoinQuietS) + std::chrono::milliseconds(100));
     }
     expect(!g_have_peer && !g_welcomed, "a joiner with no acknowledgement was not dropped");
-    feed(hello, squatter, hello.n);
+    feed(good, joiner);
     expect(!g_have_peer, "a dropped address took the host again at once");
-    expect(bytes_to(squatter, (Type)0) <= from_squatter, "the host sent the forged address more than it got");
-
-    // The real joiner.
-    feed(hello, joiner, hello.n);
+    for (Ban& b : g_bans) b = Ban{};
+    feed(good, joiner);
     expect(g_welcomed && same_addr(g_peer, joiner), "the real joiner was not welcomed after the drop");
-    expect(bytes_to(joiner, CARD) == 0, "card data went before the joiner's acknowledgement");
-    auto ack = [&](uint32_t got, uint8_t attempt) {
+
+    auto ack = [&](uint32_t got, uint8_t attempt, bool forged = false) {
         Writer w(CARD_ACK);
         w.u32(got);
         w.u8(attempt);
-        feed(w, joiner, w.n);
+        from_joiner(w, forged);
     };
     // The joiner takes every chunk in order and acknowledges, as on_packet's CARD case does.
     auto take_card = [&](uint8_t attempt) {
@@ -1963,8 +2498,12 @@ int squat_test() {
         }
         return have;
     };
+    ack(0, 0, true);
+    from_joiner(Writer(READY), true);
+    from_joiner(Writer(BYE), true);  // a stop would throw
+    expect(!g_card_acked && !g_ready && bytes_to(joiner, CARD) == 0, "a packet with a wrong tag was taken");
     ack(0, 0);
-    expect(bytes_to(joiner, CARD) > 0 && bytes_to(joiner, CARD) <= (kCardChunk + 16) * kCardWindow,
+    expect(bytes_to(joiner, CARD) > 0 && bytes_to(joiner, CARD) <= (kCardChunk + 16 + kTag) * kCardWindow,
            "the first acknowledgement did not bring one window of the card");
     expect(take_card(0) == kCardBytes, "the card did not arrive");
     // It arrived damaged: the next attempt starts from 0.
@@ -1980,14 +2519,76 @@ int squat_test() {
     }
     expect(from_zero, "the card did not start again from 0 after a damaged one");
     expect(take_card(1) == kCardBytes, "the card did not arrive the second time");
-    {
-        Writer w(READY);
-        feed(w, joiner, w.n);
-    }
+    from_joiner(Writer(READY));
     expect(g_ready, "the joiner's READY was not taken");
-    expect(bytes_to(squatter, (Type)0) <= from_squatter, "the host sent the forged address more than it got");
-    fprintf(stderr, "[netplay squat test] %s: the forged hellos got %zu bytes for %zu sent, the real joiner %zu bytes of card\n",
-            fails ? "FAILED" : "passed", bytes_to(squatter, (Type)0), from_squatter, bytes_to(joiner, CARD));
+    const size_t card = bytes_to(joiner, CARD), to_stranger = bytes_to(squatter, (Type)0);
+    expect(to_stranger > 0 && to_stranger <= from_squatter, "the host sent the stranger more than it got, or nothing");
+
+    // Guesses from many addresses: the session closes.
+    host_state();
+    sink.clear();
+    for (int i = 0; i < kWrongInAll + 50 && g_closed.empty(); i++) {
+        const Addr a = addr(0x0A000000u + (uint32_t)i, 9000);
+        sink.clear();
+        feed(hello(ns), a);
+        feed(proof(wrong, ns, cookie_of(a)), a);
+    }
+    expect(!g_closed.empty() && g_wrong_in_all == kWrongInAll, "the session did not close after too many wrong codes");
+    feed(hello(nj), joiner);
+    feed(proof(right, nj, cookie_of(joiner)), joiner);
+    expect(!g_have_peer, "a closed session took a player");
+
+    // The joiner's side: somebody without the secret plays the host. A welcome counts only once K is
+    // made from the secret, and a new salt needs a new K.
+    {
+        g_host = false;
+        g_have_peer = true;
+        g_peer = squatter;
+        g_nonce_joiner = nj;
+        g_salt = Nonce{};
+        const netplay_auth::Hash zero{};
+        auto challenge = [&](const Nonce& salt) {
+            g_challenged = g_welcomed = g_keyed = false;
+            Writer w(CHALLENGE);
+            w.bytes(nj.data(), nj.size());
+            w.bytes(salt.data(), salt.size());
+            w.bytes(Tag{}.data(), kTag);
+            w.u8(1);
+            feed(std::vector<uint8_t>(w.buf, w.buf + w.n), squatter);
+        };
+        auto welcome = [&](const netplay_auth::Hash& k) {
+            Writer w(WELCOME);
+            w.bytes(ns.data(), ns.size());
+            w.u64(0);
+            const netplay_auth::Hash s = derive(k, "netplay session", &nj, &ns);
+            const Tag t = tag_of(netplay_auth::Hmac(derive(s, "from the host")), w.buf, w.n);
+            std::vector<uint8_t> v(w.buf, w.buf + w.n);
+            v.insert(v.end(), t.begin(), t.end());
+            const uint64_t bad = g_received;
+            feed(v, squatter);
+            return g_received != bad;  // its tag was taken
+        };
+        for (const Nonce& salt : {Nonce{}, ns}) {
+            g_key_k = zero;
+            g_key_ready = false;
+            challenge(salt);
+            expect(g_challenged && !g_key_ready, "a challenge made a key");
+            expect(!welcome(zero), "a welcome was taken before the key was made");
+        }
+        g_key_k = key_from_secret(g_secret, g_salt);
+        g_key_ready = true;
+        expect(!welcome(zero), "a welcome without the secret was taken");
+        const netplay_auth::Hash k = g_key_k;
+        expect(welcome(k), "a welcome with the secret was not taken");
+        challenge(ns);
+        expect(g_key_ready, "the same salt made the key old");
+        challenge(nj);
+        expect(!g_key_ready && !welcome(k), "a new salt kept the old key");
+    }
+
+    expect(netplay_auth::self_test(), "the cryptography's test vectors");
+    fprintf(stderr, "[netplay squat test] %s: %zu bytes from a stranger got %zu back, the real joiner %zu bytes of card\n",
+            fails ? "FAILED" : "passed", from_squatter, to_stranger, card);
     g_sink = nullptr;
     return fails ? 1 : 0;
 }
@@ -2017,6 +2618,8 @@ bool parse_arg(const char* a) {
     if (!strncmp(a, "--netplay-bind=", 15)) { g_bind = a + 15; return true; }
     if (!strcmp(a, "--netplay-online")) { g_online = true; return true; }
     if (!strncmp(a, "--netplay-public=", 17)) { g_public = a + 17; return true; }
+    if (!strcmp(a, "--netplay-key")) { g_key_wanted = true; return true; }
+    if (!strncmp(a, "--netplay-key=", 14)) { g_key = a + 14; return true; }
     if (!strcmp(a, "--netplay-code-test")) { g_code_test = true; return true; }
     if (!strcmp(a, "--netplay-no-portmap")) { g_portmap = false; return true; }
     if (!strncmp(a, "--netplay-pad=", 14)) { g_local_port = std::clamp(atoi(a + 14), 1, 4) - 1; return true; }
@@ -2047,60 +2650,68 @@ const std::string& host_settings() { return g_host_settings; }
 
 void add_check(const char* name, std::string (*value)()) { checks().push_back({name, value}); }
 
-// --netplay-code-test: codes go there and back, and every one-character typo and every swap
-// of two neighbours is refused.
+// --netplay-code-test: codes and keys go there and back, and every one-character typo and every
+// swap of two neighbours is refused.
 int code_test() {
     uint32_t seed = 12345, fails = 0, checked = 0;
-    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return seed; };
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
     const uint32_t fixed[] = {0x00000000u, 0xFFFFFFFFu, 0xCB007105u, 0x7F000001u};
-    for (int i = 0; i < 20000; i++) {
+    constexpr int kCodes = 3000;
+    std::string hp, why;
+    Digits got;
+    // Every typo and swap of a text must be refused.
+    auto damage = [&](const std::string& text, size_t from, auto&& read) {
+        for (size_t k = from; k < text.size(); k++) {
+            if (text[k] == '-') continue;
+            std::string bad = text;
+            for (const char* d = kCodeDigits; *d; d++) {
+                if (*d == text[k]) continue;
+                bad[k] = *d;
+                checked++;
+                if (read(bad)) { fprintf(stderr, "[netplay code test] the typo %s of %s was taken\n", bad.c_str(), text.c_str()); fails++; }
+            }
+            size_t next = k + 1;
+            if (next < text.size() && text[next] == '-') next++;
+            if (next < text.size() && text[next] != text[k]) {
+                bad = text;
+                std::swap(bad[k], bad[next]);
+                checked++;
+                if (read(bad)) { fprintf(stderr, "[netplay code test] the swap %s of %s was taken\n", bad.c_str(), text.c_str()); fails++; }
+            }
+        }
+    };
+    const size_t prefix = strlen(GCN_NETPLAY_CODE_PREFIX);
+    for (int i = 0; i < kCodes; i++) {
         in_addr a{};
-        const uint32_t ip = i < 4 ? fixed[i] : rnd();
+        const uint32_t ip = i < 4 ? fixed[i] : rnd() << 16 ^ rnd();
         a.s_addr = htonl(ip);
         const uint16_t port = (i & 1) ? kCodePort : (uint16_t)(1 + rnd() % 65535);
-        const std::string code = make_code(a, port);
-        std::string hp, why;
+        const Digits secret = new_secret();
+        const std::string code = make_code(a, port, secret), key = make_key(secret);
         char want[32];
         snprintf(want, sizeof want, "%u.%u.%u.%u:%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255, port);
         std::string lower = code;
         for (char& ch : lower) ch = (char)tolower((unsigned char)ch);
-        if (!read_code(code, hp, why) || hp != want || !read_code(lower, hp, why) || hp != want ||
-            !read_code(code.substr(strlen(GCN_NETPLAY_CODE_PREFIX)), hp, why) || hp != want) {
-            fprintf(stderr, "[netplay code test] %s did not read back as %s\n", code.c_str(), want);
-            fails++;
-            continue;
-        }
-        const size_t from = strlen(GCN_NETPLAY_CODE_PREFIX);
-        for (size_t k = from; k < code.size(); k++) {
-            if (code[k] == '-') continue;
-            for (const char* d = kCodeDigits; *d; d++) {
-                if (*d == code[k]) continue;
-                std::string typo = code;
-                typo[k] = *d;
-                checked++;
-                if (read_code(typo, hp, why)) { fprintf(stderr, "[netplay code test] typo %s read as %s\n", typo.c_str(), hp.c_str()); fails++; }
+        for (const std::string& t : {code, lower, code.substr(prefix)})
+            if (!read_code(t, hp, got, why) || hp != want || got != secret) {
+                fprintf(stderr, "[netplay code test] %s did not read back as %s\n", t.c_str(), want);
+                fails++;
             }
-            size_t next = k + 1;
-            if (next < code.size() && code[next] == '-') next++;
-            if (next < code.size() && code[next] != code[k]) {
-                std::string swap = code;
-                std::swap(swap[k], swap[next]);
-                checked++;
-                if (read_code(swap, hp, why)) { fprintf(stderr, "[netplay code test] swap %s read as %s\n", swap.c_str(), hp.c_str()); fails++; }
-            }
-        }
+        if (!read_key(key, got, why) || got != secret) { fprintf(stderr, "[netplay code test] the key %s did not read back\n", key.c_str()); fails++; }
+        damage(code, prefix, [&](const std::string& t) { return read_code(t, hp, got, why); });
+        damage(key, 0, [&](const std::string& t) { return read_key(t, got, why); });
     }
-    std::string hp, why;
-    for (const char* bad : {"GC-0BCD-EFGH", "GC-ABCD-EFG", "GC-ABCD-EFGH-JKMN", "", "?"}) {
+    for (const char* bad : {"GC-0BCD-EFGH-JKMN-PQRS", "GC-ABCD-EFGH", "GC-ABCD-EFGH-JKM", "GC-ABCD-EFGH-JKMN-PQRS-TUVW-X", "", "?"}) {
         checked++;
-        if (read_code(bad, hp, why)) { fprintf(stderr, "[netplay code test] %s was taken\n", bad); fails++; }
+        if (read_code(bad, hp, got, why)) { fprintf(stderr, "[netplay code test] %s was taken\n", bad); fails++; }
     }
     in_addr ex{};
     inet_pton(AF_INET, "203.0.113.5", &ex);
     fprintf(stderr, "[netplay code test] e.g. 203.0.113.5:%u is %s, port 7001 %s\n", kCodePort,
-            make_code(ex, kCodePort).c_str(), make_code(ex, 7001).c_str());
-    fprintf(stderr, "[netplay code test] %s: 20000 codes, %u typos and bad codes, %u taken\n",
-            fails ? "FAILED" : "passed", checked, fails);
+            make_code(ex, kCodePort, new_secret()).c_str(), make_code(ex, 7001, new_secret()).c_str());
+    fprintf(stderr, "[netplay code test] a key, for a test with --netplay-key=<key>: %s\n", make_key(new_secret()).c_str());
+    fprintf(stderr, "[netplay code test] %s: %d codes, %u typos and bad codes, %u failures\n",
+            fails ? "FAILED" : "passed", kCodes, checked, fails);
     return fails ? 1 : 0;
 }
 
@@ -2352,8 +2963,7 @@ void frame_end(uint32_t frame) {
 
 void shutdown() {
     if (!g_net_run) return;
-    Writer w(BYE);
-    for (int i = 0; i < 3; i++) raw_send(w.buf, w.n);
+    send_now(Writer(BYE), 3);
     if (g_active) say_summary();
     g_active = false;
     release_router();
