@@ -36,16 +36,25 @@ static void wrapped(const ImVec4& c, const std::string& s) {
     ImGui::PopStyleColor();
 }
 
+// The game's own word on online play (netplay::set_notice), first on the page and on each screen.
+static void draw_notice() {
+    if (!netplay::notice()) return;
+    wrapped(kNote, netplay::notice());
+    ImGui::Spacing();
+}
+
 // GCN_NETPLAY_PRESS: whether the test presses this button.
 static bool pressed(const char* name) {
     static const std::string want = getenv("GCN_NETPLAY_PRESS") ? getenv("GCN_NETPLAY_PRESS") : "";
     static bool done = false;
     if (done || want != name) return false;
-    // Once: not in the program that this one starts.
+    // Once: not in the program that this one starts. Nor does the menu open there (GCN_MENU_OPEN),
+    // which would pause the match.
+    for (const char* v : {"GCN_NETPLAY_PRESS", "GCN_MENU_OPEN"})
 #ifdef _WIN32
-    _putenv_s("GCN_NETPLAY_PRESS", "");
+        _putenv_s(v, "");
 #else
-    unsetenv("GCN_NETPLAY_PRESS");
+        unsetenv(v);
 #endif
     return done = true;
 }
@@ -92,6 +101,7 @@ static void draw_page() {
             menu::ask("Leave the match? It ends for both players.", [] { restart(Choice::Alone); });
         return;
     }
+    draw_notice();
     ImGui::TextWrapped("Versus with one friend over the internet. One of you hosts and sends the other a code. "
                        "Both need exactly the same version of this program and the same disc.");
     ImGui::Spacing();
@@ -216,6 +226,7 @@ static void draw_check(const netplay::Status& st) {
 Choice draw_connect() {
     const netplay::Status st = netplay::status();
     begin(st.host ? "Host a match###online" : "Join a match###online");
+    draw_notice();
     Choice c = Choice::None;
     static uint32_t copied_invite, copied_code, copied_lan;
     using Step = netplay::Step;
@@ -281,6 +292,7 @@ Choice draw_connect() {
 Choice draw_end() {
     const netplay::End e = netplay::ended();
     begin("Online match###online");
+    draw_notice();
     wrapped(e.bad ? kBad : kGood, e.text);
     if (!e.advice.empty()) ImGui::TextWrapped("%s", e.advice.c_str());
     draw_record();

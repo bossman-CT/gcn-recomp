@@ -842,7 +842,8 @@ void write_record(const std::string& how, bool played) {
     std::lock_guard<std::mutex> lk(m);
     if (done) return;
     done = how != kUnfinished;
-    std::string s = "Player " + std::to_string(player() + 1) + (g_host ? " (host)\n" : " (joined)\n");
+    std::string s = std::string("Version: ") + version_label() + "\n";
+    s += "Player " + std::to_string(player() + 1) + (g_host ? " (host)\n" : " (joined)\n");
     char b[256];
     const char* chosen = !g_host ? "chosen by the host" : g_delay_given ? "set by hand" : "chosen from the ping";
     if (played) {
@@ -2957,9 +2958,13 @@ static const char *g_invite_version, *g_invite_where, *g_invite_needs;
 void set_invite(const char* version, const char* where, const char* needs) {
     g_invite_version = version, g_invite_where = where, g_invite_needs = needs;
 }
+static const char* g_notice;
+void set_notice(const char* text) { g_notice = text; }
+const char* notice() { return g_notice && *g_notice ? g_notice : nullptr; }
+const char* version_label() { return g_invite_version ? g_invite_version : GCN_BUILD_LABEL; }
 std::string invite_text(const std::string& code) {
     std::string s = "Play " GCN_GAME_TITLE " online with me.\n\n1. Get exactly this version: ";
-    s += g_invite_version ? g_invite_version : GCN_BUILD_LABEL;
+    s += version_label();
     if (g_invite_where) s += std::string("\n   From: ") + g_invite_where;
     s += "\n";
     if (g_invite_needs) s += std::string("   ") + g_invite_needs + "\n";

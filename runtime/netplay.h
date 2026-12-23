@@ -87,8 +87,8 @@
 // A host on the network takes only a player with the secret, and keeps nothing for a hello: a
 // stranger can neither hold it nor learn from it more than that it is there. Hellos and proofs
 // are padded to kHelloBytes, a shorter one gets no answer, and no answer is larger, so a forged
-// sender address gains nothing. Five wrong codes from one address make it wait for a minute;
-// a hundred thousand in all close the session. From the welcome on, every packet ends in a tag under a
+// sender address gains nothing. Five wrong codes from one address make it wait for a minute,
+// and no number of wrong codes closes the session. From the welcome on, every packet ends in a tag under a
 // key that only the two sides have. The packets are not encrypted: who can listen on the way can
 // read the inputs and the settings. A joiner that does not answer the welcome for 3 s is dropped,
 // its address ignored for 10 s, and the host waits for player 2 again. The 20 s peer-gone timeout
@@ -224,6 +224,12 @@ std::string find_code(const std::string& text);
 // the run. And the invite itself, the text the host sends with the code in it.
 void set_invite(const char* version, const char* where, const char* needs);
 std::string invite_text(const std::string& code);
+// The version that the invite and the record of a session name.
+const char* version_label();
+// A text for the top of the Online page and of the session's screens, for example that online play
+// is a test. From a game's static initializer; it lives for the run. Null or empty: none.
+void set_notice(const char* text);
+const char* notice();
 
 // How far connect() is. Any thread.
 enum class Step { Idle, Preparing, Router, Waiting, Joining, Measuring, Loading, Playing, Failed };
