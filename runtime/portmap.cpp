@@ -51,7 +51,16 @@ void net_start() {
 // A socket closed when it goes out of scope.
 struct Sock {
     sock_t s = kNoSock;
-    explicit Sock(int type) { net_start(); s = socket(AF_INET, type, 0); }
+    explicit Sock(int type) {
+        net_start();
+        s = socket(AF_INET, type, 0);
+        // Not for a program this one starts.
+#ifdef _WIN32
+        if (s != kNoSock) SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+#else
+        if (s != kNoSock) fcntl(s, F_SETFD, FD_CLOEXEC);
+#endif
+    }
     ~Sock() { if (s != kNoSock) close_sock(s); }
     Sock(const Sock&) = delete;
     Sock& operator=(const Sock&) = delete;
@@ -521,17 +530,19 @@ bool try_upnp(uint16_t port, const char* description, const Gateway& gw, Result&
         r.mapped = true;
         r.method = "UPnP";
         r.external_port = port;
+        {   // At once, so remove() can take it back whenever the program ends.
+            std::lock_guard<std::mutex> lk(g_m);
+            g_method = "UPnP";
+            g_control = g.control;
+            g_service = g.service;
+            g_port = port;
+        }
         // The public address, from the router alone (its control address is on the gateway).
         if (soap(g, "GetExternalIPAddress", "", body, uerr, Clock::now() + std::chrono::seconds(3)) == 200) {
             const std::string ip = xml_value(body, "NewExternalIPAddress");
             in_addr a;
             if (parse_ipv4(ip, a)) r.external_ip = ip;
         }
-        std::lock_guard<std::mutex> lk(g_m);
-        g_method = "UPnP";
-        g_control = g.control;
-        g_service = g.service;
-        g_port = port;
         return true;
     }
     r.error = error;
@@ -630,6 +641,14 @@ bool try_natpmp(uint16_t port, const Gateway& g, Result& r, const std::string& r
     r.mapped = true;
     r.method = "NAT-PMP";
     r.external_port = mapped;
+    {
+        std::lock_guard<std::mutex> lk(g_m);
+        g_method = "NAT-PMP";
+        g_gateway = gw;
+        g_gateway_port = gw_port;
+        g_internal_port = port;
+        g_port = mapped;
+    }
     const uint8_t req[2] = {0, 0};
     uint8_t resp[12];
     // The public address, from the gateway alone (natpmp_call takes no other answer).
@@ -638,12 +657,6 @@ bool try_natpmp(uint16_t port, const Gateway& g, Result& r, const std::string& r
         memcpy(&a.s_addr, resp + 8, 4);
         r.external_ip = ipv4_text(a);
     }
-    std::lock_guard<std::mutex> lk(g_m);
-    g_method = "NAT-PMP";
-    g_gateway = gw;
-    g_gateway_port = gw_port;
-    g_internal_port = port;
-    g_port = mapped;
     return true;
 }
 

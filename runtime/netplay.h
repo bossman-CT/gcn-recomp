@@ -182,4 +182,65 @@ std::string banner(bool menu_open);
 // host, which uses its own. settings.cpp applies them at start_guest.
 const std::string& host_settings();
 
+// ---- for a frontend's own screens (netplay_screens.h) ----
+// Whether this build may play over the network (GCN_NETPLAY_ONLINE).
+bool offered();
+// A session asked for in the menu starts with the program: the menu puts the request in the
+// environment (GCN_NETPLAY_START) and starts the program again. "host" or "host:<port>",
+// "join:<code>", or "alone": no session, whatever the command line says. take_request reads and
+// removes it, after the command line. request() is what it was, to ask the same again.
+void set_request(const std::string& r);
+const std::string& request();
+void take_request();
+// Whether the frontend shows screens for this session: one from the menu, or any with
+// GCN_NETPLAY_SCREENS=1. The end of the session then does not end the program (has_ended()).
+bool screens();
+// Whether `text` can be a join code (or an address with its key), with the reason if not; and the
+// code in a longer text, such as an invite (its first word when there is none).
+bool check_code(const std::string& text, std::string& why);
+std::string find_code(const std::string& text);
+// What the host's invite says about getting the game: its version, the page to get that version
+// from, and what the friend needs beside it. From a game's static initializer; the strings live for
+// the run. And the invite itself, the text the host sends with the code in it.
+void set_invite(const char* version, const char* where, const char* needs);
+std::string invite_text(const std::string& code);
+
+// How far connect() is. Any thread.
+enum class Step { Idle, Preparing, Router, Waiting, Joining, Card, Measuring, Loading, Playing, Failed };
+// Whether a player on the internet can reach this host, as far as the router tells.
+struct Reach {
+    bool done = false;        // the router was asked (or was not to be)
+    bool mapped = false;      // it forwards the port
+    std::string method;       // how: UPnP or NAT-PMP
+    std::string lan_ip;       // this PC on its own network
+    bool public_ok = false;   // the public address is known, and is a public one
+    bool behind_nat = false;  // the router's own address is private: another NAT is in front of it
+};
+struct Status {
+    bool host = false;
+    Step step = Step::Idle;
+    int port = 0, delay = 0;
+    double ping_ms = 0;
+    float card = 0;                // the share of the memory card that is there
+    std::string code, lan_code;    // the host's codes; empty until there is one
+    Reach reach;
+    std::string note;              // something the player should know now
+    std::string error;             // Failed: why
+};
+Status status();
+// connect() returns false soon. The router's answer, when it is asked now, still takes its time.
+void cancel();
+// Host: the public address, when the router did not say it: makes the code. False with the reason.
+bool set_public_address(const std::string& ip, std::string& why);
+// The exit code after a failed connect() or check_boot().
+int fail_code();
+// With screens(): the session ended, and how. The guest must not go on.
+struct End {
+    bool bad = false;          // not one of the players' wish
+    std::string text, advice;
+    bool before_play = false;  // it had not started
+};
+bool has_ended();
+End ended();
+
 }  // namespace netplay

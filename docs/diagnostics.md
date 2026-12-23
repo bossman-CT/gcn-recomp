@@ -417,6 +417,22 @@ next hop, which must be a private address) is asked anything:
 `--netplay-portmap-fuzz=<count>[:<seed>]` feeds random and damaged HTTP responses, SSDP
 answers and descriptions to these parsers and checks the rules after each.
 
+**From the menu.** In a build that may play over the network (`GCN_NETPLAY_ONLINE=ON`), the
+menu has Online > Play with a friend (`runtime/netplay_screens.cpp`). A session starts from the
+boot, so the page starts the program again with the request in the environment variable
+`GCN_NETPLAY_START` (`host`, `host:<port>`, `join:<code>`, or `alone` for no session). The new
+process opens the window first and connects on a thread, so the window answers while it waits:
+
+- The host's screen has the connection check, the code, **Copy invite** (the version, where to
+  get it and the code; a game project gives the text with `netplay::set_invite`), a second code for a
+  player on the same network, the progress and Cancel. A host waits an hour, a joiner 90 s.
+- A session that cannot start or that ends shows why in words, and offers to try again, to play
+  offline or to quit. After a match, either player can host the next one there. The exit codes below are for a session started on the command line, which
+  has no screens and prints as before. `GCN_NETPLAY_SCREENS=1` gives it the screens.
+
+`python tools/netplay_menu_test.py <game> <folder> [case ...]` runs both sides this way with
+hidden windows and a fake router, reads their logs and leaves pictures of the screens.
+
 **In play.** At each SI tick the instance sends its pad for the tick `delay` ahead and waits
 for the other's for this tick; the pad registers then return the latched pads until the next
 tick. A wait stops guest time; after one longer than 50 ms the pacer starts again from the
@@ -442,6 +458,10 @@ To test without a network or a second PC:
 | `GCN_NETPLAY_LAG=<ms>[:<jitter>]` | holds each outgoing packet that long, plus up to `<jitter>` ms at random, so packets can overtake each other |
 | `GCN_NETPLAY_DESYNC_AT=<frame>` | changes one byte of main RAM on this side at that frame: a test of the desync check |
 | `GCN_NETPLAY_PAUSE_AT=<frame>:<seconds>` | pauses this side at the end of that frame for that long, as the menu would: a test of the shared pause |
+| `GCN_NETPLAY_LOOPBACK=1` | an online session that stays on this PC: every socket binds 127.0.0.1, a code's address becomes 127.0.0.1, and no router is asked but the one the switches below name. Set it in each test of the menu's sessions |
+| `GCN_NETPLAY_START=<request>` | starts the session that the menu would start (above) |
+| `GCN_NETPLAY_SHOT=<folder>` | writes a picture of each different state of the netplay screens |
+| `GCN_NETPLAY_PRESS=<name>` | presses that button of the page or the screens when it is there: `host`, `join` (the code in `GCN_NETPLAY_CODE`), `again`, `alone`, `cancel`, `quit` |
 | `GCN_EXIT_AT_FRAME=<n>` | stops cleanly at the end of submitted frame n, netplay or not: give both sides the same n |
 | `GCN_PORTMAP_SSDP=<ip>:<port>`, `GCN_PORTMAP_GATEWAY=<ip>[:<port>]`, `GCN_PORTMAP_ONLY=upnp\|natpmp` | send the router's UPnP search and NAT-PMP requests elsewhere, and try only one: a fake router on 127.0.0.1 |
 

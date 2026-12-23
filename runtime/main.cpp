@@ -16,6 +16,7 @@
 #include "present.h"
 #include "settings.h"
 #include "netplay.h"
+#include "netplay_screens.h"
 #include "mods.h"
 #include "save_data.h"
 #ifdef GCN_OPENXR
@@ -156,6 +157,7 @@ static void on_fault(const void* fault_addr, int code) {
 }
 
 bool audio_open();
+void audio_pause(bool on);
 
 // ---------------------------------------------------------------------------
 // Input: the keyboard and each game controller on its own port, and controls.txt
@@ -262,6 +264,62 @@ static bool pump_events() {
     return running && !overlay::quit_requested();
 }
 
+// ---- netplay's screens (netplay_screens.h) ----
+using ScreenChoice = netplay_screens::Choice;
+static ScreenChoice g_choice;
+// Shows a screen until the player chooses or `over` says so (then None).
+static ScreenChoice run_screen(SDL_Window* win, void (*draw)(), bool (*over)()) {
+    overlay::set_screen(true);
+    g_choice = ScreenChoice::None;
+    while (g_choice == ScreenChoice::None && !(over && over())) {
+        if (!pump_events()) { g_choice = ScreenChoice::Quit; break; }
+        int dw, dh;
+        SDL_GL_GetDrawableSize(win, &dw, &dh);
+        present::begin(win, dw, dh);
+        overlay::draw_screen(dw, dh, draw);
+        present::swap(win);
+        SDL_Delay(8);
+    }
+    overlay::set_screen(false);
+    return g_choice;
+}
+static void draw_connect_screen() { g_choice = netplay_screens::draw_connect(); }
+static void draw_end_screen() { g_choice = netplay_screens::draw_end(); }
+// The game cannot go on in this process: it starts again, or quits.
+[[noreturn]] static void leave_session(ScreenChoice c) {
+    if (c == ScreenChoice::Quit) {
+        netplay::shutdown();
+        overlay::shutdown();
+        input_log_end();
+        input_map_shutdown();
+        fflush(stderr);
+        plat_exit_now(0);
+    }
+    input_map_shutdown();
+    netplay_screens::restart(c);
+}
+static std::atomic<bool> g_connect_over{false};
+// netplay::connect with its screen. It returns only with a session.
+static void connect_with_screen(SDL_Window* win, const char* iso, const std::string& real_card, std::string& card) {
+    static bool ok;
+    std::thread([&] {
+        // A host may wait long for its friend; a joiner's host should be there now.
+        ok = netplay::connect(iso, real_card.c_str(), card, netplay::player() == 0 ? 3600 : 90);
+        g_connect_over = true;
+    }).detach();
+    auto over = [] { return g_connect_over.load() || netplay::has_ended(); };
+    const ScreenChoice c = run_screen(win, draw_connect_screen, over);
+    if (c != ScreenChoice::None && !over()) {
+        // Until the thread is out of the router's answer: its mapping has to go again.
+        // Whatever the player presses meanwhile, it was asked for already.
+        netplay::cancel();
+        while (!over()) run_screen(win, draw_connect_screen, over);
+    }
+    if (c != ScreenChoice::None) leave_session(c);
+    if (netplay::has_ended()) leave_session(run_screen(win, draw_end_screen, nullptr));
+    if (!ok) leave_session(run_screen(win, draw_connect_screen, nullptr));
+}
+
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
     // The game resetting the console starts it again in a fresh process, as a power cycle
@@ -271,6 +329,7 @@ int main(int argc, char** argv) {
     plat_log_init(g_save_dir ? g_save_dir : "saves");
     set_reset_handler([](uint32_t, uint32_t) {
         if (input_replay_active()) return;
+        netplay::shutdown();
         plat_relaunch(s_argv);
     });
     // Default: the image the build was configured with, else the first image in ./rom
@@ -332,6 +391,7 @@ int main(int argc, char** argv) {
         else if (!strncmp(argv[i], "--save-dir=", 11)) g_save_dir = argv[i] + 11;
         else if (argv[i][0] != '-') iso = argv[i];
     }
+    netplay::take_request();  // from the menu, before this program was started again
     // --import-save=<file or folder> [--force], --export-save=<folder>, --backup-save,
     // --list-backups, --restore-save=<backup>: the memory card's saves and backups, then exit
     // (save_data.h).
@@ -393,7 +453,9 @@ int main(int argc, char** argv) {
     // Netplay (netplay.h): the handshake, before the boot loader reads the card and the fonts.
     // Both players play on a scratch copy of the host's card, which a replay of either
     // side's input log then starts from too.
-    std::string netplay_card;
+    // With the menu's screens the handshake waits for the window (connect_with_screen).
+    const bool screens = netplay::wanted() && netplay::screens() && !headless;
+    std::string netplay_card, real_card;
     if (netplay::wanted()) {
         if (!replay_dir.empty()) {
             fprintf(stderr, "--netplay-host/--netplay-join cannot run with --replay\n");
@@ -409,10 +471,11 @@ int main(int argc, char** argv) {
         netplay::add_check("GCN_CPU_SCALE", [] { const char* e = getenv("GCN_CPU_SCALE"); return std::string(e ? e : ""); });
         netplay::add_check("GCN_VI_RATE", [] { const char* e = getenv("GCN_VI_RATE"); return std::string(e ? e : ""); });
         netplay::add_check("GCN_FONT_DIR", [] { const char* e = getenv("GCN_FONT_DIR"); return std::string(e ? e : ""); });
-        const std::string real_card = g_memcard_path ? g_memcard_path
-                                    : std::string(g_save_dir ? g_save_dir : "saves") + "/memcard_a.raw";
-        if (!netplay::connect(iso, real_card.c_str(), netplay_card)) return 1;
-        g_memcard_path = netplay_card.c_str();
+        real_card = g_memcard_path ? g_memcard_path : std::string(g_save_dir ? g_save_dir : "saves") + "/memcard_a.raw";
+        if (!screens) {
+            if (!netplay::connect(iso, real_card.c_str(), netplay_card)) return netplay::fail_code();
+            g_memcard_path = netplay_card.c_str();
+        }
     }
     std::string replay_card;
     if (!replay_dir.empty()) {
@@ -422,7 +485,7 @@ int main(int argc, char** argv) {
     if (!netplay::wanted()) mods::start(iso);  // after the replay, whose log says which mods it had
     // A run on the player's own card (not a replay's or a netplay session's copy) backs it up
     // first, before the game can write to it. Settings are loaded by now (overlay::startup).
-    save_data::start_backup();
+    if (!netplay::wanted()) save_data::start_backup();
     // --fast-forward: the replay as fast as the host allows, then real time from where it
     // ends, with the live controller, so a recorded route can be played on from its end.
     if (fast_forward) {
@@ -432,7 +495,8 @@ int main(int argc, char** argv) {
         }
         clock_fast_until_replay_end();
     }
-    if (input_log) {
+    auto start_input_log = [&] {
+        if (!input_log) return;
         if (input_log_dir.empty()) {
             char stamp[64];
             time_t now = time(nullptr);
@@ -444,11 +508,12 @@ int main(int argc, char** argv) {
         input_log_start(input_log_dir,
                         !netplay_card.empty() ? netplay_card : replay_card.empty() ? "saves/memcard_a.raw" : replay_card,
                         netplay::wanted() ? netplay::epoch() : 0);
-    }
+    };
+    if (!screens) start_input_log();
 
     if (headless) {
         uint32_t entry = boot_load(iso);
-        if (netplay::wanted() && !netplay::check_boot()) return 1;
+        if (netplay::wanted() && !netplay::check_boot()) return netplay::fail_code();
         threads_start_boot(entry);
         for (;;) {
             for (int port = 0; port < 4; port++) {
@@ -541,10 +606,19 @@ int main(int argc, char** argv) {
     if (first_person) gx::render_set_first_person(true);
     if (gx::g_dump_dir) plat_make_dirs(gx::g_dump_dir);
 
+    if (screens) {
+        connect_with_screen(win, iso, real_card, netplay_card);
+        g_memcard_path = netplay_card.c_str();
+        start_input_log();
+    }
+
     audio_open();
 
     uint32_t entry = boot_load(iso);
-    if (netplay::wanted() && !netplay::check_boot()) plat_exit_now(1);
+    if (netplay::wanted() && !netplay::check_boot()) {
+        if (screens) leave_session(run_screen(win, netplay::has_ended() ? draw_end_screen : draw_connect_screen, nullptr));
+        plat_exit_now(netplay::fail_code());
+    }
     host_profile_start();
     threads_start_boot(entry);
 
@@ -553,6 +627,12 @@ int main(int argc, char** argv) {
     const float theater_stereo_m = getenv("GCN_THEATER_STEREO") ? (float)atof(getenv("GCN_THEATER_STEREO")) : 0.0f;
     auto t0 = std::chrono::steady_clock::now();
     while (running) {
+        if (netplay::has_ended()) {
+            guest_pause(true);
+            audio_pause(true);
+            input_log_end();
+            leave_session(run_screen(win, draw_end_screen, nullptr));
+        }
         running = pump_events();
         update_pad();
         latency::pad_sampled();

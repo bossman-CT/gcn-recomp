@@ -135,6 +135,7 @@ void close() {
 void reset_console() {
     settings::save();
     input_log_end();
+    netplay::shutdown();  // the other player is told, and the router's mapping goes
     plat_relaunch(g_argv);
 }
 
@@ -216,8 +217,25 @@ void set_gamepad_nav(bool on) {
     else io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
 }
 
+static bool g_screen;
+void set_screen(bool on) {
+    g_screen = on;
+    if (g_ready) ImGui::GetIO().ClearInputKeys();
+    if (on) SDL_ShowCursor(SDL_ENABLE);
+}
+
 bool handle_event(const SDL_Event& e) {
     if (!g_ready) return false;
+    if (g_screen) {
+        if (e.type == SDL_QUIT || e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED ||
+            e.type == SDL_WINDOWEVENT)
+            return false;
+        if (e.type == SDL_KEYDOWN && (e.key.keysym.scancode == SDL_SCANCODE_F11 ||
+                                      (e.key.keysym.scancode == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT))))
+            return false;
+        ImGui_ImplSDL2_ProcessEvent(&e);
+        return true;
+    }
     if (g_capture && g_open && g_capture(e)) return true;
     if (e.type == SDL_QUIT || e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED ||
         e.type == SDL_WINDOWEVENT)
@@ -867,9 +885,15 @@ static void draw_labels() {
 // GCN_DUMP_WINDOW=1: beside each frame dump (--dump-dir), the window as it shows that frame,
 // with the overlay over it (the labels, hints and toasts), as window_<n>.png. The frame dumps
 // are taken before the overlay is drawn.
+static void write_window(const char* path, int w, int h);
 static void dump_window(int w, int h) {
     static const bool on = [] { const char* v = getenv("GCN_DUMP_WINDOW"); return v && atoi(v); }();
     if (!on || !gx::g_dump_dir || !gx::render_last_dumped() || w <= 0 || h <= 0) return;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/window_%05u.png", gx::g_dump_dir, gx::present_count());
+    write_window(path, w, h);
+}
+static void write_window(const char* path, int w, int h) {
     std::vector<uint8_t> px((size_t)w * h * 4), flip(px.size());
     glBindFramebuffer(GL_READ_FRAMEBUFFER, present::framebuffer());
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
@@ -877,8 +901,6 @@ static void dump_window(int w, int h) {
     const size_t stride = (size_t)w * 4;
     for (int y = 0; y < h; y++) memcpy(&flip[(size_t)y * stride], &px[(size_t)(h - 1 - y) * stride], stride);
     for (size_t i = 3; i < flip.size(); i += 4) flip[i] = 255;
-    char path[1024];
-    snprintf(path, sizeof path, "%s/window_%05u.png", gx::g_dump_dir, gx::present_count());
     write_png(path, flip.data(), w, h);
 }
 
@@ -921,6 +943,39 @@ static void render(int w, int h) {
     glBindFramebuffer(GL_FRAMEBUFFER, present::framebuffer());
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     shot_step(w, h);
+}
+
+void draw_screen(int w, int h, void (*draw)()) {
+    if (!g_ready || w <= 0 || h <= 0) return;
+    if (g_have_frozen) show_frozen(present::framebuffer(), w, h);
+    else {
+        glBindFramebuffer(GL_FRAMEBUFFER, present::framebuffer());
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClearColor(0.04f, 0.05f, 0.09f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    ImGui_ImplOpenGL3_NewFrame();
+    const float scale = effective_scale(h);
+    if (scale != g_font_scale) build_style(scale);
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    ImGui_ImplSDL2_NewFrame();
+    ImGui::NewFrame();
+    draw();
+    ImGui::Render();
+    glBindFramebuffer(GL_FRAMEBUFFER, present::framebuffer());
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    // GCN_NETPLAY_SHOT=<dir>: a picture of it every half second, for a test.
+    static const char* dir = getenv("GCN_NETPLAY_SHOT");
+    static uint32_t last = 0;
+    static int n = 0;
+    if (dir && *dir && SDL_GetTicks() - last > 500 && n < 60) {
+        last = SDL_GetTicks();
+        plat_make_dirs(dir);
+        write_window((std::string(dir) + "/screen_" + std::to_string(100 + n++) + ".png").c_str(), w, h);
+    }
 }
 
 // Saving: when the menu closes, at exit, and two seconds after a change while it's open.

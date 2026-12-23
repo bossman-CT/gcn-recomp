@@ -44,6 +44,11 @@ void draw(int w, int h);
 // and this returns true (the caller swaps).
 bool redraw(int w, int h);
 bool quit_requested();
+// A screen of the frontend's own instead of the game, such as netplay's while it connects: `draw`
+// makes one ImGui frame's windows, over the last frame of the game when there was one. While
+// set_screen is on, every event but the window's own goes to it.
+void set_screen(bool on);
+void draw_screen(int w, int h, void (*draw)());
 // A word or two at the top of the screen for `ms`, over the game or the menu: a key's
 // confirmation, such as the input log's marker (input_log_mark). A new one replaces the last.
 void toast(const char* text, uint32_t ms = 1200);

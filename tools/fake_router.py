@@ -207,8 +207,8 @@ def natpmp_loop(sock, other):
                 reply_sock.sendto(struct.pack(">BBHIHHI", 0, 128 + op, 0, 1, internal, mapped, lifetime), addr)
 
 
-def main():
-    exe = os.path.abspath(sys.argv[1])
+def start():
+    """Starts the router's threads; its HTTP, SSDP and NAT-PMP ports on 127.0.0.1."""
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     http_port = httpd.server_address[1]
@@ -220,7 +220,12 @@ def main():
     pmp_other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     pmp_other.bind(("127.0.0.1", 0))
     threading.Thread(target=natpmp_loop, args=(pmp, pmp_other), daemon=True).start()
-    ssdp_port, pmp_port = ssdp.getsockname()[1], pmp.getsockname()[1]
+    return http_port, ssdp.getsockname()[1], pmp.getsockname()[1]
+
+
+def main():
+    exe = os.path.abspath(sys.argv[1])
+    http_port, ssdp_port, pmp_port = start()
 
     up = ["AddPortMapping", "GetExternalIPAddress", "DeletePortMapping"]
     code = "give player 2 this code:  "
