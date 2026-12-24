@@ -5,9 +5,10 @@
 // browser, and the player reads it on GitHub and submits it there.
 //
 // The text holds the build, the system (OS, CPU, GPU), the settings that differ from their
-// defaults, where the player is, the last message in crash.txt, and how the last online match of
-// today went (netplay::last_session). Every free text in it goes through scrub(), which takes out
-// file paths and the user's name, and netplay::redact, which takes out addresses and join codes.
+// defaults, where the player is, how the last online match of today went (netplay::last_session),
+// the parts that others add (add_part: the state of a texture pack in use), and the last message in
+// crash.txt. Every free text in it goes through scrub(), which takes out file paths and the user's
+// name, and netplay::redact, which takes out addresses and join codes.
 //
 // A game says what only it knows from its SOURCES, in a static initializer. Each call is
 // optional, and each string must live as long as the run:
@@ -31,6 +32,11 @@ void set_build(const char* text);
 void set_game_version(const char* text);
 // What the player is in: a mission, a mode, a screen. Called on the main thread.
 void set_where(std::string (*fn)());
+// A part of its own, for what only one piece of the runtime knows: the title, and the text, or
+// an empty one to leave the part out. In the order they are added; in the link they go into the
+// `logs` field, after the crash message. `fn` is called on the main thread. Its text goes
+// through scrub() too, but should have no name or path of the player's to begin with.
+void add_part(const char* title, std::string (*fn)());
 
 struct Report {
     std::string text;        // the whole report, as the menu shows and copies it

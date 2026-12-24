@@ -18,6 +18,10 @@ static const char* g_build;
 static const char* g_game_version;
 static std::string (*g_where)();
 
+struct Part { const char* title; std::string (*fn)(); };
+static std::vector<Part>& parts() { static std::vector<Part> v; return v; }  // for static initializers
+
+void add_part(const char* title, std::string (*fn)()) { parts().push_back({title, fn}); }
 void set_repository(const char* url) { g_repository = url; }
 void set_build(const char* text) { g_build = text; }
 void set_game_version(const char* text) { g_game_version = text; }
@@ -197,6 +201,9 @@ Report build(const char* renderer, const char* renderer_version) {
     std::string crash = clean(plat_last_fatal());
     cut(crash, kMaxCrash);
     const std::string online = clean(netplay::last_session());
+    std::vector<std::pair<const char*, std::string>> more;
+    for (const Part& p : parts())
+        if (std::string t = clean(p.fn()); !t.empty()) more.emplace_back(p.title, std::move(t));
 
     static const char* kNoChanges = "No settings differ from their defaults.";
     Report r;
@@ -206,12 +213,14 @@ Report build(const char* renderer, const char* renderer_version) {
     r.text += "Where in the game: " + (where.empty() ? "unknown" : where) + "\n\n";
     r.text += "Settings that differ from the defaults:\n" + indented(changed.empty() ? "none" : lines_of(changed));
     if (!online.empty()) r.text += "\n\nLast online match:\n" + indented(online);
+    for (const auto& [title, t] : more) r.text += std::string("\n\n") + title + ":\n" + indented(t);
     r.text += "\n\nLast crash message:\n" + indented(crash.empty() ? "none" : crash);
 
     if (!g_repository || !*g_repository) return r;
     std::string settings = changed.empty() ? kNoChanges : lines_of(changed);
     std::string logs = online.empty() ? "" : "Last online match:\n" + online;
     if (!crash.empty()) logs += (logs.empty() ? "" : "\n\n") + ("Last crash message:\n" + crash);
+    for (const auto& [title, t] : more) logs += (logs.empty() ? "" : "\n\n") + (title + (":\n" + t));
     const auto url = [&] {
         std::string u = std::string(g_repository) + "/issues/new?template=bug_report.yml";
         const auto field = [&](const char* id, const std::string& value) {

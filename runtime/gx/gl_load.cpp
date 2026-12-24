@@ -4,6 +4,7 @@
 #include <cstring>
 
 GlBufferStorageProc gl_buffer_storage;
+GlTexStorageProc gl_tex_storage_2d;
 
 int gl_load_with(GLLoadProc proc) {
 #if defined(__APPLE__) && !defined(GCN_GL_ES)
@@ -13,6 +14,7 @@ int gl_load_with(GLLoadProc proc) {
     int v;
 #ifdef GCN_GL_ES
     v = gladLoadGLES2((GLADloadfunc)proc);
+    if (v) gl_tex_storage_2d = glTexStorage2D;
     // Below ES 3.2 the base-vertex draw is an extension, under its own suffixed name with
     // the same signature: ANGLE on Metal (GL ES 3.0) has both of these.
     if (v && !glDrawElementsBaseVertex) {
@@ -29,13 +31,16 @@ int gl_load_with(GLLoadProc proc) {
 #else
     v = gladLoadGL((GLADloadfunc)proc);
     if (v) {
-        bool storage = GLAD_VERSION_MAJOR(v) * 10 + GLAD_VERSION_MINOR(v) >= 44;
+        const int version = GLAD_VERSION_MAJOR(v) * 10 + GLAD_VERSION_MINOR(v);
+        bool storage = version >= 44, tex_storage = version >= 42;
         GLint n = 0;
         glGetIntegerv(GL_NUM_EXTENSIONS, &n);
-        for (GLint i = 0; i < n && !storage; i++) {
+        for (GLint i = 0; i < n && !(storage && tex_storage); i++) {
             const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
-            storage = e && !strcmp(e, "GL_ARB_buffer_storage");
+            storage |= e && !strcmp(e, "GL_ARB_buffer_storage");
+            tex_storage |= e && !strcmp(e, "GL_ARB_texture_storage");
         }
+        if (tex_storage) gl_tex_storage_2d = (GlTexStorageProc)proc("glTexStorage2D");
         if (storage) gl_buffer_storage = (GlBufferStorageProc)proc("glBufferStorage");
     }
 #endif

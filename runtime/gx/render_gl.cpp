@@ -1533,7 +1533,8 @@ static GLuint get_sampler(uint32_t mode0, uint32_t mode1, uint32_t levels) {
 // limit is reached. With no pack every GlTex::pack is -1 and none of this runs.
 struct PackTex {
     enum State : uint8_t { Loading, Ready, Failed, NoRoom } state = Loading;
-    bool arb = false;
+    bool whole = false;      // compressed, and it goes up a level at a time: see pack_check
+    uint8_t kind = 0;        // texpack::Stats::kinds
     GLuint tex = 0;
     uint32_t w = 0, h = 0, levels = 0;
     size_t bytes = 0;        // on the GPU; for NoRoom, what it would take
@@ -1547,7 +1548,6 @@ struct PackUpload {
     PackTex t;
     size_t level = 0;
     uint32_t row = 0;        // the next of the level's rows
-    bool whole = false;      // a compressed level in one call: the driver refused slices
     double ms = 0;
 };
 static std::unique_ptr<PackUpload> g_pack_up;        // the file on its way to the GPU
@@ -1555,6 +1555,30 @@ constexpr double kPackBudgetMs = 2.0;
 constexpr size_t kPackSlice = 1u << 20;              // bytes a GL call uploads, about
 constexpr uint32_t kPackIdle = 60;                   // frames undrawn before a texture may go
 constexpr uint32_t kPackRetry = 600;
+static bool g_pack_whole = false;                    // this driver needs PackTex::whole
+static int g_pack_resent = 0;
+struct PackSeen { int id; std::vector<texpack::Probe> want; };
+struct PackLook {            // the files that went up in one frame, whose pictures the GPU is drawing: pack_look
+    std::vector<PackSeen> files;
+    int buffer;
+    uint32_t frame;
+    GLsync fence;
+};
+constexpr uint32_t kPackLookLag = 3;                 // frames until the fence is asked: before, that too can wait
+static std::vector<PackSeen> g_pack_up_now;          // the ones of this frame
+static std::deque<PackLook> g_pack_looks;
+// Used in turn. They stay mapped where the driver can do that, for the reason that the depth
+// reads' do (g_peek_map): to map one is to wait for the driver's thread, up to 6 ms.
+constexpr int kPackLookBuffers = 4;
+static GLuint g_pack_look_pbo[kPackLookBuffers];
+static const uint8_t* g_pack_look_map[kPackLookBuffers];
+static int g_pack_look_next = 0;
+static GLuint g_pack_look_prog, g_pack_look_fbo, g_pack_look_tex, g_pack_look_samp;
+static GLint g_pack_look_u_size, g_pack_look_u_row;
+constexpr uint32_t kPackLookH = 14;                  // the levels of a picture of kMaxSide
+constexpr uint32_t kPackLookFiles = 32;              // in one frame; the uploads wait after that
+static_assert(texpack::kMaxSide >> (kPackLookH - 1) == 1);
+constexpr GLsizeiptr kPackLookBytes = texpack::kProbes * kPackLookH * kPackLookFiles * 4;
 
 // EXT_texture_compression_s3tc and ARB/EXT_texture_compression_bptc, which the loaders lack.
 static GLenum pack_gl_format(texpack::Format f) {
@@ -1646,6 +1670,10 @@ static void pack_drop_all() {
         if (g_pack_up->t.tex) glDeleteTextures(1, &g_pack_up->t.tex);
         g_pack_up.reset();
     }
+    for (const PackLook& k : g_pack_looks) glDeleteSync(k.fence);
+    g_pack_looks.clear();
+    g_pack_up_now.clear();
+    g_pack_resent = 0;
 }
 
 // Deletes textures not drawn lately, the oldest first, until `need` more bytes fit.
@@ -1665,6 +1693,43 @@ static bool pack_make_room(size_t need) {
     return true;
 }
 
+// Takes a file's texture away for good. The game's own is drawn.
+static void pack_fail(PackTex& t) {
+    glDeleteTextures(1, &t.tex);
+    g_pack_bytes -= t.bytes;
+    t.tex = 0;
+    t.bytes = 0;
+    t.state = PackTex::Failed;
+}
+
+// A new texture for u, with storage for all of its levels unless they go up whole, which makes
+// it. The storage is glTexStorage2D's where the driver has it. glTexImage2D without a picture
+// also makes storage for a compressed format, and slices go into it with no error; but a driver
+// was seen to draw such a texture black on every level for many sizes (one of its levels has a side
+// that is neither a multiple of 4 nor a power of two), while glGetCompressedTexImage gave the
+// right bytes back. GCN_TEXPACK_STORAGE=0 takes that way, to test pack_look on such a driver.
+static GLenum pack_new_texture(PackUpload& u) {
+    const GLenum fmt = pack_gl_format(u.file.image.format);
+    if (u.t.tex) glDeleteTextures(1, &u.t.tex);
+    glGenTextures(1, &u.t.tex);
+    glBindTexture(GL_TEXTURE_2D, u.t.tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)u.t.levels - 1);
+    u.level = 0;
+    u.row = 0;
+    if (u.t.whole) return glGetError();
+#ifndef GCN_GL_ES
+    static const bool old = [] { const char* e = getenv("GCN_TEXPACK_STORAGE"); return e && *e == '0'; }();
+    if (old || !gl_tex_storage_2d) {
+        for (uint32_t l = 0; l < u.t.levels; l++)
+            glTexImage2D(GL_TEXTURE_2D, (GLint)l, (GLint)fmt, std::max(u.t.w >> l, 1u), std::max(u.t.h >> l, 1u), 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, nullptr);
+        return glGetError();
+    }
+#endif
+    gl_tex_storage_2d(GL_TEXTURE_2D, (GLsizei)u.t.levels, fmt, u.t.w, u.t.h);
+    return glGetError();
+}
+
 // Gives the file in g_pack_up its texture, still empty. False when the game's stays.
 static bool pack_begin(PackUpload& u) {
     const texpack::Image& im = u.file.image;
@@ -1673,12 +1738,16 @@ static bool pack_begin(PackUpload& u) {
     if (!max_side) glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_side);
     u.t.w = im.levels[0].w;
     u.t.h = im.levels[0].h;
+    u.t.kind = im.png ? 0 : (uint8_t)(1 + (int)im.format);
+    const auto before = g_pack_tex.find(u.file.id);
+    u.t.whole = im.format != texpack::Format::RGBA8 && (g_pack_whole || (before != g_pack_tex.end() && before->second.whole));
     const char* why = nullptr;
     if (!pack_format_ok(im.format)) why = "this graphics driver does not take its compression";
     else if ((GLint)std::max(u.t.w, u.t.h) > max_side) why = "it is larger than this graphics driver takes";
     if (why) {
         fprintf(stderr, "[textures] %s: %s (%s). The game's own texture is drawn.\n", name.c_str(), why,
                 texpack::format_name(im.format));
+        texpack::count_reason(std::string(why) + " (" + texpack::format_name(im.format) + ")");
         u.t.state = PackTex::Failed;
         return false;
     }
@@ -1700,23 +1769,16 @@ static bool pack_begin(PackUpload& u) {
         return false;
     }
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {}  // earlier ones are not this file's
-    glGenTextures(1, &u.t.tex);
-    glBindTexture(GL_TEXTURE_2D, u.t.tex);
-    const GLenum fmt = pack_gl_format(im.format);
-#ifdef GCN_GL_ES
-    glTexStorage2D(GL_TEXTURE_2D, (GLsizei)u.t.levels, fmt, u.t.w, u.t.h);
-#else
-    for (uint32_t l = 0; l < u.t.levels; l++)
-        glTexImage2D(GL_TEXTURE_2D, (GLint)l, fmt, std::max(u.t.w >> l, 1u), std::max(u.t.h >> l, 1u), 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, nullptr);
-#endif
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)u.t.levels - 1);
-    const GLenum e = glGetError();
-    if (e != GL_NO_ERROR && e != GL_OUT_OF_MEMORY && im.format != texpack::Format::RGBA8) {
-        u.whole = true;  // no storage without a picture: see pack_check
-    } else if (e != GL_NO_ERROR) {
+    GLenum e = pack_new_texture(u);
+    if (e != GL_NO_ERROR && e != GL_OUT_OF_MEMORY && im.format != texpack::Format::RGBA8 && !u.t.whole) {
+        u.t.whole = true;  // no storage without a picture: see pack_check
+        g_pack_resent++;
+        e = pack_new_texture(u);
+    }
+    if (e != GL_NO_ERROR) {
         fprintf(stderr, "[textures] %s: the graphics driver has no memory for it (0x%04X). The game's own texture is drawn.\n",
                 name.c_str(), e);
+        texpack::count_reason("the graphics driver has no memory for it");
         glDeleteTextures(1, &u.t.tex);
         u.t.tex = 0;
         u.t.bytes = 0;
@@ -1727,7 +1789,8 @@ static bool pack_begin(PackUpload& u) {
     return true;
 }
 
-// GCN_TEXPACK_FAIL: 1 has each compressed file's first slice refused, 2 every file's upload.
+// GCN_TEXPACK_FAIL: 1 has each compressed file's first slice refused, 2 every file's upload; 3 has
+// the picture of each compressed file wrong until it goes up a level at a time, 4 every file's.
 static int pack_fail_test() {
     static const int n = [] { const char* e = getenv("GCN_TEXPACK_FAIL"); return e ? atoi(e) : 0; }();
     return n;
@@ -1741,10 +1804,10 @@ static bool pack_step(PackUpload& u) {
     const uint32_t row_h = blocks ? 4 : 1;
     const size_t row_bytes = texpack::level_bytes(im.format, l.w, row_h);
     const uint32_t rows =
-        u.whole ? l.h : std::min<uint32_t>(l.h - u.row, (uint32_t)std::max<size_t>(kPackSlice / row_bytes, 1) * row_h);
+        u.t.whole && blocks ? l.h : std::min<uint32_t>(l.h - u.row, (uint32_t)std::max<size_t>(kPackSlice / row_bytes, 1) * row_h);
     const uint8_t* px = im.data.data() + l.offset + u.row / row_h * row_bytes;
     glBindTexture(GL_TEXTURE_2D, u.t.tex);
-    if (u.whole)
+    if (u.t.whole && blocks)
         glCompressedTexImage2D(GL_TEXTURE_2D, (GLint)u.level, pack_gl_format(im.format), l.w, l.h, 0, (GLsizei)l.size, px);
     else if (blocks)
         glCompressedTexSubImage2D(GL_TEXTURE_2D, (GLint)u.level, 0, (GLint)u.row, l.w, rows, pack_gl_format(im.format),
@@ -1761,34 +1824,188 @@ static bool pack_step(PackUpload& u) {
 
 // After a slice: whether g_pack_up can go on. A texture whose slice the driver refused is
 // black where the slice belongs, so it is never drawn. A compressed file starts again with
-// each level in one call, which also makes the level's storage: a driver can take that and
-// refuse slices into storage made without a picture. False when that fails too.
+// each level in one call (PackTex::whole), which also makes the level's storage: a driver can take
+// that and refuse slices into storage made without a picture. False when that fails too.
 static bool pack_check(PackUpload& u, bool& done) {
     GLenum e = glGetError();
     const texpack::Format f = u.file.image.format;
     const bool blocks = f != texpack::Format::RGBA8;
-    if (pack_fail_test() == 2 || (pack_fail_test() == 1 && blocks && !u.whole)) e = GL_INVALID_OPERATION;
+    if (pack_fail_test() == 2 || (pack_fail_test() == 1 && blocks && !u.t.whole)) e = GL_INVALID_OPERATION;
     if (e == GL_NO_ERROR) return true;
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {}
     const std::string name = texpack::file_name(u.file.id);
-    if (blocks && !u.whole && e != GL_OUT_OF_MEMORY) {
+    if (blocks && !u.t.whole && e != GL_OUT_OF_MEMORY) {
         if (texpack::logging())
             fprintf(stderr, "[textures] %s: the graphics driver refused a slice (0x%04X, %s). It is sent again, a level at a time.\n",
                     name.c_str(), e, texpack::format_name(f));
-        u.whole = true;
-        u.level = 0;
-        u.row = 0;
+        u.t.whole = true;
+        g_pack_resent++;
         done = false;
-        return true;
+        if ((e = pack_new_texture(u)) == GL_NO_ERROR) return true;
     }
     fprintf(stderr, "[textures] %s: the graphics driver refused it (0x%04X, %s %ux%u). The game's own texture is drawn.\n",
             name.c_str(), e, texpack::format_name(f), u.t.w, u.t.h);
-    glDeleteTextures(1, &u.t.tex);
-    g_pack_bytes -= u.t.bytes;
-    u.t.tex = 0;
-    u.t.bytes = 0;
-    u.t.state = PackTex::Failed;
+    char why[64];
+    snprintf(why, sizeof why, "the graphics driver refused it (0x%04X, %s)", e, texpack::format_name(f));
+    texpack::count_reason(why);
+    pack_fail(u.t);
     return false;
+}
+
+// What the driver makes of the files that went up in this frame. A driver can take every call
+// without an error and draw the texture black, and give the right bytes back when it is asked for
+// them, so the only question that counts is what a draw gets. A draw of 16 x 14 pixels for each
+// file samples kProbes texels of each level the way the game's draws do, and one read of them all
+// goes into a pixel buffer. pack_looks() compares them, once the GPU is done, with what the
+// loader's thread found in the file. Until then the game's own texture is drawn.
+static void pack_look_init() {
+    static const char* const fs = R"(
+uniform sampler2D u_tex;
+uniform ivec2 u_size;
+uniform int u_row;
+out vec4 o_color;
+void main() {  // the texels of texpack::probe_levels: a column for each, a row for each level
+    int i = int(gl_FragCoord.x), l = int(gl_FragCoord.y) - u_row;
+    ivec2 size = max(u_size >> l, ivec2(1));
+    ivec2 at = ivec2(2 * i + 1, 2 * (i * 7 % 16) + 1) * size / 32;
+    o_color = textureLod(u_tex, (vec2(at) + 0.5) / vec2(size), float(l));
+}
+)";
+    static_assert(texpack::kProbes == 16);
+    g_pack_look_prog = link(compile(GL_VERTEX_SHADER, glsl_header_with_clip() + kCopyVS),
+                            compile(GL_FRAGMENT_SHADER, std::string(GCN_GLSL_VERSION) + fs));
+    glUseProgram(g_pack_look_prog);
+    glUniform1i(glGetUniformLocation(g_pack_look_prog, "u_tex"), 0);
+    glUniform4f(glGetUniformLocation(g_pack_look_prog, "u_rect"), 0.0f, 0.0f, 1.0f, 1.0f);
+    g_pack_look_u_size = glGetUniformLocation(g_pack_look_prog, "u_size");
+    g_pack_look_u_row = glGetUniformLocation(g_pack_look_prog, "u_row");
+    glGenTextures(1, &g_pack_look_tex);
+    glBindTexture(GL_TEXTURE_2D, g_pack_look_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, texpack::kProbes, kPackLookH * kPackLookFiles, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    glGenFramebuffers(1, &g_pack_look_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_pack_look_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_pack_look_tex, 0);
+    glGenSamplers(1, &g_pack_look_samp);
+    glSamplerParameteri(g_pack_look_samp, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glSamplerParameteri(g_pack_look_samp, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glSamplerParameteri(g_pack_look_samp, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(g_pack_look_samp, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenBuffers(kPackLookBuffers, g_pack_look_pbo);
+    for (int i = 0; i < kPackLookBuffers; i++) {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pack_look_pbo[i]);
+#ifndef GCN_GL_ES
+        if (gl_buffer_storage) {
+            const GLbitfield persistent = GL_MAP_READ_BIT | kGlMapPersistent | kGlMapCoherent;
+            gl_buffer_storage(GL_PIXEL_PACK_BUFFER, kPackLookBytes, nullptr, persistent | kGlClientStorage);
+            g_pack_look_map[i] = (const uint8_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, kPackLookBytes, persistent);
+            continue;
+        }
+#endif
+        glBufferData(GL_PIXEL_PACK_BUFFER, kPackLookBytes, nullptr, GL_STREAM_READ);
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+}
+
+static void pack_look() {
+    if (g_pack_up_now.empty() || g_pack_looks.size() == kPackLookBuffers) return;  // else in a later frame
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    set_logic_op_off();
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(1, 1, 1, 1);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_pack_look_fbo);
+    glUseProgram(g_pack_look_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindSampler(0, g_pack_look_samp);
+    glBindVertexArray(g_copy_vao);
+    for (size_t i = 0; i < g_pack_up_now.size(); i++) {
+        const PackTex& t = g_pack_tex[g_pack_up_now[i].id];
+        glViewport(0, (GLint)(i * kPackLookH), texpack::kProbes, kPackLookH);
+        glUniform2i(g_pack_look_u_size, (GLint)t.w, (GLint)t.h);
+        glUniform1i(g_pack_look_u_row, (GLint)(i * kPackLookH));
+        glBindTexture(GL_TEXTURE_2D, t.tex);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    PackLook k{std::move(g_pack_up_now), g_pack_look_next, g_render_frame, nullptr};
+    g_pack_look_next = (g_pack_look_next + 1) % kPackLookBuffers;
+    g_pack_up_now.clear();
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pack_look_pbo[k.buffer]);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, texpack::kProbes, (GLsizei)(k.files.size() * kPackLookH), GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindSampler(0, 0);
+    k.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    g_pack_looks.push_back(std::move(k));
+}
+
+// The first level that is not the file's, or -1. GPUs may round BC1 to BC3 a little differently,
+// so a texel must be far off to count, and one alone does not.
+static int pack_wrong_level(const std::vector<texpack::Probe>& want, const uint8_t* got) {
+    for (size_t l = 0; l * texpack::kProbes < want.size(); l++) {
+        int off = 0;
+        for (size_t i = l * texpack::kProbes; i < (l + 1) * texpack::kProbes; i++) {
+            int d = 0;
+            for (int c = 0; c < 4; c++) d = std::max(d, std::abs((int)want[i].rgba[c] - (int)got[i * 4 + c]));
+            off += d > 32;
+        }
+        if (off > 1) return (int)l;
+    }
+    return -1;
+}
+
+// The answers that are here. A right picture is drawn from now on. A wrong one goes up again a level
+// at a time, if it is compressed and that is not how it went; else the game's own texture stays.
+// Once that has helped one file, the rest go that way from the start.
+static void pack_seen(int id, bool right, int level) {
+    PackTex& t = g_pack_tex[id];
+    const bool blocks = t.kind > 1;
+    if (pack_fail_test() == 4 || (pack_fail_test() == 3 && blocks && !t.whole)) right = false;
+    if (right) {
+        t.state = PackTex::Ready;
+        if (t.whole && !g_pack_whole) {
+            g_pack_whole = true;
+            fprintf(stderr, "[textures] this graphics driver needs compressed files a level at a time. They go up that way from now on.\n");
+        }
+    } else if (blocks && !t.whole) {
+        if (texpack::logging())
+            fprintf(stderr, "[textures] %s: the graphics driver draws its level %d wrong. It is sent again, a level at a time.\n",
+                    texpack::file_name(id).c_str(), level);
+        pack_fail(t);
+        t.state = PackTex::Loading;
+        t.whole = true;
+        g_pack_resent++;
+        texpack::request(id);
+    } else {
+        fprintf(stderr, "[textures] %s: the graphics driver draws its level %d wrong. The game's own texture is drawn.\n",
+                texpack::file_name(id).c_str(), level);
+        texpack::count_reason("the graphics driver draws it wrong");
+        pack_fail(t);
+    }
+}
+static void pack_looks() {
+    while (!g_pack_looks.empty()) {
+        if (g_render_frame - g_pack_looks.front().frame < kPackLookLag) return;
+        if (glClientWaitSync(g_pack_looks.front().fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED) return;
+        const PackLook k = std::move(g_pack_looks.front());
+        g_pack_looks.pop_front();
+        const uint8_t* got = g_pack_look_map[k.buffer];
+        if (!got) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pack_look_pbo[k.buffer]);
+            got = (const uint8_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, kPackLookBytes, GL_MAP_READ_BIT);
+        }
+        for (size_t i = 0; i < k.files.size(); i++) {
+            // No answer is no reason to refuse a file.
+            const int wrong = got ? pack_wrong_level(k.files[i].want, got + i * texpack::kProbes * kPackLookH * 4) : -1;
+            pack_seen(k.files[i].id, wrong < 0, std::max(wrong, 0));
+        }
+        if (!g_pack_look_map[k.buffer]) {
+            if (got) glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        }
+        glDeleteSync(k.fence);
+    }
 }
 
 static void pack_frame() {
@@ -1797,14 +2014,16 @@ static void pack_frame() {
         for (auto& [id, g] : g_textures) g.pack = g.efb ? -1 : texpack::find(g.name);
     }
     if (!texpack::active()) return;
+    if (!g_pack_look_prog) pack_look_init();
     // GCN_TEXPACK_LOG: each file, and a line each time the last one waiting is done.
     static struct { std::chrono::steady_clock::time_point t0; int files = 0; size_t bytes = 0; double read = 0, up = 0, worst = 0; } run;
     const auto t0 = std::chrono::steady_clock::now();
     glActiveTexture(GL_TEXTURE0);
     if (g_pack_bytes > texpack::memory_limit()) pack_make_room(0);  // the player lowered it
+    pack_looks();
     bool worked = false;
     if (g_pack_up) for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {}  // the draws' are not this file's
-    do {
+    for (bool first = true; g_pack_up_now.size() < kPackLookFiles && (first || ms_since(t0) < kPackBudgetMs); first = false) {
         if (!g_pack_up) {
             auto u = std::make_unique<PackUpload>();
             if (!texpack::take(u->file)) break;
@@ -1833,7 +2052,6 @@ static void pack_frame() {
             continue;
         }
         if (!done) continue;
-        u.t.state = PackTex::Ready;
         if (texpack::logging()) {
             if (!run.files) run.t0 = t0;
             run.files++;
@@ -1845,15 +2063,21 @@ static void pack_frame() {
                     u.t.bytes >> 10, u.file.ms, u.ms);
         }
         texpack::release(u.file.image);
-        g_pack_tex[u.file.id] = u.t;
+        g_pack_tex[u.file.id] = u.t;  // still Loading: pack_looks() makes it Ready
+        g_pack_up_now.push_back({u.file.id, std::move(u.file.image.probes)});
         g_pack_up.reset();
-    } while (ms_since(t0) < kPackBudgetMs);
+    }
+    pack_look();
     texpack::Stats st;
     st.bytes = g_pack_bytes;
+    st.resent = g_pack_resent;
+    st.storage = gl_tex_storage_2d != nullptr;
     for (const auto& [id, t] : g_pack_tex) {
         st.shown += t.state == PackTex::Ready;
         st.loading += t.state == PackTex::Loading;
         st.failed += t.state == PackTex::Failed;
+        st.no_room += t.state == PackTex::NoRoom;
+        if (t.state == PackTex::Ready) st.kinds[t.kind]++;
     }
     texpack::set_stats(st);
     if (!texpack::logging()) return;

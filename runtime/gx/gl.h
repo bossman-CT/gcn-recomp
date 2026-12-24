@@ -78,4 +78,7 @@ bool gl_debug_enable(GLLoadProc proc);
 #endif
 using GlBufferStorageProc = void(GLAPIENTRY_GCN*)(GLenum target, GLsizeiptr size, const void* data, GLbitfield flags);
 extern GlBufferStorageProc gl_buffer_storage;
+// The same for glTexStorage2D (GL 4.2 / ARB_texture_storage), which ES 3.0 has.
+using GlTexStorageProc = void(GLAPIENTRY_GCN*)(GLenum target, GLsizei levels, GLenum format, GLsizei w, GLsizei h);
+extern GlTexStorageProc gl_tex_storage_2d;
 constexpr GLbitfield kGlMapPersistent = 0x0040, kGlMapCoherent = 0x0080, kGlClientStorage = 0x0200;

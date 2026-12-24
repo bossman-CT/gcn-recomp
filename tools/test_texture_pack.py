@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes a texture pack for testing from a texture dump (docs/graphics.md, "Texture packs").
 
-    python tools/test_texture_pack.py <dump folder> <pack folder> [--scale 4] [--plain KIND] [--bad]
+    python tools/test_texture_pack.py <dump folder> <pack folder> [--scale 4] [--plain KIND] [--bad] [--smaller KIND]
 
 Each dumped texture becomes a picture 4 times as large, each texel a square, tinted by the kind
 of file it is in, so a frame shows at a glance which kinds load:
@@ -16,7 +16,10 @@ of file it is in, so a frame shows at a glance which kinds load:
 
 In the files that bring their smaller levels, those are darker, a step for each. --plain leaves
 the colours alone and makes one kind only: with png the frames should be close to the game's
-own, and with bc7 the pack is what a real one costs. --bad damages some of the files.
+own, and with bc7 the pack is what a real one costs. --bad damages some of the files. --scale 3
+gives sizes that are not powers of two, which some drivers treat differently. --smaller gives the
+files' smaller levels nothing but black, white, or no bytes other than zero: the frames should
+look as they do without it, and the log says how many files have such levels.
 
 A pack made this way holds the game's pictures: keep it out of any repository. Needs Pillow
 and NumPy.
@@ -144,7 +147,7 @@ def bc7(a):
     return out.bytes()
 
 
-def dds(levels, kind):
+def dds(levels, kind, zero=False):
     h, w = levels[0].shape[:2]
     four = {"bc1": b"DXT1", "bc3": b"DXT5", "bc7": b"DX10", "bgra": None}[kind]
     head = struct.pack("<4s7I44x", b"DDS ", 124, 0x21007, h, w, 0, 0, len(levels))
@@ -153,7 +156,7 @@ def dds(levels, kind):
     head += struct.pack("<5I", 0x401008, 0, 0, 0, 0)
     if kind == "bc7": head += struct.pack("<5I", 98, 3, 0, 1, 0)
     code = {"bc1": bc1, "bc3": bc3, "bc7": bc7, "bgra": lambda a: a[:, :, [2, 1, 0, 3]].tobytes()}[kind]
-    return head + b"".join(code(a) for a in levels)
+    return head + b"".join(bytes(len(code(a))) if zero and l else code(a) for l, a in enumerate(levels))
 
 
 def main():
@@ -162,6 +165,7 @@ def main():
     p.add_argument("--scale", type=int, default=4)
     p.add_argument("--plain", choices=KINDS)
     p.add_argument("--bad", action="store_true")
+    p.add_argument("--smaller", choices=["black", "white", "zero"])
     o = p.parse_args()
     names = sorted(f[:-4] for f in os.listdir(o.dump) if f.startswith("tex1_") and f.endswith(".png") and "_mip" not in f)
     count, size = {}, 0
@@ -185,13 +189,15 @@ def main():
         while max(levels[-1].shape[:2]) > 1: levels.append(halve(levels[-1]))
         if not o.plain:
             for l in range(1, len(levels)): levels[l][:, :, :3] = levels[l][:, :, :3] * .85 ** l
+        if o.smaller:
+            for l in range(1, len(levels)): levels[l][:] = {"black": (0, 0, 0, 255), "white": 255, "zero": 0}[o.smaller]
         path = os.path.join(folder, name)
         if kind in ("png", "wild", "pngmip"):
             files = levels if kind == "pngmip" else levels[:1]
             for l, im in enumerate(files): Image.fromarray(im).save(path + (f"_mip{l}" if l else "") + ".png")
             size += sum(im.size for im in files)
         else:
-            data = dds(levels, kind)
+            data = dds(levels, kind, o.smaller == "zero")
             if o.bad and i % 3 == 0: data = data[:140]
             with open(path + ".dds", "wb") as f: f.write(data)
             size += len(data)

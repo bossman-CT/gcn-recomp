@@ -3,6 +3,7 @@
 #include "../menu.h"
 #include "../mods_file.h"
 #include "../platform.h"
+#include "../report.h"
 #include "../runtime.h"
 #include "../settings.h"
 #include "render.h"
@@ -15,6 +16,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -130,6 +132,7 @@ struct Index {
     std::vector<File> files;
     std::unordered_map<std::string, int> by_key;  // for each key, the file with the highest rank
     int top = 0;                                  // the highest rank there is
+    int misnamed = 0, twice = 0;                  // files left out: no texture's name, and one too many for a texture
 };
 struct Folder {
     fs::path dir;
@@ -141,6 +144,12 @@ struct Job {
     std::vector<Folder> folders;         // to read, by rank
     std::shared_ptr<const Index> index;
     std::shared_ptr<gx::TexData> tex;    // to dump, instead
+};
+// What went wrong with files, for the report: how often each thing did.
+using Counts = std::map<std::string, int>;
+struct Notes {
+    Counts reasons;  // files that are not drawn, or not with all of their levels
+    Counts dropped;  // files whose smaller levels are not used, by what those are
 };
 // Never destroyed: the threads are still running when the process ends.
 struct Shared {
@@ -154,6 +163,8 @@ struct Shared {
     int threads = 0;
     std::vector<ModFolder> mods;         // set_mods
     std::vector<ModTextures> found;      // what each has, once it is read
+    Notes notes;                         // of the files in use
+    Stats stats;                         // the renderer's
 };
 static Shared& sh() { static auto* s = new Shared; return *s; }
 static std::atomic<uint32_t> g_gen{0};  // counts the choices: work for an earlier one is dropped
@@ -211,7 +222,7 @@ static Index read_folder(const Folder& from, ModTextures& has) {
     std::sort(paths.begin(), paths.end());
     struct Mip { std::string key; int level; bool dds; const fs::path* path; };
     std::vector<Mip> mips;
-    int misnamed = 0, twice = 0;
+    int &misnamed = index.misnamed, &twice = index.twice;
     std::string example;
     for (const fs::path& p : paths) {
         std::string key;
@@ -270,6 +281,8 @@ static std::shared_ptr<const Index> read_folders(const std::vector<Folder>& fold
         const int rank = (int)mod_of.size();
         ModTextures h;
         Index one = read_folder(from, h);
+        all->misnamed += one.misnamed;
+        all->twice += one.twice;
         for (auto& [key, id] : one.by_key) {
             const auto [at, fresh] = all->by_key.emplace(key, (int)all->files.size());
             if (!fresh) {
@@ -306,20 +319,24 @@ static bool read_picture(const fs::path& p, Image& out, std::string& why) {
     return decode(file.data(), file.size(), out, why);
 }
 
-static void check_levels(const File& f, Image& im) {
-    if (!drop_empty_levels(im)) return;
-    fprintf(stderr, "[textures] %s: its level %zu is empty. The levels before it are used.\n", f.name.c_str(), im.levels.size());
+static void check_levels(const File& f, Image& im, Notes& notes) {
+    if (const char* what = drop_bad_levels(im, f.arb)) {
+        fprintf(stderr, "[textures] %s: its level %zu is %s. The levels before it are used.\n", f.name.c_str(), im.levels.size(), what);
+        notes.dropped[what]++;
+    }
+    probe_levels(im);
 }
 
-static bool load_file(const File& f, Image& out) {
+static bool load_file(const File& f, Image& out, Notes& notes) {
     std::string why;
     try {
         if (!read_picture(f.path, out, why)) {
             fprintf(stderr, "[textures] %s: %s. The game's own texture is drawn.\n", f.name.c_str(), why.c_str());
+            notes.reasons[why]++;
             return false;
         }
         if (out.levels.size() > 1) {
-            check_levels(f, out);
+            check_levels(f, out, notes);
             return true;
         }
         // Its smaller levels, each a file of its own, as far as they go without a gap.
@@ -335,16 +352,18 @@ static bool load_file(const File& f, Image& out) {
             }
             if (!why.empty()) {
                 fprintf(stderr, "[textures] %s: %s. The levels before it are used.\n", utf8(path.filename()).c_str(), why.c_str());
+                notes.reasons["a smaller level's file: " + why]++;
                 break;
             }
             const size_t size = mip.levels[0].size;
             out.levels.push_back({w, h, out.data.size(), size});
             out.data.insert(out.data.end(), mip.data.begin(), mip.data.begin() + size);
         }
-        check_levels(f, out);
+        check_levels(f, out, notes);
         return true;
     } catch (const std::exception& e) {
         fprintf(stderr, "[textures] %s: %s. The game's own texture is drawn.\n", f.name.c_str(), e.what());
+        notes.reasons["an error while it was read"]++;  // the message can have a path in it
         out = Image();
         return false;
     }
@@ -408,10 +427,13 @@ static void worker() {
         const auto t0 = std::chrono::steady_clock::now();
         Loaded r;
         r.id = j.id;
-        r.ok = load_file(j.index->files[(size_t)j.id], r.image);
+        Notes notes;
+        r.ok = load_file(j.index->files[(size_t)j.id], r.image, notes);
         r.ms = ms_since(t0);
         lock.lock();
         if (j.gen != g_gen) continue;
+        for (const auto& [why, n] : notes.reasons) s.notes.reasons[why] += n;
+        for (const auto& [what, n] : notes.dropped) s.notes.dropped[what] += n;
         s.held += r.image.data.size();
         s.done.push_back(std::move(r));
     }
@@ -464,6 +486,8 @@ bool poll() {
         s.done.clear();
         s.index.reset();
         s.index_new = false;
+        s.notes = Notes();
+        s.stats = Stats();
         s.room.notify_all();
         reading = want > 0 || !s.mods.empty();
         if (reading) {
@@ -533,30 +557,104 @@ void release(const Image& image) {
 
 size_t memory_limit() { return (size_t)s_memory.get() << 20; }
 
-static std::atomic<int> g_shown{0}, g_loading{0}, g_failed{0};
-static std::atomic<size_t> g_bytes{0};
-void set_stats(const Stats& s) {
-    g_shown = s.shown;
-    g_loading = s.loading;
-    g_failed = s.failed;
-    g_bytes = s.bytes;
+void set_stats(const Stats& st) {
+    Shared& s = sh();
+    std::lock_guard<std::mutex> lock(s.m);
+    s.stats = st;
+}
+static Stats stats() {
+    Shared& s = sh();
+    std::lock_guard<std::mutex> lock(s.m);
+    return s.stats;
+}
+void count_reason(const std::string& why) {
+    Shared& s = sh();
+    std::lock_guard<std::mutex> lock(s.m);
+    s.notes.reasons[why]++;
+}
+// `why` with "W x H" for each size in it, so that the report counts one reason and not one for each size.
+static std::string any_size(const std::string& why) {
+    std::string out;
+    const auto digits = [&](size_t at) {
+        size_t n = 0;
+        while (at + n < why.size() && why[at + n] >= '0' && why[at + n] <= '9') n++;
+        return n;
+    };
+    for (size_t i = 0; i < why.size();) {
+        const size_t w = digits(i), h = w && i + w < why.size() && why[i + w] == 'x' ? digits(i + w + 1) : 0;
+        if (h) out += "W x H", i += w + 1 + h;
+        else out.append(why, i, std::max<size_t>(w, 1)), i += std::max<size_t>(w, 1);
+    }
+    return out;
 }
 static const bool s_perf = [] {
     menu::perf_lines([](std::vector<std::string>& out) {
         const bool pack = s_pack.value() != 0;
         if (!pack && !g_with_mods) return;
+        const Stats st = stats();
         char s[96];
         snprintf(s, sizeof s, "%s: %d loaded, %d waiting, %zu of %d MB",
-                 !g_with_mods ? "texture pack" : pack ? "texture pack and mods" : "textures of mods", g_shown.load(),
-                 g_loading.load(), g_bytes.load() >> 20, (int)s_memory.value());
+                 !g_with_mods ? "texture pack" : pack ? "texture pack and mods" : "textures of mods", st.shown, st.loading,
+                 st.bytes >> 20, (int)s_memory.value());
         out.push_back(s);
-        if (const int n = g_failed.load()) {
+        if (const int n = st.failed) {
             snprintf(s, sizeof s, "%d of its files cannot be drawn: the log says why", n);
             out.push_back(s);
         }
     });
     return true;
 }();
+
+// The report's part (Help > Report a problem): numbers and reasons, never a file's name or a
+// folder. Empty with Original and no mod that has textures. Main thread.
+static std::string report_text() {
+    const int picked = s_pack.value();
+    if (!picked && !g_with_mods) return "";
+    Shared& s = sh();
+    std::lock_guard<std::mutex> lock(s.m);
+    char line[256];
+    std::string out;
+    const auto add = [&] { out += (out.empty() ? "" : "\n") + std::string(line); };
+    if (!s.index) {
+        snprintf(line, sizeof line, "The folder is not read yet.");
+        add();
+        return out;
+    }
+    const Stats& st = s.stats;
+    snprintf(line, sizeof line, "Files: %zu for textures%s. Left out: %d without a texture's name, %d duplicates", s.index->files.size(),
+             !g_with_mods ? "" : picked ? " (pack and mods)" : " (mods)", s.index->misnamed, s.index->twice);
+    add();
+    snprintf(line, sizeof line, "Of the textures drawn: %d loaded, %d waiting, %d failed, %d without room", st.shown, st.loading,
+             st.failed, st.no_room);
+    add();
+    static const char* const kinds[] = {"PNG", "DDS RGBA8", "DDS BC1", "DDS BC2", "DDS BC3", "DDS BC7"};
+    std::string by;
+    for (int k = 0; k < 6; k++)
+        if (st.kinds[k]) by += (by.empty() ? "" : ", ") + std::to_string(st.kinds[k]) + " " + kinds[k];
+    if (!by.empty()) out += "\nLoaded: " + by;
+    snprintf(line, sizeof line, "Memory: %zu of %d MB. Storage: %s. Sent again whole: %d", st.bytes >> 20, (int)s_memory.value(),
+             st.storage ? "glTexStorage2D" : "glTexImage2D", st.resent);
+    add();
+    int dropped = 0;
+    std::string what;
+    for (const auto& [w, n] : s.notes.dropped) {
+        dropped += n;
+        what += (what.empty() ? "" : ", ") + std::to_string(n) + " " + w;
+    }
+    if (dropped) out += "\nSmaller levels not used in " + std::to_string(dropped) + " files: " + what;
+    // The most frequent first.
+    std::vector<std::pair<int, std::string>> why;
+    Counts reasons;
+    for (const auto& [w, n] : s.notes.reasons) reasons[any_size(w)] += n;
+    for (const auto& [w, n] : reasons) why.emplace_back(-n, w);
+    std::sort(why.begin(), why.end());
+    constexpr size_t kMost = 5;
+    for (size_t i = 0; i < why.size() && i < kMost; i++)
+        out += "\n- " + std::to_string(-why[i].first) + "x " + mods::printable(why[i].second);
+    if (why.size() > kMost) out += "\n- other reasons: " + std::to_string(why.size() - kMost);
+    return out;
+}
+static const bool s_report = [] { report::add_part("Texture pack", report_text); return true; }();
 
 // ---------------------------------------------------------------------------
 // The dump

@@ -1321,9 +1321,11 @@ a frame. `tests/texture_cache_test.cpp` tests that a changed palette changes the
 also covers unused entries between them. If a game changes only those, the cached texture keeps
 its first name; a `$` is the way round that.
 
-**Files.** PNG through stb_image, and DDS with BC1, BC2, BC3, BC7 or 32-bit RGBA and its
+**Files.** PNG through stb_image, and DDS with BC1, BC2, BC3, BC7 or 24-bit or 32-bit color, and its
 mipmaps. The GPU takes the compressed forms as they are, so they need no decoding, and less
-memory: a DDS is used if both are there. A PNG with no smaller levels gets them from the GPU.
+memory: a DDS is used if both are there. A PNG with no smaller levels gets them from the GPU. A
+DDS has smaller levels only if its header has the flag for them, whatever its count says, and a
+count of 0 with the flag is a full set. An emulator reads the header the same way.
 
 **Loading.** The first draw of a texture that has a file asks for it, and one to three threads
 read and decode. The renderer uploads what is ready in slices of about 1 MB, for 2 ms a frame,
@@ -1350,10 +1352,41 @@ palettes they are read through. A swapped picture (above) wins over a pack's.
 gets one line in the log, and the game's texture stays. The performance overlay counts them.
 The renderer asks the driver after each slice whether it took it (`pack_check`), since a texture
 with a refused slice is black. A compressed file then starts again with each level in one call.
-If the driver refuses that too, the game's texture stays. `GCN_TEXPACK_FAIL` tests both
-(`diagnostics.md`). A smaller level with nothing in it but zeros is not used, nor are the ones
-after it (`drop_empty_levels`): it would be black, and an emulator that uses a file's smaller
-levels only where the game has mipmaps may never show it.
+If the driver refuses that too, the game's texture stays.
+
+**Drivers that draw a texture black without an error.** One was found: AMD's for Windows
+(25.10, an integrated GPU). It took storage from `glTexImage2D` with a compressed format and no
+picture, then slices with `glCompressedTexSubImage2D`. There was no GL error, and
+`glGetCompressedTexImage` gave the right bytes back. But draws got black, on every level, for many
+pictures with a level whose side is neither a multiple of 4 nor a power of two: 300x180 from two
+levels on, 640x480 and 96x96 from five, 640x448 from six, 1022x510 from nine. Other pictures were
+right. It was the same for BC1, BC2, BC3 and BC7.
+Storage from `glTexStorage2D` is right there, and it is what the renderer uses. GL has it from 4.2
+or with `ARB_texture_storage`. Only without it does `glTexImage2D` make the storage.
+
+Because no question to the driver finds such a fault, each file is also drawn once before the game's
+draws use it (`pack_look`): 16 texels of each level, the files of one frame together, read back a
+few frames later without a wait. The loader's thread has decoded the same texels (`probe_levels`; its
+decoder gives the same BC7 values as two GPUs, and BC1 to BC3 within 7 of 255). If two or more
+texels of a level are far off, a compressed file goes up again a level at a time, and if that
+helps, the later files go that way from the start. If it does not help, the game's texture stays.
+`GCN_TEXPACK_STORAGE=0` and `GCN_TEXPACK_FAIL` test all of this (`diagnostics.md`).
+
+**Smaller levels that are not the picture's.** Some packs have smaller levels with nothing in
+them, or black ones. An emulator that uses a file's smaller levels only where the game has mipmaps
+may never show them, but here a picture that is drawn small would be black. The loader's thread
+compares each level with the one before it (`drop_bad_levels`): the mean colors and alpha of 8 x 8
+parts. It drops a level that has only zero bytes, one that has less than a quarter of the light or the
+alpha of the level before it, one with nothing in it under a level with bright texels (a night sky is dark
+in the mean), and one with quite different colors, and the levels after it. A
+picture that is dark has dark smaller levels and keeps them. A wrong answer costs only
+sharpness or a little shimmer. Two things are left alone: levels under 4 texels a side, and the levels
+of a file with `_arb`, of which only the ones with zero bytes go.
+
+**The report.** Help > Report a problem has the pack's state (`report::add_part`): the files found, how
+many are loaded, waiting, failed or without room, the loaded ones by format, the memory, how many went
+up a second time, the smaller levels that are not used, and the most frequent reasons. It has no
+file name and no folder. With Original it is not there.
 
 **The dump** (Developer > Textures, `dev.dump_textures`) writes each texture that the game draws
 as `<save folder>/texture-dump/<disc ID>/<name>.png`, each level a file, and leaves a file that

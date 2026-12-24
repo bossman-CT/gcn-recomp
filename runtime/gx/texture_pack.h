@@ -55,20 +55,34 @@ struct Level {
     uint32_t w, h;
     size_t offset, size;  // into Image::data
 };
+// What one texel must be on the GPU: how the renderer sees that a driver's upload worked.
+struct Probe { uint8_t rgba[4]; };
+constexpr uint32_t kProbes = 16;  // of each level
 struct Image {
     Format format = Format::RGBA8;
+    bool png = false;           // from a PNG, for the report
     std::vector<Level> levels;  // the largest first, each half the one before; row 0 the top
     std::vector<uint8_t> data;
+    std::vector<Probe> probes;  // probe_levels: kProbes for each level
 };
 size_t level_bytes(Format f, uint32_t w, uint32_t h);
 constexpr uint32_t kMaxSide = 8192;  // a larger picture is refused before it is decoded
 // A PNG (one level) or a DDS (BC1, BC2, BC3, BC7 or 32-bit RGBA/BGRA, with its mipmaps) from
 // memory. False, with why, for anything else and for a file that is cut short.
 bool decode(const uint8_t* file, size_t n, Image& out, std::string& why);
-// Drops the first smaller level whose bytes are all zero, and the ones after it, unless the
-// level before it is all zero too: the file has room for the level and no picture in it. True
-// if there was one.
-bool drop_empty_levels(Image& im);
+// The 4x4 texels of a block of a compressed format, row by row.
+void decode_block(Format f, const uint8_t* block, uint8_t out[16][4]);
+// Drops the first smaller level that cannot be a smaller size of the level before it, and the
+// ones after it, and says why; null if there is none. That is:
+//   - a level with nothing in it: its bytes are all zero, and those of the level before it are
+//     not. The file has room for the level and no picture in it;
+//   - unless `arbitrary` (the name says "_arb": the levels are pictures of their own), a level
+//     that is black or see-through where the level before it is not, or of other colours. A
+//     dark picture has dark smaller levels and keeps them, and so does a picture that gets
+//     darker level by level. Levels under 4 texels a side are not looked at.
+const char* drop_bad_levels(Image& im, bool arbitrary);
+// Fills im.probes.
+void probe_levels(Image& im);
 
 // ---- the textures of mods ----
 struct ModFolder {
@@ -105,8 +119,17 @@ bool take(Loaded& out);           // the next one that is done
 void release(const Image& image); // its memory is free again: call once for each one taken
 size_t memory_limit();            // what the pack's textures may take on the GPU, in bytes
 bool logging();                   // GCN_TEXPACK_LOG
-struct Stats { int shown = 0, loading = 0, failed = 0; size_t bytes = 0; };
-void set_stats(const Stats& s);   // for the performance overlay
+struct Stats {
+    int shown = 0, loading = 0, failed = 0, no_room = 0;
+    int resent = 0;               // compressed files that went up a level at a time, since the driver's
+                                  // first answer was an error or a wrong picture
+    int kinds[6] = {};            // of `shown`: PNG, then DDS by Format
+    bool storage = false;         // the driver has glTexStorage2D
+    size_t bytes = 0;
+};
+void set_stats(const Stats& s);   // for the performance overlay and the report
+// Counts why a file is not drawn as it should be, for the report: a few words with no name in them.
+void count_reason(const std::string& why);
 
 // ---- the dump (Developer > Textures) ----
 bool dumping();

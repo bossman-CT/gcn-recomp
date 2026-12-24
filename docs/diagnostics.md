@@ -1169,7 +1169,11 @@ the longest time that one frame spent on the pack. `GCN_TEXLOG`'s lines have eac
 name in a pack (`name=`).
 
 `GCN_TEXPACK_FAIL=1` acts as if the graphics driver refused every slice of a compressed file, so
-each goes up a level at a time. With `2` every upload fails, so the game's textures stay.
+each goes up a level at a time. With `2` every upload fails, so the game's textures stay. `3` acts as
+if the driver drew each compressed file wrong until it goes up a level at a time, and `4` as if it
+drew every file wrong, so the game's textures stay. `GCN_TEXPACK_STORAGE=0` makes the storage with
+`glTexImage2D` as if the driver had no `glTexStorage2D`: one driver then draws some sizes black, and
+the check must find it (`graphics.md`, "Texture packs").
 
 The texture cache checks a texture's texels once per frame, assuming a game does not rewrite
 a texture between two draws of one frame. `GCN_TEXHASH_ALWAYS=1` checks on every lookup; if
