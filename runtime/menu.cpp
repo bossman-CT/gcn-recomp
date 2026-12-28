@@ -23,7 +23,10 @@ void button(const char* path, const char* label, void (*fn)(), const char* help,
     button_list().push_back(Button{path, label, help, confirm, fn, settings::next_order()});
 }
 
-void note(const char* path, const char* text) { note_list().push_back(Note{path, text, settings::next_order()}); }
+void note(const char* path, const char* text) { note_list().push_back(Note{path, text, settings::next_order(), nullptr}); }
+void note(const char* path, const char* (*text)()) {
+    note_list().push_back(Note{path, nullptr, settings::next_order(), text});
+}
 
 void layout(const char* path, std::initializer_list<const char*> children) {
     auto& v = layouts()[path];

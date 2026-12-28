@@ -25,6 +25,10 @@ void button(const char* path, const char* label, void (*fn)(), const char* help 
 // A line of text at `path`, wrapped to the page: what a page needs said that no setting
 // says, such as where the game keeps a setting of its own.
 void note(const char* path, const char* text);
+// The same with a text that can change: `text` is asked each time the page is drawn, on the main
+// thread, and returns null for no line now. For what a setting says about itself right now, such
+// as why it does nothing.
+void note(const char* path, const char* (*text)());
 
 // The order of a menu's pages (path "Graphics") or of a page's sections ("Graphics/Display"):
 // these first, in this order, then the rest alphabetically.
@@ -88,6 +92,7 @@ const std::vector<Button>& buttons();
 struct Note {
     const char *path, *text;
     uint32_t order;
+    const char* (*live)();  // the text now, in place of `text`; null for a fixed one
 };
 const std::vector<Note>& notes();
 // `children` sorted by layout() for `path`, then alphabetically.

@@ -508,7 +508,9 @@ static void draw_section(const Section& sec, float scale) {
         }
         after_button = false;
         if (e.setting) draw_setting(*e.setting, scale);
-        else if (e.note) ImGui::TextWrapped("%s", e.note->text);
+        else if (e.note) {
+            if (const char* text = e.note->live ? e.note->live() : e.note->text) ImGui::TextWrapped("%s", text);
+        }
         else if (e.draw) e.draw->fn();
     }
 }
