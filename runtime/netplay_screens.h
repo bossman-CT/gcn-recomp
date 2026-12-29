@@ -12,7 +12,9 @@
 // Test switches:
 //   GCN_NETPLAY_SHOT=<dir>     a picture of each different state of the two screens
 //   GCN_NETPLAY_PRESS=<name>   presses that button once it is there: host, join (the code in
-//                              GCN_NETPLAY_CODE), again, alone, cancel, quit
+//                              GCN_NETPLAY_CODE), show (the code), check (the connection again), again,
+//                              alone, cancel, quit
+//   GCN_NETPLAY_PASTE=<text>   pastes it into the field for a code, "\n" for a new line
 #pragma once
 
 namespace netplay_screens {

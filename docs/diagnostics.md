@@ -158,6 +158,7 @@ switches check it without a person:
 - `GCN_MENU_OPEN=<frame>[:<menu>]` opens it at that presented frame, on that top menu.
 - `GCN_MENU_SHOT=<dir>`, with it, waits until the guest is paused, writes a picture of each
   top menu to `<dir>/menu_<n>_<name>.png` (the last frame with the menu over it), then quits.
+- `GCN_MENU_ASK=<label>` opens the question of the button with that label, when the menu draws it.
 - `GCN_MENU_SCROLL=<pixels>`, with `GCN_MENU_SHOT`, scrolls each page that far (as far as it
   goes), so the pictures show what is below the top of a long page.
 
@@ -307,8 +308,9 @@ from the secret and a nonce of each side, and every later packet ends in a 16-by
   nowhere.
 - Before the host has proved that it has the secret, the joiner sends only the protocol, a nonce and the
   tag. Then READY takes the build's ID and name, and a digest for the disc and for each check
-  (HMAC under the session's key). A refusal names the check that differs and the host's value; the
-  joiner adds its own value on its own screen. No path goes to the other side.
+  (HMAC under the session's key). A refusal holds a number for the reason, the place of the check that
+  differs and the host's version name. Each side shows its own value only. No path goes to the
+  other side.
 - Five wrong codes from one address (one /48 for IPv6) make that address wait for a minute. The
   same proof again is no new try. The host remembers 4,096 addresses, and one that waits is never
   dropped from the table. There is no limit for all addresses together, since strangers could use it to
@@ -361,6 +363,19 @@ no router mapping. A joiner given an address that is not on this PC without
 **The handshake** refuses, with a message naming what differs: another protocol version,
 another build ID (both versions named), another disc, or a check a game added with
 `netplay::add_check` (a host setting its hooks let the guest see).
+
+- **Only a number crosses the network** (`Refusal` in `netplay.cpp`). Each side writes the text itself,
+  so a false host cannot put its own words, or a link, on the joiner's screen. The one text is the
+  version's name. It is shown in quotes as the friend's, and only when it has 80 characters
+  or fewer, no sign that a version's name does not need, and dots only between digits. Any other name
+  shows as "unknown".
+- **Who is older.** When both names start with `vX.Y.Z`, the text says which side is older and what that
+  player does (`netplay::set_update_help`). Otherwise it names both versions and where to get one.
+- **Both sides see it.** The host's screen says why the last player did not get in, and the host waits on.
+- **Another protocol.** Protocol 7 introduced the numbers. The layouts of HELLO and REJECT now stay the same in
+  later protocols. A host answers a joiner of protocol 6 or lower with a text, the only thing
+  that such a joiner can show. A joiner that gets a text from a host of protocol 6 does not show it, and says
+  that the friend's version is older.
 
 - The build ID is made at build time by `tools/build_id.py`: a hash of the runtime, the
   recompiler, `CMakeLists.txt` and the game's tables, symbols, sources and top
@@ -417,7 +432,8 @@ after each, and exits 0 when all held. `--netplay-squat-test` does what a strang
 waiting host: hellos, proofs with another address's cookie, wrong codes from one address and from
 many. Then the real joiner joins, is dropped after a silence, joins again, is refused for a check that
 differs and joins once more, while packets with a wrong tag change nothing. It also
-checks that a proof says nothing about the joiner, and that 100,000 guesses from other addresses end
+checks that a proof says nothing about the joiner, that no text of a false host reaches the screen,
+and that 100,000 guesses from other addresses end
 no address's wait. It also checks
 SHA-256, HMAC and PBKDF2 against their published test vectors. Neither test needs a disc or opens a
 socket.
@@ -446,12 +462,19 @@ boot, so the page starts the program again with the request in the environment v
 `GCN_NETPLAY_START` (`host`, `host:<port>`, `join:<code>`, or `alone` for no session). The new
 process opens the window first and connects on a thread, so the window answers while it waits:
 
-- The host's screen has the connection check, the code, **Copy invite** (the version, where to
-  get it and the code; a game project gives the text with `netplay::set_invite`), a second code for a
-  player on the same network, the progress and Cancel. A host waits an hour, a joiner 90 s.
+- The host's screen has **Copy invite** (the version, where to get it and the code; a game project gives
+  the text with `netplay::set_invite`), the code, a second code for a player on the same network, the
+  progress, Cancel and the connection check. Both codes are hidden until the host presses Show the code,
+  because they hold the address and the secret. Check again starts the check from the beginning.
+  A host waits an hour, a joiner 90 s.
 - A session that cannot start or that ends shows why in words, and offers to try again, to play
   offline or to quit. After a match, either player can host the next one there. The exit codes below are for a session started on the command line, which
   has no screens and prints as before. `GCN_NETPLAY_SCREENS=1` gives it the screens.
+- When the player pastes a whole invite, its version line is compared at once
+  (`netplay::invite_warning`), before the program starts again.
+- During a session the menu shows each `AffectsGuest` setting with the value in force, disabled, with
+  "(the host's)" beside it. A setting that its own `enabled_if` turns off keeps its own reason. Reset and Quit
+  ask with a text that says that the match ends for both.
 
 `python tools/netplay_menu_test.py <game> <folder> [case ...]` runs both sides this way with
 hidden windows and a fake router, reads their logs and leaves pictures of the screens.
@@ -502,7 +525,9 @@ To test without a network or a second PC:
 | `GCN_NETPLAY_LOOPBACK=1` | an online session that stays on this PC: every socket binds 127.0.0.1, a code's address becomes 127.0.0.1, and no router is asked but the one the switches below name. Set it in each test of the menu's sessions |
 | `GCN_NETPLAY_START=<request>` | starts the session that the menu would start (above) |
 | `GCN_NETPLAY_SHOT=<folder>` | writes a picture of each different state of the netplay screens |
-| `GCN_NETPLAY_PRESS=<name>` | presses that button of the page or the screens when it is there: `host`, `join` (the code in `GCN_NETPLAY_CODE`), `again`, `alone`, `cancel`, `quit` |
+| `GCN_NETPLAY_PRESS=<name>` | presses that button of the page or the screens when it is there: `host`, `join` (the code in `GCN_NETPLAY_CODE`), `ask-join` (the question, with the code in the field), `show`, `check`, `again`, `alone`, `cancel`, `quit` |
+| `GCN_NETPLAY_PASTE=<text>` | pastes the text into the field for a friend's code, `\n` for a new line |
+| `GCN_NETPLAY_TEST_VERSION=<name>`, `GCN_NETPLAY_TEST_PROTOCOL=<n>` | with `GCN_NETPLAY_LOOPBACK`, this side says that it is that version, with a build ID of its own, or speaks that protocol: a test of the refusals with one build |
 | `GCN_NETPLAY_PRIVATE_LOG=1` | with `GCN_NETPLAY_LOOPBACK`, prints only what a real session from the menu prints: no code |
 | `GCN_NETPLAY_RECORD=<file>` | the record goes there, for two instances in one folder |
 | `GCN_EXIT_AT_FRAME=<n>` | stops cleanly at the end of submitted frame n, netplay or not: give both sides the same n |

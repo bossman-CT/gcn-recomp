@@ -36,11 +36,15 @@ static void wrapped(const ImVec4& c, const std::string& s) {
     ImGui::PopStyleColor();
 }
 
-// The game's own word on online play (netplay::set_notice), first on the page and on each screen.
+// The game's own word on online play (netplay::set_notice), first on the page and on each screen, and
+// the version, which two players compare when a join is refused.
 static void draw_notice() {
-    if (!netplay::notice()) return;
-    wrapped(kNote, netplay::notice());
-    ImGui::Spacing();
+    if (netplay::notice()) {
+        wrapped(kNote, netplay::notice());
+        ImGui::Spacing();
+    }
+    if (!netplay::notice() || !strstr(netplay::notice(), netplay::version_label()))
+        ImGui::TextDisabled("Your version: %s", netplay::version_label());
 }
 
 // GCN_NETPLAY_PRESS: whether the test presses this button.
@@ -68,9 +72,21 @@ static void start_pending() {
 }
 
 static char g_code[64];
+// What is wrong with the version in the pasted invite, and the code that came with it.
+static std::string g_invite_warning, g_invite_code;
+static bool other_version() { return !g_invite_warning.empty() && g_invite_code == g_code; }
+static void take_text(const char* text) {
+    snprintf(g_code, sizeof g_code, "%s", netplay::find_code(text).c_str());
+    g_invite_warning = netplay::invite_warning(text);
+    g_invite_code = g_code;
+}
+
+static const char kJoinerAddress[] = "You connect directly to your friend's PC, so your friend can see your internet address. "
+                                     "Join only a person you trust.";
 
 // The field for a friend's code. True when the player asks to join with a good one.
 static bool code_field() {
+    bool pasted = false;
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18);
     const bool enter = ImGui::InputTextWithHint("##code", "Your friend's code", g_code, sizeof g_code,
                                                 ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_EnterReturnsTrue);
@@ -78,9 +94,19 @@ static bool code_field() {
     if (ImGui::Button("Paste")) {
         // The code alone, or the whole invite with the code in it.
         if (char* clip = SDL_GetClipboardText()) {
-            snprintf(g_code, sizeof g_code, "%s", netplay::find_code(clip).c_str());
+            take_text(clip);
+            pasted = true;
             SDL_free(clip);
         }
+    }
+    // GCN_NETPLAY_PASTE=<text>, "\\n" for a new line: a test pastes it, with no clipboard.
+    static const char* paste = getenv("GCN_NETPLAY_PASTE");
+    if (paste) {
+        std::string text = paste;
+        for (size_t at; (at = text.find("\\n")) != std::string::npos;) text.replace(at, 2, "\n");
+        take_text(text.c_str());
+        pasted = true;
+        paste = nullptr;
     }
     std::string why;
     const bool good = g_code[0] && netplay::check_code(g_code, why);
@@ -89,7 +115,10 @@ static bool code_field() {
     const bool join = ImGui::Button("Join") || (enter && good);
     ImGui::EndDisabled();
     if (g_code[0] && !good) wrapped(kNote, why);
-    return join;
+    if (other_version()) wrapped(kBad, g_invite_warning);
+    ImGui::TextWrapped("%s", kJoinerAddress);
+    if (pasted) ImGui::SetScrollHereY(1.0f);  // what is said about it can be below the window's edge
+    return join || (good && pressed("ask-join"));
 }
 
 static void draw_page() {
@@ -97,8 +126,12 @@ static void draw_page() {
         const netplay::Status st = netplay::status();
         ImGui::TextWrapped("You play online as player %d.", st.host ? 1 : 2);
         ImGui::Text("Ping %.0f ms, input delay %.0f ms", st.ping_ms, st.delay * 1000.0 / 120);
+        if (const char* note = netplay::page_note(true)) ImGui::TextWrapped("%s", note);
+        ImGui::TextWrapped("Settings that change the game are the host's in this match. The menu shows them with \"(the host's)\".");
+        ImGui::Spacing();
         if (ImGui::Button("Leave the match"))
             menu::ask("Leave the match? It ends for both players.", [] { restart(Choice::Alone); });
+        ImGui::TextDisabled("Your version: %s", netplay::version_label());
         return;
     }
     draw_notice();
@@ -129,7 +162,14 @@ static void draw_page() {
     ImGui::Spacing();
     if (code_field()) {
         g_pending = std::string("join:") + g_code;
-        menu::ask("Start the game again and join your friend's match?", start_pending);
+        static std::string question;
+        question = std::string(other_version() ? g_invite_warning + "\n\n" : "") + kJoinerAddress +
+                   (other_version() ? "\n\nStart the game again and try to join all the same?" : "\n\nStart the game again and join your friend's match?");
+        menu::ask(question.c_str(), start_pending);
+    }
+    if (const char* note = netplay::page_note(false)) {
+        ImGui::Spacing();
+        ImGui::TextWrapped("%s", note);
     }
 }
 
@@ -197,7 +237,7 @@ static void draw_check(const netplay::Status& st) {
     else if (r.mapped) wrapped(kGood, "OK: your router (" + r.method + ") sends UDP port " + port + " to this PC.");
     else
         wrapped(kBad, "Your router did not open the port. Your friend can probably not reach you. Do one of these: turn on "
-                      "UPnP in your router's settings and try again; forward UDP port " + port + " to " + pc +
+                      "UPnP in your router's settings and select Check again; forward UDP port " + port + " to " + pc +
                       " in your router's settings; or let your friend host. If you forwarded the port already, go on.");
     if (r.behind_nat)
         wrapped(kBad, "Your router has no public address of its own: another router, or your provider, stands between it "
@@ -219,8 +259,21 @@ static void draw_check(const netplay::Status& st) {
                        "firewall on this PC or your provider can still stop them. Only your friend's try shows that it works.");
 #ifdef _WIN32
     ImGui::TextWrapped("If Windows asks about the firewall, allow the program for the kind of network you are on. Windows "
-                       "Settings > Network & internet says which it is: Private or Public.");
+                       "Settings > Network & internet says which it is: Private or Public. If you gave another answer before, "
+                       "Windows may not ask again. Then open %s, and allow this game there.", netplay::firewall_page());
 #endif
+}
+
+// Something about the connection was not good, and the player may mend it while the host waits.
+static bool can_check_again(const netplay::Status& st) {
+    return st.reach.done && ((!st.reach.mapped && !st.reach.direct) || !st.reach.public_ok);
+}
+
+// A code with its secret and its address hidden: the prefix stays.
+static std::string hidden(std::string code) {
+    for (size_t i = code.find('-') + 1; i < code.size(); i++)
+        if (code[i] != '-') code[i] = '*';
+    return code;
 }
 
 Choice draw_connect() {
@@ -244,21 +297,31 @@ Choice draw_connect() {
         return c;
     }
     if (st.host) {
-        draw_check(st);
+        if (can_check_again(st) || st.reach.behind_nat) wrapped(kBad, "Your friend can probably not reach you. See Your connection below.");
+        if (!st.turned_away.empty()) wrapped(kBad, st.turned_away);
+        // Hidden until the host asks: a stream or a shared screen would show the address to everybody.
+        static bool show;
         if (!st.code.empty()) {
-            ImGui::SeparatorText("The code for your friend");
+            ImGui::SeparatorText("The invite for your friend");
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.5f, 0.25f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.2f, 0.62f, 0.31f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.24f, 0.72f, 0.36f, 1.0f));
             ImGui::SetWindowFontScale(1.6f);
-            ImGui::TextUnformatted(st.code.c_str());
-            ImGui::SetWindowFontScale(1.0f);
             copy_button("Copy invite", netplay::invite_text(st.code), copied_invite);
+            ImGui::SetWindowFontScale(1.0f);
+            ImGui::PopStyleColor(3);
+            ImGui::TextUnformatted((show ? st.code : hidden(st.code)).c_str());
+            ImGui::SameLine();
+            if (ImGui::Button(show ? "Hide the code###show" : "Show the code###show") || pressed("show")) show = !show;
             ImGui::SameLine();
             copy_button("Copy the code only", st.code, copied_code);
-            wrapped(kNote, "The code contains your internet address. Send it only to your friend, in a private message. "
-                           "Do not post it in public and do not show it in a stream. The next match has another code.");
+            wrapped(kNote, "The invite and the code contain your internet address. Send them only to your friend, in a private "
+                           "message. Do not post them in public, and do not show the code in a stream. The next session has "
+                           "another code.");
         }
         if (!st.lan_code.empty()) {
             ImGui::TextDisabled("On your own network (same router), your friend takes this code:");
-            ImGui::TextUnformatted(st.lan_code.c_str());
+            ImGui::TextUnformatted((show ? st.lan_code : hidden(st.lan_code)).c_str());
             ImGui::SameLine();
             ImGui::PushID("lan");
             copy_button("Copy", st.lan_code, copied_lan);
@@ -286,6 +349,11 @@ Choice draw_connect() {
     if (!st.note.empty()) wrapped(kNote, st.note);
     ImGui::Spacing();
     if (ImGui::Button("Cancel") || pressed("cancel")) c = Choice::Alone;
+    if (st.host && st.step == Step::Waiting && can_check_again(st)) {
+        ImGui::SameLine();
+        if (ImGui::Button("Check again") || pressed("check")) c = Choice::Again;  // the same request from the start
+    }
+    if (st.host) draw_check(st);
     ImGui::End();
     return c;
 }

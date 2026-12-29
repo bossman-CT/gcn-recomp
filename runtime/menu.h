@@ -21,6 +21,8 @@ namespace menu {
 // memory, which only the guest thread may do (settings::on_guest_frame).
 void button(const char* path, const char* label, void (*fn)(), const char* help = nullptr,
             const char* confirm = nullptr);
+// The same with a question that can change: `confirm` is asked each time the question is drawn.
+void button(const char* path, const char* label, void (*fn)(), const char* help, const char* (*confirm)());
 
 // A line of text at `path`, wrapped to the page: what a page needs said that no setting
 // says, such as where the game keeps a setting of its own.
@@ -87,6 +89,7 @@ struct Button {
     const char *path, *label, *help, *confirm;
     void (*fn)();
     uint32_t order;
+    const char* (*confirm_now)() = nullptr;  // the question now, in place of `confirm`
 };
 const std::vector<Button>& buttons();
 struct Note {

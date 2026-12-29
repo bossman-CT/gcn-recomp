@@ -2,6 +2,7 @@
 // renderer, the sound). A game's own entries come from its SOURCES. See overlay.h.
 #include "overlay.h"
 #include "menu.h"
+#include "netplay.h"
 #include "report.h"
 #include "settings.h"
 #include "update.h"
@@ -27,11 +28,19 @@ static void resume() { close(); }
 static void reset() { reset_console(); }
 static void quit() { request_quit(); }
 
+// In a netplay session both end the match, and there is no progress to lose: it plays on a card of its own.
+static const char* reset_question() {
+    return netplay::active() ? "Reset the console? This ends the match for both players." : "Reset the console? Anything not saved in the game is lost.";
+}
+static const char* quit_question() {
+    return netplay::active() ? "Quit the game? This ends the match for both players." : "Quit the game? Anything not saved in the game is lost.";
+}
+
 static const bool s_entries = [] {
     menu::button("Game", "Resume", resume, "Back to the game.");
     menu::button("Game", "Reset", reset, "Starts the console again, as its reset button would.",
-                 "Reset the console? Anything not saved in the game is lost.");
-    menu::button("Game", "Quit", quit, "Closes the game.", "Quit the game? Anything not saved in the game is lost.");
+                 reset_question);
+    menu::button("Game", "Quit", quit, "Closes the game.", quit_question);
     menu::layout("Graphics", {"Display", "Rendering", "Upscaling"});
     menu::layout("Help", {"Update", "About", "Report a problem", "Keys", "Files"});
     return true;

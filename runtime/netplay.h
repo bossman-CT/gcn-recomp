@@ -37,8 +37,9 @@
 //   1. connect(), before the boot loader: the joiner proves that it has the secret, and the host's
 //      answer proves the same of the host (netplay.cpp, "the secret", has the steps). Only then does
 //      the joiner send its build ID and digests of its disc's content and of its checks
-//      (add_check); the host compares them, and refuses with a message naming the first that
-//      differs, or starts the session. A joiner that stops answering before the start is dropped,
+//      (add_check); the host compares them, and refuses with a number for the first that
+//      differs, or starts the session. Each side writes the reason in its own words, and says
+//      which version is older when both are vX.Y.Z. A joiner that stops answering before the start is dropped,
 //      and the host waits on. The host's answer comes
 //      with the session: its start time (for the RTC), the values of its settings the guest
 //      reads (settings.h, AffectsGuest). No memory card goes between the players: each PC
@@ -223,8 +224,21 @@ std::string find_code(const std::string& text);
 // the run. And the invite itself, the text the host sends with the code in it.
 void set_invite(const char* version, const char* where, const char* needs);
 std::string invite_text(const std::string& code);
-// The version that the invite and the record of a session name.
+// The version that the invite and the record of a session name, and that each side tells the other
+// when the two differ. "vX.Y.Z", or that and a space and more, lets the refusal say who is older.
 const char* version_label();
+// What a player with the older version does, as a sentence: "Start the launcher and install the
+// update." From a game's static initializer; it lives for the run.
+void set_update_help(const char* text);
+// The invite in `text` names a version that cannot play with this one: what to do about it. Empty when
+// it can, and when there is no such line.
+std::string invite_warning(const std::string& text);
+// A game's own lines on the Online page: before a session (what is different online, say) and in one
+// (how to play the next match). From a static initializer; null for none.
+void set_page_notes(const char* before, const char* during);
+const char* page_note(bool in_session);
+// Where Windows keeps the firewall's permission for a program.
+const char* firewall_page();
 // A text for the top of the Online page and of the session's screens, for example that online play
 // is a test. From a game's static initializer; it lives for the run. Null or empty: none.
 void set_notice(const char* text);
@@ -250,6 +264,7 @@ struct Status {
     std::string code, lan_code;    // the host's codes; empty until there is one
     Reach reach;
     std::string note;              // something the player should know now
+    std::string turned_away;       // host, waiting: why the last player that tried did not get in
     std::string error;             // Failed: why
 };
 Status status();
