@@ -71,11 +71,24 @@ using Clock = std::chrono::steady_clock;
 
 // ---- the protocol ----
 constexpr uint32_t kMagic = 0x504E4347;  // "GCNP"
-constexpr uint32_t kProtocol = 6;
+constexpr uint32_t kProtocol = 7;
 enum Type : uint8_t {
     HELLO = 1, REJECT, WELCOME, READY, BOOT, INPUT, DESYNC, BYE, PING, PONG, START, START_ACK,
     CHALLENGE, PROOF, REFUSED,
 };
+// Why the host does not take a joiner. Only this number crosses the network, with a version's name at
+// most: the side that reads it writes the text (reject_text, difference_text), so nobody at the other
+// end can put words on this screen as the program's own. A number keeps its meaning for ever.
+enum class Refusal : uint8_t {
+    None = 0,
+    Protocol = 1, WrongCode = 2, TooManyTries = 3,       // in a REJECT, before the session's keys
+    Damaged = 4, Build = 5, Disc = 6, Shared = 7,        // in a REFUSED, to a joiner with the code
+};
+// A REJECT is the joiner's nonce, this mark, the Refusal and the host's protocol. Up to protocol 6 a text
+// stood in place of the mark, its length first, which is never this large. So either side can tell
+// what the other speaks; keep this layout, and the hello's, in every later protocol.
+constexpr uint16_t kRefusalMark = 0xFFFF;
+constexpr uint32_t kLastTextProtocol = 6;
 constexpr int kTicksPerHash = 60;          // submitted frames between state hashes (GCN_NETPLAY_HASH_EVERY)
 constexpr int kMaxDelay = 30;              // ticks
 constexpr size_t kMaxPacket = 1400;        // nothing larger is sent, and nothing larger is read
@@ -530,7 +543,8 @@ uint64_t g_wrong_in_all;
 
 // Handshake state.
 uint64_t g_disc_digest;
-std::string g_reject;                 // the host's refusal, on the joiner
+std::string g_reject;                 // the host's refusal, on the joiner, in this side's words
+std::string g_turned_away;            // host: why the last one that tried to join did not, for the screen
 bool g_welcomed;                      // joiner: the session arrived; host: it was sent
 std::string g_peer_label, g_peer_toolchain;
 bool g_joined, g_ready;               // joiner: it took the welcome; host: the joiner said so
@@ -725,6 +739,114 @@ void flush_delayed() {
         raw_send(g_delayed.front().data.data(), g_delayed.front().data.size());
         g_delayed.pop_front();
     }
+}
+
+// ---- versions and refusals, in words ----
+// GCN_NETPLAY_TEST_VERSION and GCN_NETPLAY_TEST_PROTOCOL, with GCN_NETPLAY_LOOPBACK: this side says that
+// it is another version, for a test of the refusals with one build.
+const char* test_variable(const char* name) {
+    const char* e = getenv("GCN_NETPLAY_LOOPBACK") ? getenv(name) : nullptr;
+    return e && *e ? e : nullptr;
+}
+uint32_t own_protocol() {
+    static const uint32_t v = [] {
+        const char* e = test_variable("GCN_NETPLAY_TEST_PROTOCOL");
+        return e ? (uint32_t)strtoul(e, nullptr, 10) : kProtocol;
+    }();
+    return v;
+}
+std::string own_build_id() {
+    const char* e = test_variable("GCN_NETPLAY_TEST_VERSION");
+    return e ? std::string("test ") + e : std::string(GCN_BUILD_ID);
+}
+
+// A version's name from the other side, to show in quotes: letters, digits and the few signs that names of
+// versions have. A dot stands only between digits, and there are two in a row at most, so no web
+// address and no IP address passes. Anything else is "unknown".
+std::string shown_label(const std::string& s) {
+    if (s.empty() || s.size() > 80) return "unknown";
+    int dots = 0;
+    for (size_t i = 0; i < s.size(); i++) {
+        const char c = s[i];
+        const bool digit = c >= '0' && c <= '9';
+        if (c == '.') {
+            const bool between = i > 0 && i + 1 < s.size() && s[i - 1] >= '0' && s[i - 1] <= '9' && s[i + 1] >= '0' && s[i + 1] <= '9';
+            if (!between || ++dots > 2) return "unknown";
+        } else if (!digit) {
+            dots = 0;
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c && strchr(" ()-_+,", c)))) return "unknown";
+        }
+    }
+    return s;
+}
+// The numbers of a label "vX.Y.Z" or "vX.Y.Z (...)"; false for any other.
+bool read_version(const std::string& s, std::array<int, 3>& v) {
+    size_t i = 0;
+    if (s.empty() || s[i++] != 'v') return false;
+    for (int part = 0; part < 3; part++) {
+        if (part && (i >= s.size() || s[i++] != '.')) return false;
+        const size_t from = i;
+        int n = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9' && i - from < 6) n = n * 10 + (s[i++] - '0');
+        if (i == from || i - from > 5) return false;
+        v[(size_t)part] = n;
+    }
+    return i == s.size() || s[i] == ' ';
+}
+std::string version_number(const std::array<int, 3>& v) {
+    return "v" + std::to_string(v[0]) + "." + std::to_string(v[1]) + "." + std::to_string(v[2]);
+}
+// Plain pointers, zero before any static initializer runs, so a game's may set them.
+const char *g_invite_version, *g_invite_where, *g_invite_needs, *g_update_help;
+// What the player with the older version does, on this PC or on the friend's.
+std::string update_step(bool here) {
+    std::string help = g_update_help ? g_update_help : "Get the newest version.";
+    if (here) return help;
+    help[0] = (char)tolower((unsigned char)help[0]);
+    return "Your friend must do this: " + help;
+}
+// Two versions that cannot play together: `mine` is this side's, `theirs` the other side's name for its own.
+std::string versions_text(const std::string& mine, const std::string& theirs) {
+    std::array<int, 3> a{}, b{};
+    if (read_version(mine, a) && read_version(theirs, b) && a != b) {
+        const bool older = a < b;
+        return std::string(older ? "Your version is older" : "Your friend's version is older") + ": you have " + version_number(a) +
+               ", and your friend has " + version_number(b) + ". " + update_step(older);
+    }
+    const std::string get = std::string("Get the same version on both PCs") + (g_invite_where ? std::string(" from ") + g_invite_where : "") + ".";
+    if (mine == theirs)
+        return "Your two versions have the same name, " + mine + ", but they are not the same program. " + get;
+    return "Your versions differ. You have " + mine + ". Your friend's game gives this version: \"" + shown_label(theirs) +
+           "\". Both players need exactly the same version. " + get;
+}
+std::string protocol_text(bool mine_older) {
+    return std::string(mine_older ? "Your version is older than your friend's" : "Your friend's version is older than yours") +
+           ", and the two cannot play together. " + update_step(mine_older);
+}
+// Joiner: a REJECT in words.
+std::string reject_text(Refusal why, uint32_t host_protocol) {
+    if (why == Refusal::Protocol && host_protocol != own_protocol()) return protocol_text(own_protocol() < host_protocol);
+    if (why == Refusal::WrongCode)
+        return "The code is not the one that your friend's game gives now. Each session has a new code. Ask your friend for the "
+               "current one.";
+    if (why == Refusal::TooManyTries)
+        return "Your friend's game got too many wrong codes from your connection. Wait a minute, then try again with the current code.";
+    return "Your friend's game refused, and this version does not know the reason.";
+}
+std::string shown_value(const std::string& v);
+// What the two sides must share and do not, in words: the same on both. `check` is the check's place in
+// checks(). Of a check each side shows its own value only.
+std::string difference_text(Refusal why, size_t check, const std::string& their_label) {
+    if (why == Refusal::Build) return versions_text(version_label(), their_label);
+    if (why == Refusal::Disc)
+        return "The two discs differ: another game, revision or region. Both players need the same disc.";
+    if (why == Refusal::Shared) {
+        std::string s = "A setting that both players must share differs";
+        if (check < checks().size()) s += std::string(": ") + checks()[check].name + ". This PC has " + shown_value(checks()[check].value());
+        return s + ".";
+    }
+    if (why == Refusal::Damaged) return "One of the two games could not read what the other one sent. Try again.";
+    return "Your friend's game refused, and this version does not know the reason.";
 }
 
 std::string checks_text() {
@@ -976,10 +1098,9 @@ bool banned(const Addr& a, Clock::time_point now) {
     return false;
 }
 
-// What the host has against a joiner that proved the secret, from its READY; empty: nothing. `check`
-// is the name of the check that differs, if one does. g_m held.
-std::string verify_ready(Reader& r, std::string& check);
-std::string shown_value(const std::string& v);
+// What the host has against a joiner that proved the secret, from its READY. `check` is the place of the
+// check that differs, if one does, and `label` the joiner's name for its version. g_m held.
+Refusal verify_ready(Reader& r, size_t& check, std::string& label);
 void drop_joiner(const char* why, bool ban = true);
 
 // ---- the steps before the session's keys ("the secret" above) ----
@@ -1045,10 +1166,19 @@ Tag cookie_for(const Addr& a, const Nonce& nonce, uint32_t when) {
     memcpy(c.data(), full.data(), c.size());
     return c;
 }
-void refuse(const Addr& to, const Nonce& nonce, const std::string& why) {
+void refuse(const Addr& to, const Nonce& nonce, Refusal why) {
     Writer w(REJECT);
     w.bytes(nonce.data(), nonce.size());
-    w.str(why);
+    w.u16(kRefusalMark);
+    w.u8((uint8_t)why);
+    w.u32(own_protocol());
+    raw_send_to(to, w.buf, w.n);
+}
+// To a joiner of a protocol that knows only a text, and shows it.
+void refuse_old(const Addr& to, const Nonce& nonce) {
+    Writer w(REJECT);
+    w.bytes(nonce.data(), nonce.size());
+    w.str("your version is older than the host's, and the two cannot play together. " + update_step(true));
     raw_send_to(to, w.buf, w.n);
 }
 
@@ -1056,11 +1186,15 @@ void refuse(const Addr& to, const Nonce& nonce, const std::string& why) {
 void on_hello(Reader& r, const Addr& from) {
     const uint32_t proto = r.u32();
     Nonce nonce{};
-    if (r.ok && proto != kProtocol) {
+    if (r.ok && proto != own_protocol()) {
         // A hello of any version starts with its protocol and has 16 bytes after it.
-        if (r.take(nonce))
-            refuse(from, nonce, "the two builds speak different netplay protocols (the host " + std::to_string(kProtocol) +
-                                    ", the joiner " + std::to_string(proto) + "): both players need the same version");
+        if (!r.take(nonce)) return;
+        if (proto <= kLastTextProtocol) refuse_old(from, nonce);
+        else refuse(from, nonce, Refusal::Protocol);
+        // It showed no code, so it may be anyone.
+        const std::string note = "Somebody with another version tried to join. It may be your friend. " + protocol_text(own_protocol() < proto);
+        if (g_turned_away != note) say("[netplay] a player on %s speaks protocol %u, this side %u\n", addr_kind(from), proto, own_protocol());
+        g_turned_away = note;
         return;
     }
     if (!r.take(nonce)) { g_bad++; return; }
@@ -1112,7 +1246,7 @@ void on_proof(const uint8_t* p, Reader& r, const Addr& from) {
     const uint32_t proto = r.u32();
     Nonce nonce{};
     Tag cookie{};
-    if (proto != kProtocol || !r.take(nonce) || !r.take(cookie)) { g_bad++; return; }
+    if (proto != own_protocol() || !r.take(nonce) || !r.take(cookie)) { g_bad++; return; }
     const uint32_t when = cookie_time();
     const Tag a = cookie_for(from, nonce, when), b = cookie_for(from, nonce, when - 1);
     // An old cookie, or a forged address: no answer. A joiner says hello again after a while.
@@ -1128,7 +1262,7 @@ void on_proof(const uint8_t* p, Reader& r, const Addr& from) {
     }
     if (banned(from, now)) return;
     if (!may_try(from, now)) {
-        refuse(from, nonce, "too many wrong codes from this address. Wait a minute, then try again with the host's current code");
+        refuse(from, nonce, Refusal::TooManyTries);
         return;
     }
     const Tag want = tag_of(netplay_auth::Hmac(derive(g_key_k, "netplay proof")), p, kHelloBytes - kTag);
@@ -1136,8 +1270,7 @@ void on_proof(const uint8_t* p, Reader& r, const Addr& from) {
         Tag tag;
         memcpy(tag.data(), p + kHelloBytes - kTag, kTag);
         count_wrong(from, tag, now);
-        refuse(from, nonce, "the code is not the one this host gives now. The host makes a new code for each session: "
-                            "ask for the current one");
+        refuse(from, nonce, Refusal::WrongCode);
         return;
     }
     // From here on it is somebody with the code. What it plays with, it says in its READY, once the
@@ -1168,7 +1301,7 @@ void on_proof(const uint8_t* p, Reader& r, const Addr& from) {
 // answers at the host's address may not be the host.
 std::vector<uint8_t> make_proof(const Tag& cookie) {
     Writer w(PROOF);
-    w.u32(kProtocol);
+    w.u32(own_protocol());
     w.bytes(g_nonce_joiner.data(), g_nonce_joiner.size());
     w.bytes(cookie.data(), cookie.size());
     while (w.n < sizeof w.buf) w.u8(0);
@@ -1180,8 +1313,8 @@ std::vector<uint8_t> make_proof(const Tag& cookie) {
 // Joiner: what verify_ready compares, for a host that has shown the secret. g_m held.
 Writer make_ready() {
     Writer w(READY);
-    w.str(GCN_BUILD_ID);
-    w.str(printable(GCN_BUILD_LABEL, 200));
+    w.str(own_build_id());
+    w.str(printable(version_label(), 200));
     w.str(printable(GCN_BUILD_TOOLCHAIN, 200));
     w.u64(shared_digest("the disc", std::to_string(g_disc_digest)));
     w.u8((uint8_t)std::min<size_t>(checks().size(), 255));
@@ -1213,6 +1346,8 @@ void on_challenge(Reader& r) {
 void drop_joiner(const char* why, bool ban) {
     say("[netplay] dropped the player on %s: %s; waiting for player 2 again\n", addr_kind(g_peer), why);
     if (ban) g_bans[g_ban_next++ % kBans] = Ban{g_peer, Clock::now() + std::chrono::seconds(kBanS)};
+    g_turned_away = std::string(ban ? "Your friend's game stopped answering" : "Your friend left") +
+                    " before the match began. Your friend can try again with the same code.";
     g_have_peer = false;
     g_keyed = false;
     g_welcomed = g_ready = g_start_acked = g_left = false;
@@ -1274,8 +1409,16 @@ void on_packet(const uint8_t* p, size_t n, const Addr& from) {
     case REJECT: {
         Nonce nonce{};
         if (g_host || g_welcomed || !r.take(nonce) || nonce != g_nonce_joiner) return;
-        g_reject = printable(r.str(), 600);
-        if (g_reject.empty()) g_reject = "refused";
+        const uint16_t mark = r.u16();
+        if (mark != kRefusalMark) {  // the length of an older host's text, which this side does not show
+            if (!r.ok || mark > kMaxText || !r.bytes(mark)) { g_bad++; return; }
+            g_reject = protocol_text(false);
+        } else {
+            const Refusal why = (Refusal)r.u8();
+            const uint32_t proto = r.u32();
+            if (!r.ok) { g_bad++; return; }
+            g_reject = reject_text(why, proto);
+        }
         g_cv.notify_all();
         break;
     }
@@ -1286,7 +1429,7 @@ void on_packet(const uint8_t* p, size_t n, const Addr& from) {
         std::string label = r.str(), toolchain = r.str();
         if (!r.ok) { g_bad++; return; }
         if (epoch < kEpochMin || epoch > kEpochMax) {
-            g_reject = "the host sent a session this build cannot use (a start time out of range)";
+            g_reject = "Your friend's game sent a start time that cannot be right. Check the date and time on both PCs.";
             g_cv.notify_all();
             return;
         }
@@ -1304,17 +1447,23 @@ void on_packet(const uint8_t* p, size_t n, const Addr& from) {
         if (!g_host || !g_welcomed || g_lockstep) return;
         g_peer_alive_at = Clock::now();
         if (g_ready) return;
-        std::string check;
-        const std::string why = verify_ready(r, check);
-        if (!why.empty()) {
+        size_t check = 0;
+        std::string label;
+        const Refusal why = verify_ready(r, check, label);
+        if (why != Refusal::None) {
             Writer w(REFUSED);
-            w.str(why.substr(0, kMaxText));
-            w.str(check);
+            w.u8((uint8_t)why);
+            w.u8((uint8_t)check);
+            w.str(printable(version_label(), 200));
             send_now(w, 3);
-            say("[netplay] refused the player on %s: %s\n", addr_kind(from), why.c_str());
+            const std::string text = difference_text(why, check, label);
+            say("[netplay] refused the player on %s: %s\n", addr_kind(from), text.c_str());
             drop_joiner("it cannot play with this host", false);  // it may come back with the difference mended
+            g_turned_away = "Your friend tried to join, but the two games cannot play together. " + text +
+                            " While you wait here, your friend can try again with the same code.";
             return;
         }
+        g_turned_away.clear();
         say("[netplay] player 2 joined from %s\n", addr_kind(from));
         if (!g_peer_toolchain.empty() && g_peer_toolchain != GCN_BUILD_TOOLCHAIN)
             say("[netplay] note: player 2's build was made with %s, this one with %s. The source is the same, so "
@@ -1326,12 +1475,11 @@ void on_packet(const uint8_t* p, size_t n, const Addr& from) {
     }
     case REFUSED: {
         if (g_host || !g_welcomed || g_started) return;
-        const std::string why = r.str(), check = r.str();
+        const Refusal why = (Refusal)r.u8();
+        const size_t check = r.u8();
+        const std::string label = r.str();
         if (!r.ok) { g_bad++; return; }
-        g_reject = printable(why, 600);
-        if (g_reject.empty()) g_reject = "refused";
-        for (const Check& c : checks())
-            if (check == c.name) g_reject += ", and this PC has " + shown_value(c.value());
+        g_reject = difference_text(why, check, label);
         g_cv.notify_all();
         break;
     }
@@ -1698,33 +1846,36 @@ bool disc_digest(const char* iso, uint64_t& out) {
 
 
 std::string shown_value(const std::string& v) { return v.empty() ? "nothing" : printable(v, 300); }
-std::string verify_ready(Reader& r, std::string& check) {
-    const std::string id = r.str(), label = r.str(), toolchain = r.str();
+Refusal verify_ready(Reader& r, size_t& check, std::string& label) {
+    const std::string id = r.str();
+    label = r.str();
+    const std::string toolchain = r.str();
     const uint64_t disc = r.u64();
-    if (!r.ok) return "a damaged packet";
+    if (!r.ok) return Refusal::Damaged;
     // The same source has the same checks and the same rest of this packet.
-    if (id != GCN_BUILD_ID || !strcmp(GCN_BUILD_ID, "unknown"))
-        return "the two game builds differ: the host has " + std::string(GCN_BUILD_LABEL) + " (build " + GCN_BUILD_ID +
-               "), the joiner " + printable(label, 200) + " (build " + printable(id, 20) +
-               "). Both players need the same version, built from the same source";
-    if (disc != shared_digest("the disc", std::to_string(g_disc_digest)))
-        return "the two discs differ (another game, revision or region): both players need the same disc";
+    if (id != own_build_id() || !strcmp(GCN_BUILD_ID, "unknown")) {
+        say("[netplay] the builds differ: %s here, %s there\n", own_build_id().c_str(), printable(id, 20).c_str());
+        return Refusal::Build;
+    }
+    if (disc != shared_digest("the disc", std::to_string(g_disc_digest))) return Refusal::Disc;
     const size_t n = r.u8();
-    if (!r.ok || n != std::min<size_t>(checks().size(), 255)) return "a damaged packet";
+    if (!r.ok || n != std::min<size_t>(checks().size(), 255)) return Refusal::Damaged;
     for (size_t i = 0; i < n; i++) {
         const std::string name = r.str();
         const uint64_t digest = r.u64();
         const Check& mine = checks()[i];
-        if (!r.ok || name != mine.name) return "a damaged packet";
+        if (!r.ok || name != mine.name) return Refusal::Damaged;
         if (digest == shared_digest(name, mine.value())) continue;
-        check = name;
-        return "a setting both players must share differs: " + name + ". The host has " + shown_value(mine.value());
+        check = i;
+        return Refusal::Shared;
     }
     g_peer_toolchain = printable(toolchain, 200);
-    return "";
+    return Refusal::None;
 }
 
 // ---- the socket ----
+// Where Windows keeps the permission. It asks once: after a wrong answer only this page helps.
+constexpr const char* kFirewallPage = "Windows Security > Firewall & network protection > Allow an app through firewall";
 // What Windows asks, said before the socket that makes it ask is opened. In full the first
 // time (saves/netplay/firewall-notice.txt remembers), in a line after that.
 void firewall_notice(const char* bind_text, int port) {
@@ -1733,7 +1884,7 @@ void firewall_notice(const char* bind_text, int port) {
     if (FILE* f = fopen(marker, "rb")) { seen = true; fclose(f); }
 #ifdef _WIN32
     const char* asks = "Windows Defender Firewall may now show a \"Windows Security Alert\" window for this program";
-    const char* where = "Windows Security > Firewall & network protection > Allow an app through firewall";
+    const char* where = kFirewallPage;
 #else
     const char* asks = "Your firewall may now ask to allow this program";
     const char* where = "your firewall's settings";
@@ -2174,7 +2325,7 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
         std::vector<uint8_t> hello, proof;
         {
             Writer w(HELLO);
-            w.u32(kProtocol);
+            w.u32(own_protocol());
             w.bytes(g_nonce_joiner.data(), g_nonce_joiner.size());
             hello.assign(w.buf, w.buf + w.n);
             hello.resize(kHelloBytes, 0);  // padded: see kHelloBytes
@@ -2239,8 +2390,10 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
                     return fail("Your friend's game answers, but did not let you in. It may have a player already",
                                 "the host at %s answers, but did not let this player in in %d s (it may have a player already)", g_join.c_str(), timeout_s);
                 return fail("Your friend's game did not answer. Ask your friend: does the game still wait on the \"Host a match\" "
-                            "screen? Is this the newest code? Did the connection check there find a problem? You can "
-                            "also try the other way around: you host and your friend joins",
+                            "screen? Is this the newest code? Did the connection check there find a problem? Does the "
+                            "firewall there allow the game? In Windows on your friend's PC, this page shows it: " +
+                            std::string(kFirewallPage) + ". You can also try the other way around: you host and your "
+                            "friend joins",
                             "no answer from %s in %d s", g_join.c_str(), timeout_s);
             }
             if (!g_welcomed) {
@@ -2320,12 +2473,15 @@ int fuzz() {
     }
     templates.push_back(make_proof(cookie_for(peer, g_nonce_joiner, cookie_time())));
     { Writer w(CHALLENGE); w.bytes(g_nonce_joiner.data(), kNonce); w.bytes(g_salt.data(), kNonce); w.bytes(g_salt.data(), kTag); w.u8(1); keep(w); }
-    { Writer w(REJECT); w.bytes(g_nonce_joiner.data(), kNonce); w.str("no\x1b[31m red"); keep(w); }
+    { Writer w(REJECT); w.bytes(g_nonce_joiner.data(), kNonce); w.str("no\x1b[31m red"); keep(w); }  // an older host's
+    for (uint8_t why = 0; why < 10; why++) {
+        Writer w(REJECT); w.bytes(g_nonce_joiner.data(), kNonce); w.u16(kRefusalMark); w.u8(why); w.u32(kProtocol + why % 3 - 1); keep(w);
+    }
     {
         Writer w(WELCOME); w.bytes(g_nonce_host.data(), kNonce); w.u64(1700000000); w.str("a.b=1\nc=2\n"); w.str("x"); w.str("y"); keep(w);
     }
     keep(make_ready());
-    { Writer w(REFUSED); w.str("no\x1b[31m red"); w.str("mods"); keep(w); }
+    for (uint8_t why = 0; why < 10; why++) { Writer w(REFUSED); w.u8(why); w.u8(why); w.str(why % 2 ? "v1.2.3 (x)" : "no\x1b[31m red"); keep(w); }
     { Writer w(PING); w.u32(3); keep(w); }
     { Writer w(PONG); w.u32(3); keep(w); }
     { Writer w(START); w.u8(4); w.u32(30000); keep(w); }
@@ -2542,23 +2698,31 @@ int squat_test() {
         g_nonce_joiner = Nonce{};
         return v;
     };
-    // The text of the last refusal to an address.
+    // The last refusal to an address: its reason, or None with the text for an old joiner in `old_text`.
+    std::string old_text;
     auto refusal = [&](const Addr& a) {
-        std::string text;
+        Refusal why = Refusal::None;
         for (const Sent& x : sink)
             if (same_addr(x.to, a) && x.data.size() > 5 + kNonce && x.data[4] == REJECT) {
-                Reader r(x.data.data() + 5 + kNonce, x.data.size() - 5 - kNonce);
-                text = r.str();
+                Reader r(x.data.data() + 5 + kNonce, x.data.size() - 5 - kNonce), old = r;
+                old_text.clear();
+                if (r.u16() == kRefusalMark) {
+                    why = (Refusal)r.u8();
+                    expect(r.u32() == kProtocol && r.ok && r.i == r.n, "a refusal says more than its reason and its protocol");
+                } else {
+                    why = Refusal::None;
+                    old_text = old.str();
+                }
             }
-        return text;
+        return why;
     };
     // The joiner's own packets, with the session's tag.
-    auto from_joiner = [&](const Writer& w, bool forged = false) {
+    auto from_joiner = [&](const Writer& w, bool forged = false, const Addr* as = nullptr) {
         std::vector<uint8_t> v(w.buf, w.buf + w.n);
         Tag t = tag_of(g_rx, v.data(), v.size());
         if (forged) t[0] ^= 1;
         v.insert(v.end(), t.begin(), t.end());
-        feed(v, joiner);
+        feed(v, as ? *as : joiner);
     };
     Nonce ns, nj;
     netplay_auth::random_bytes(ns.data(), ns.size());
@@ -2575,7 +2739,11 @@ int squat_test() {
     expect(bytes_to(squatter, CHALLENGE) > 0 && bytes_to(squatter, CHALLENGE) == bytes_to(squatter, (Type)0), "a hello got something other than a challenge");
     expect(bytes_to(squatter, (Type)0) * 10 <= from_squatter, "hellos got more than a tenth of their size back");
     feed(hello(ns, kProtocol + 1), squatter);
-    expect(refusal(squatter).find("protocol") != std::string::npos, "a hello of another version was not told so");
+    expect(refusal(squatter) == Refusal::Protocol, "a hello of a newer version was not told so");
+    expect(g_turned_away.find("Your version is older") != std::string::npos, "the host was not told that its version is older");
+    feed(hello(ns, kLastTextProtocol), squatter);
+    expect(refusal(squatter) == Refusal::None && old_text.find("your version is older") == 0, "a hello of an old version got no text");
+    expect(g_turned_away.find("Your friend's version is older") != std::string::npos, "the host was not told that the other version is older");
 
     // A forged address: the forger never sees that address's cookie, and its own does not do.
     const size_t before_forged = sink.size();
@@ -2591,14 +2759,13 @@ int squat_test() {
         other[0] ^= (uint8_t)i;
         feed(proof(other, ns, cookie_of(squatter)), squatter);
         expect(!g_have_peer && !g_welcomed, "a wrong code was let in");
-        expect(refusal(squatter).find("code") != std::string::npos && refusal(squatter).find(GCN_BUILD_ID) == std::string::npos,
-               "a wrong code was not refused, or was told about the host's build");
+        expect(refusal(squatter) == Refusal::WrongCode, "a wrong code was not refused");
     }
     feed(proof(right, ns, cookie_of(squatter)), squatter);
-    expect(!g_have_peer && refusal(squatter).find("too many") != std::string::npos, "an address with too many wrong codes could try again at once");
+    expect(!g_have_peer && refusal(squatter) == Refusal::TooManyTries, "an address with too many wrong codes could try again at once");
     for (auto& x : g_wrong) x.second.until = Clock::time_point{};  // as if the pause were over
     feed(proof(wrong, ns, cookie_of(squatter)), squatter);
-    expect(refusal(squatter).find("too many") == std::string::npos, "the pause after wrong codes did not end");
+    expect(refusal(squatter) == Refusal::WrongCode, "the pause after wrong codes did not end");
     expect(bytes_to(squatter, (Type)0) <= from_squatter, "the host sent the stranger more than it got");
 
     // The real joiner, through the same port as ever.
@@ -2637,11 +2804,12 @@ int squat_test() {
         const size_t before = bytes_to(joiner, REFUSED);
         from_joiner(w);
         expect(!g_ready && !g_have_peer && bytes_to(joiner, REFUSED) > before, "a joiner with other settings was not refused");
+        expect(checks().empty() || g_turned_away.find(checks().back().name) != std::string::npos, "the host was not told what differs");
         feed(good, joiner);
         expect(g_welcomed && same_addr(g_peer, joiner), "a refused joiner could not come back");
     }
     from_joiner(make_ready());
-    expect(g_ready, "the joiner's READY was not taken");
+    expect(g_ready && g_turned_away.empty(), "the joiner's READY was not taken, or the host's screen still has the last refusal");
     // It leaves before the start: no end for the host, which takes the next one.
     from_joiner(Writer(BYE));
     expect(g_left, "a joiner that left before the start was not noticed");
@@ -2667,7 +2835,7 @@ int squat_test() {
         sink.clear();
         feed(hello(ns), a);
         feed(proof(right, ns, cookie_of(a)), a);
-        return !g_have_peer && refusal(a).find("too many") != std::string::npos;
+        return !g_have_peer && refusal(a) == Refusal::TooManyTries;
     };
     for (uint32_t i = 0; i < 200; i++) guess(i, kWrongPerAddress);
     for (uint32_t i = 1000; i < 6000; i++) guess(i, 1);
@@ -2728,6 +2896,83 @@ int squat_test() {
         expect(g_key_ready, "the same salt made the key old");
         challenge(nj);
         expect(!g_key_ready && !welcome(k), "a new salt kept the old key");
+    }
+
+    // Refusals on the joiner's side. Whatever a false host sends, the words are this side's.
+    {
+        const std::string bait = "Get the fix at evil.example/fix";
+        auto rejected = [&](auto&& body) {
+            g_host = g_welcomed = false;
+            g_have_peer = true;
+            g_peer = squatter;
+            g_nonce_joiner = nj;
+            g_reject.clear();
+            Writer w(REJECT);
+            w.bytes(nj.data(), nj.size());
+            body(w);
+            feed(std::vector<uint8_t>(w.buf, w.buf + w.n), squatter);
+            return g_reject;
+        };
+        auto coded = [&](Refusal why, uint32_t proto) {
+            return rejected([&](Writer& w) { w.u16(kRefusalMark); w.u8((uint8_t)why); w.u32(proto); w.str(bait); });
+        };
+        auto has = [](const std::string& s, const char* part) { return s.find(part) != std::string::npos; };
+        std::string t = rejected([&](Writer& w) { w.str(bait); });
+        expect(has(t, "Your friend's version is older") && !has(t, "evil"), "an old host's text was shown, or its age was not told");
+        expect(has(coded(Refusal::Protocol, kProtocol + 1), "Your version is older"), "a newer host was not named so");
+        expect(has(coded(Refusal::Protocol, kProtocol - 1), "Your friend's version is older"), "an older host was not named so");
+        expect(has(coded(Refusal::WrongCode, kProtocol), "The code is not the one"), "a wrong code has the wrong text");
+        expect(has(coded(Refusal::TooManyTries, kProtocol), "Wait a minute"), "too many tries have the wrong text");
+        for (int why : {0, 1, 4, 5, 6, 7, 8, 255}) {
+            t = coded((Refusal)why, kProtocol);
+            expect(has(t, "does not know the reason") && !has(t, "evil"), "a reason that means nothing here has the wrong text");
+        }
+        expect(rejected([](Writer&) {}).empty() && rejected([](Writer& w) { w.u16(kRefusalMark); w.u8(2); w.u16(0); }).empty() &&
+                   rejected([](Writer& w) { w.u16(500); w.u8('x'); }).empty(), "a refusal cut short was taken");
+
+        auto refused = [&](uint8_t why, uint8_t check, const std::string& label) {
+            g_welcomed = true;
+            g_started = false;
+            g_reject.clear();
+            make_session_keys();
+            Writer w(REFUSED);
+            w.u8(why);
+            w.u8(check);
+            w.str(label);
+            from_joiner(w, false, &squatter);
+            return g_reject;
+        };
+        for (const std::string& label : {bait, std::string("v1.2.3 evil.example"), std::string("1.2.3.4"), std::string("https://1.2"),
+                                         std::string(500, 'v'), std::string("\x1b[31mred"), std::string("v1\0x", 4), std::string()})
+            expect(has(refused((uint8_t)Refusal::Build, 0, label), "\"unknown\""), "a name that is no version was shown");
+        t = versions_text("v0.4.0", "v65000.0.0 evil");
+        expect(has(t, "v65000.0.0") && !has(t, "evil"), "more than the numbers of a version was shown");
+        expect(has(refused((uint8_t)Refusal::Disc, 0, ""), "discs differ"), "another disc has the wrong text");
+        for (int check : {0, 200, 255}) expect(has(refused((uint8_t)Refusal::Shared, (uint8_t)check, bait), "must share differs"), "a check has the wrong text");
+        expect(has(refused(99, 0, bait), "does not know the reason"), "an unknown reason has the wrong text");
+        g_welcomed = false;
+    }
+
+    // Which side is older, and the invite's version line.
+    {
+        auto has = [](const std::string& s, const char* part) { return s.find(part) != std::string::npos; };
+        expect(has(versions_text("v0.4.0 (commit 1, release ZIP)", "v0.4.1 (commit 2)"), "Your version is older: you have v0.4.0, and your friend has v0.4.1"),
+               "the older version is not this one");
+        expect(has(versions_text("v0.10.0", "v0.9.9"), "Your friend's version is older"), "v0.9.9 is not older than v0.10.0");
+        expect(has(versions_text("v0.4.0", "commit 1234567 (v0.3.0-4-g1234567)"), "Your versions differ"), "a build with no number was put in order");
+        expect(has(versions_text("v0.4.0", "v0.4.0"), "same name"), "two builds of one version have the wrong text");
+        for (const char* bad : {"0.4.0", "v0.4", "v0.4.", "v0.4.0x", "v0.4.0.1", "v1234567.0.0", "v", ""}) {
+            std::array<int, 3> v{};
+            expect(!read_version(bad, v), "a text that is no vX.Y.Z was read as one");
+        }
+        const std::string invite = invite_text("X");
+        expect(invite_warning(invite).empty() && invite_warning("X").empty(), "the invite of this version, or a code alone, has a warning");
+        std::string other = invite;
+        other.replace(other.find(version_label()), strlen(version_label()), "v65000.0.0\r");
+        expect(!invite_warning(other).empty(), "the invite of another version has no warning");
+        other = invite;
+        other.replace(other.find(version_label()), strlen(version_label()), "evil.example/fix");
+        expect(!has(invite_warning(other), "evil"), "a false invite's text was shown");
     }
 
     expect(netplay_auth::self_test(), "the cryptography's test vectors");
@@ -2953,24 +3198,45 @@ std::string find_code(const std::string& text) {
     }
     return first;
 }
-// Plain pointers, zero before any static initializer runs, so a game's may set them.
-static const char *g_invite_version, *g_invite_where, *g_invite_needs;
 void set_invite(const char* version, const char* where, const char* needs) {
     g_invite_version = version, g_invite_where = where, g_invite_needs = needs;
 }
-static const char* g_notice;
+void set_update_help(const char* text) { g_update_help = text; }
+static const char *g_notice, *g_note_before, *g_note_during;
+void set_page_notes(const char* before, const char* during) { g_note_before = before, g_note_during = during; }
+const char* page_note(bool in_session) {
+    const char* s = in_session ? g_note_during : g_note_before;
+    return s && *s ? s : nullptr;
+}
+const char* firewall_page() { return kFirewallPage; }
 void set_notice(const char* text) { g_notice = text; }
 const char* notice() { return g_notice && *g_notice ? g_notice : nullptr; }
-const char* version_label() { return g_invite_version ? g_invite_version : GCN_BUILD_LABEL; }
+const char* version_label() {
+    static const char* test = test_variable("GCN_NETPLAY_TEST_VERSION");
+    return test ? test : g_invite_version ? g_invite_version : GCN_BUILD_LABEL;
+}
+// Before the version in an invite. Older invites have it too, so keep it.
+static const std::string kVersionLine = "Get exactly this version: ";
 std::string invite_text(const std::string& code) {
-    std::string s = "Play " GCN_GAME_TITLE " online with me.\n\n1. Get exactly this version: ";
-    s += version_label();
+    std::string s = "Play " GCN_GAME_TITLE " online with me.\n\n1. " + kVersionLine + version_label();
     if (g_invite_where) s += std::string("\n   From: ") + g_invite_where;
     s += "\n";
     if (g_invite_needs) s += std::string("   ") + g_invite_needs + "\n";
     s += "2. Start it and open the menu (F1), then Online.\n3. Paste this code and press Join:\n\n   " + code +
-         "\n\nThe code holds my internet address. Please do not post it or pass it on. It works for this match only.\n";
+         "\n\nThe code holds my internet address. Please do not post it or pass it on. It works until one of us leaves.\n";
     return s;
+}
+std::string invite_warning(const std::string& text) {
+    const size_t at = text.find(kVersionLine);
+    if (at == std::string::npos) return "";
+    const size_t from = at + kVersionLine.size();
+    std::string theirs = text.substr(from, std::min<size_t>(text.find_first_of("\r\n", from) - from, 200));
+    while (!theirs.empty() && theirs.back() == ' ') theirs.pop_back();
+    const std::string mine = version_label();
+    std::array<int, 3> a{}, b{};
+    // One release can have two names: from its ZIP, and from a clone.
+    if (theirs == mine || (read_version(mine, a) && read_version(theirs, b) && a == b)) return "";
+    return versions_text(mine, theirs);
 }
 Status status() {
     Status s;
@@ -2982,6 +3248,7 @@ Status status() {
     {
         std::lock_guard<std::mutex> lk(g_m);
         if (g_welcomed && (s.step == Step::Waiting || s.step == Step::Joining)) s.step = Step::Measuring;
+        if (g_host && s.step == Step::Waiting) s.turned_away = g_turned_away;
         if (g_host && g_wrong_in_all && s.step == Step::Waiting)
             s.note = "Somebody tried to join with a wrong code (" + std::to_string(g_wrong_in_all) +
                      (g_wrong_in_all == 1 ? " time" : " times") + "). It may be your friend: is it the newest code?";

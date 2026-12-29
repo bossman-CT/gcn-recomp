@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Tests netplay's menu: the host's and the joiner's screens and the ways they end.
 
-    python netplay_menu_test.py <game executable> <output folder> [case ...] [--frames=<n>]
+    python netplay_menu_test.py <game executable> <output folder> [case ...] [--frames=<n>] [--old=<game executable>]
 
 It starts two instances the way the menu does (GCN_NETPLAY_START), with hidden windows, and
 reads their logs. Each case gets a folder with both logs and pictures of the screens
 (GCN_NETPLAY_SHOT). GCN_NETPLAY_LOOPBACK keeps every socket on 127.0.0.1, and the router asked is
 fake_router.py's. The build must allow netplay over the network (GCN_NETPLAY_ONLINE=ON), or the
-menu is not there. Run it in the game project's folder. Exit code 0 when every case passes.
+menu is not there. --old= names a build with netplay protocol 6, for the cases that join it with
+this one. --host=<argument> and --join=<argument> (repeatable) give one side of the case in-match an
+argument, such as --host=--set=<key>=<value>. Run it in the game project's folder. Exit code 0 when every case passes.
 """
 import os
 import re
@@ -162,6 +164,7 @@ class Side:
 def main():
     names = [a for a in sys.argv[3:] if not a.startswith("--")]
     frames = next((a[9:] for a in sys.argv if a.startswith("--frames=")), "900")
+    old = next((os.path.abspath(a[6:]) for a in sys.argv if a.startswith("--old=")), None)
     exe, out = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
     _, ssdp, pmp = fake_router.start()
     router = {"GCN_PORTMAP_SSDP": f"127.0.0.1:{ssdp}", "GCN_PORTMAP_GATEWAY": f"127.0.0.1:{pmp}"}
@@ -172,7 +175,8 @@ def main():
         if not ok:
             fails.append(what)
 
-    def case(name, text, host_env=None, join_env=None, join=None, body=None, port=47000, **router_state):
+    def case(name, text, host_env=None, join_env=None, host_args=(), join_args=(), body=None, port=47000, start=None,
+             host_exe=exe, join_exe=exe, **router_state):
         if names and name not in names:
             return
         print(f"{name}: {text}")
@@ -180,11 +184,12 @@ def main():
         folder = os.path.join(out, name)
         sides = []
         try:
-            host = Side(exe, folder, "host", f"host:{port}", dict(router, **(host_env or {})), ["--fast"])
+            host = Side(host_exe, folder, "host", start or f"host:{port}", dict(router, **(host_env or {})), ["--fast", *host_args])
             sides.append(host)
 
-            def joiner(code):
-                s = Side(exe, folder, "join", "join:" + code, join_env or {}, ["--fast", "--netplay-pad=2"])
+            def joiner(code, env=None):
+                s = Side(join_exe, folder, "join", "join:" + code, join_env or {} if env is None else env,
+                         ["--fast", "--netplay-pad=2", *join_args])
                 sides.append(s)
                 return s
             body(host, joiner)
@@ -294,12 +299,94 @@ def main():
 
     def differs(host, joiner):
         j = joiner(code_of(host))
-        expect(j.wait_for(r"the host refused: a setting both players must share differs", 60) is not None, "the joiner is told why")
-        expect("GCN_CPU_SCALE. The host has nothing, and this PC has 1.5" in j.log, "with both values")
+        expect(j.wait_for(r"the host refused: A setting that both players must share differs: GCN_CPU_SCALE\. This PC has 1\.5", 60) is not None,
+               "the joiner is told why, with its own value")
+        expect(host.wait_for(r"refused the player on this PC: A setting .* differs: GCN_CPU_SCALE\. This PC has nothing", 10) is not None,
+               "the host is told too")
         expect("1.5" not in host.log, "the host is not told the joiner's")
         expect(j.exit_code(20) == 0, "Quit ends it")
         expect(host.p.poll() is None, "the host still waits")
     case("differs", "the two differ in something they must share", None, dict(GCN_NETPLAY_PRESS="quit", GCN_CPU_SCALE="1.5"), body=differs)
+
+    # Two versions. The reason crosses the network as a number, and each side says it in its own words.
+    def versions(joiner_says, host_says, then=None):
+        def body(host, joiner):
+            code = code_of(host)
+            j = joiner(code)
+            expect(j.wait_for(r"the host refused: .*" + joiner_says, 60) is not None, "the joiner is told: " + joiner_says)
+            expect(host.wait_for(host_says, 10) is not None, "the host is told: " + host_says)
+            time.sleep(2)  # for the pictures
+            expect("evil" not in j.log, "the joiner's log has no text that the host made up")
+            expect(host.p.poll() is None, "the host still waits")
+            j.stop()
+            if then is not None:
+                k = joiner(code, then)
+                expect(k.wait_for(r"both loaded the same state", 120) is not None, "the friend with the update joins with the same code")
+        return body
+    test = "GCN_NETPLAY_TEST_VERSION"
+    new = {test: "v0.0.10 (commit 1111111, test)"}
+    case("version", "the joiner has an older version, then the same", new, {test: "v0.0.9 (commit 2222222, test)"},
+         body=versions(r"Your version is older: you have v0\.0\.9, and your friend has v0\.0\.10",
+                       r"Your friend's version is older: you have v0\.0\.10, and your friend has v0\.0\.9", new))
+    case("version-host", "the host has an older version", {test: "v0.0.9"}, new,
+         body=versions(r"Your friend's version is older: you have v0\.0\.10", r"Your version is older: you have v0\.0\.9"))
+    case("version-name", "a host with a name that is no version", {test: "Get the fix at evil.example/fix"}, {test: "test-1 (commit 3)"},
+         body=versions(r'Your versions differ\. You have test-1 \(commit 3\)\. Your friend\'s game gives this version: "unknown"',
+                       r'Your friend\'s game gives this version: "test-1 \(commit 3\)"'))
+    protocol = "GCN_NETPLAY_TEST_PROTOCOL"
+    case("protocol", "the joiner has a newer protocol", None, {protocol: "8"},
+         body=versions("Your friend's version is older than yours", "speaks protocol 8, this side 7"))
+    case("protocol-host", "the host has a newer protocol", {protocol: "8"}, None,
+         body=versions("Your version is older than your friend's", "speaks protocol 7, this side 8"))
+    if old:
+        case("old-joiner", "a joiner of protocol 6", join_exe=old,
+             body=versions("your version is older than the host's", "speaks protocol 6, this side 7"))
+        def old_host(host, joiner):
+            j = joiner(code_of(host))
+            expect(j.wait_for(r"the host refused: Your friend's version is older than yours", 60) is not None, "the joiner is told")
+            expect("speak different" not in j.log, "in its own words")
+        case("old-host", "a host of protocol 6", host_exe=old, body=old_host)
+
+    # The code is hidden until the host asks for it: for the pictures.
+    def shown(host, joiner):
+        code_of(host)
+        time.sleep(3)
+        expect(host.p.poll() is None, "it goes on waiting")
+    case("show", "the host shows the code", dict(GCN_NETPLAY_PRESS="show"), body=shown)
+
+    def check_again(host, joiner):
+        expect(host.wait_for(r"did not forward the port", 60) is not None, "the port is closed")
+        fake_router.STATE.reset()
+        expect(host.wait_for(CODE, 60) is not None, "Check again finds the port open, and makes a code")
+        expect("cannot listen" not in host.log, "the port was free")
+    case("check-again", "the player turns UPnP on, then Check again", dict(GCN_NETPLAY_PRESS="check"), body=check_again, upnp=False, natpmp=False)
+
+    # Pictures of the menu: the Online page with the invite of another version, and each page in a match.
+    def pictures(side, name):
+        folder = os.path.join(side.folder, name)
+        return len(os.listdir(folder)) if os.path.isdir(folder) else 0
+    def page(host, joiner):
+        expect(host.exit_code(120) == 0 and pictures(host, "menu") > 0, "there are pictures of the menu")
+    invite = "Hello\\n1. Get exactly this version: v0.0.11 (commit 4)\\n   " + make_code("GC", "203.0.113.7", 7000, [7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9])[3:]
+    case("page", "the Online page", {"GCN_MENU_OPEN": "60:Game", "GCN_MENU_SHOT": os.path.join(out, "page", "menu"),
+                                     "GCN_NETPLAY_PASTE": invite, **new}, body=page, start="alone")
+    case("page-ask", "its question", {"GCN_MENU_OPEN": "60:Online", "GCN_MENU_SHOT": os.path.join(out, "page-ask", "menu"),
+                                      "GCN_NETPLAY_PASTE": invite, "GCN_NETPLAY_PRESS": "ask-join", **new}, body=page, start="alone")
+    def in_match(host, joiner):
+        j = joiner(code_of(host))
+        expect(j.exit_code(180) == 0 and pictures(j, "menu") > 3, "there are pictures of the joiner's menu")
+        expect(host.wait_for(r"the other player left the session", 30) is not None, "the host is told")
+    case("in-match", "the menu in a match", None, {"GCN_MENU_OPEN": "300:Game", "GCN_MENU_SHOT": os.path.join(out, "in-match", "menu")},
+         host_args=[a[7:] for a in sys.argv if a.startswith("--host=")], join_args=[a[7:] for a in sys.argv if a.startswith("--join=")],
+         body=in_match)
+
+    case("page-end", "each page's end", {"GCN_MENU_OPEN": "60:Game", "GCN_MENU_SHOT": os.path.join(out, "page-end", "menu"),
+                                         "GCN_MENU_SCROLL": "9000"}, body=page, start="alone")
+    for ask, scroll in ("Reset", "900"), ("Quit", "2650"):
+        name = "in-match-" + ask.lower()
+        case(name, f"the question of {ask} in a match, and each page further down", None,
+             {"GCN_MENU_OPEN": "300:Game", "GCN_MENU_SHOT": os.path.join(out, name, "menu"), "GCN_MENU_ASK": ask, "GCN_MENU_SCROLL": scroll},
+             body=lambda host, joiner: expect(joiner(code_of(host)).exit_code(180) == 0, "the pictures are there"))
 
     # A session that failed or ended answers nobody, though its screen is still there.
     def closed(host, joiner):

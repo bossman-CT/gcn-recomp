@@ -396,37 +396,46 @@ static void note_status(const char* help, const char* extra = nullptr) {
     if (extra) g_status += (g_status.empty() ? "" : " ") + std::string(extra);
 }
 
+// In a netplay session both guests read the host's value of this setting, fixed at the start.
+static bool hosts_value(const settings::Setting& s) { return netplay::active() && (s.flag_bits() & settings::AffectsGuest); }
+static const char kHostsValue[] = "In this match the host's setting counts for both players. A change is possible only before a match.";
+
 static void draw_setting(settings::Setting& s, float scale) {
     ImGui::PushID(s.key());
-    const bool enabled = s.enabled();
+    // A setting that is off for a reason of its own says that reason; any other shows the value in force.
+    const bool own_enabled = s.enabled(), hosts = own_enabled && hosts_value(s);
+    const bool enabled = own_enabled && !hosts;
+    const double value = hosts ? s.read() : s.value();
     ImGui::BeginDisabled(!enabled);
     const char* label = s.label();
     switch (s.type()) {
     case settings::Type::Bool: {
-        bool b = s.value() != 0.0;
+        bool b = value != 0.0;
         if (ImGui::Checkbox(label, &b)) s.set_value(b ? 1.0 : 0.0);
         break;
     }
     case settings::Type::Int: {
-        int v = (int)s.value();
+        int v = (int)value;
+        const char* fmt = s.format_text(value);
         ImGui::SetNextItemWidth(220.0f * scale);
-        if (ImGui::SliderInt(label, &v, (int)s.lo(), (int)s.hi(), s.format_text() ? s.format_text() : "%d",
+        if (ImGui::SliderInt(label, &v, (int)s.lo(), (int)s.hi(), fmt ? fmt : "%d",
                              ImGuiSliderFlags_AlwaysClamp))
             s.set_value(v);
         break;
     }
     case settings::Type::Float: {
-        float v = (float)s.value();
+        float v = (float)value;
         ImGui::SetNextItemWidth(220.0f * scale);
-        const char* fmt = s.format_text() ? s.format_text() : "%.2f";
+        const char* fmt = s.format_text(value);
+        if (!fmt) fmt = "%.2f";
         if (const double step = s.step_size(); step > 0.0) {
             // A slider over the steps, labelled with the value itself (any value, which a
             // file or --set may have put between two steps). Its label is ImGui's format,
             // so a % in it is doubled.
             const int n = (int)std::lround((s.hi() - s.lo()) / step);
-            int i = (int)std::lround((s.value() - s.lo()) / step);
+            int i = (int)std::lround((value - s.lo()) / step);
             char text[64];
-            snprintf(text, sizeof text, fmt, s.value());
+            snprintf(text, sizeof text, fmt, value);
             std::string shown;
             for (const char* p = text; *p; p++) shown += *p == '%' ? std::string("%%") : std::string(1, *p);
             if (ImGui::SliderInt(label, &i, 0, n, shown.c_str(), ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput))
@@ -439,7 +448,7 @@ static void draw_setting(settings::Setting& s, float scale) {
     }
     case settings::Type::Choice: {
         const auto& names = s.names();
-        int v = (int)s.value();
+        int v = (int)value;
         ImGui::SetNextItemWidth(220.0f * scale);
         if (ImGui::BeginCombo(label, names[(size_t)v])) {
             for (int i = 0; i < (int)names.size(); i++)
@@ -450,12 +459,19 @@ static void draw_setting(settings::Setting& s, float scale) {
     }
     }
     std::string extra;
-    if (!enabled && s.disabled_why()) extra = s.disabled_why();
+    if (hosts) extra = kHostsValue;
+    else if (!enabled && s.disabled_why()) extra = s.disabled_why();
     if (s.flag_bits() & settings::Restart) extra += (extra.empty() ? "" : " ") + std::string("Takes effect after a restart.");
-    if (s.overridden()) extra += (extra.empty() ? "" : " ") + std::string("Set from the command line for this run.");
+    if (s.overridden() && !hosts) extra += (extra.empty() ? "" : " ") + std::string("Set from the command line for this run.");
     note_status(s.help_text(), extra.empty() ? nullptr : extra.c_str());
     ImGui::EndDisabled();
-    if (!s.is_default()) {
+    if (hosts) {  // beside it too: a controller cannot move to a disabled entry, to read its help
+        ImGui::SameLine();
+        ImGui::TextDisabled("(the host's)");
+    } else if (!own_enabled && hosts_value(s) && s.disabled_why()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%s)", s.disabled_why());
+    } else if (!s.is_default()) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset")) s.reset();
         note_status("Back to the default.");
@@ -483,13 +499,19 @@ static bool question_body(const char* text, bool focus, bool& yes) {
 static void draw_button(const menu::Button& b) {
     ImGui::PushID(b.label);
     if (ImGui::Button(b.label)) {
-        if (b.confirm) ImGui::OpenPopup("##confirm");
+        if (b.confirm || b.confirm_now) ImGui::OpenPopup("##confirm");
         else b.fn();
+    }
+    // GCN_MENU_ASK=<label>: a test opens that button's question, for a picture.
+    static const char* ask = getenv("GCN_MENU_ASK");
+    if (ask && !strcmp(ask, b.label)) {
+        ImGui::OpenPopup("##confirm");
+        ask = nullptr;
     }
     note_status(b.help);
     if (ImGui::BeginPopupModal("##confirm", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
         bool yes;
-        if (question_body(b.confirm, ImGui::IsWindowAppearing(), yes)) ImGui::CloseCurrentPopup();
+        if (question_body(b.confirm_now ? b.confirm_now() : b.confirm, ImGui::IsWindowAppearing(), yes)) ImGui::CloseCurrentPopup();
         if (yes) b.fn();
         ImGui::EndPopup();
     }
@@ -593,6 +615,7 @@ static float status_height(const std::map<std::string, Menu>& tree, float wrap) 
                     // The longest it can be: the help and every note draw_setting may add to it.
                     std::string text = e.setting->help_text() ? e.setting->help_text() : "";
                     auto add = [&](const char* more) { text += (text.empty() ? "" : " ") + std::string(more); };
+                    if (hosts_value(*e.setting)) add(kHostsValue);
                     if (e.setting->disabled_why()) add(e.setting->disabled_why());
                     if (e.setting->flag_bits() & settings::Restart) add("Takes effect after a restart.");
                     if (e.setting->overridden()) add("Set from the command line for this run.");

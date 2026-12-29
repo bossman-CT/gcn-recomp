@@ -59,7 +59,8 @@ public:
     const char* path() const { return path_; }
     const char* label() const { return label_; }
     const char* help_text() const { return help_; }
-    const char* format_text() const { return format_; }
+    // The slider's printf format, for a value that it shows.
+    virtual const char* format_text(double) const { return format_; }
     double step_size() const { return step_; }
     uint32_t flag_bits() const { return flags_; }
     double lo() const { return lo_; }
@@ -78,7 +79,7 @@ public:
     bool is_default() const { return value() == def_; }
     // Whether it is enabled and shown, by the predicates below (main thread).
     bool enabled() const { return !enabled_if_ || enabled_if_(); }
-    const char* disabled_why() const { return why_; }
+    const char* disabled_why() const { return why_now_ ? why_now_() : why_; }
     bool visible() const { return !visible_if_ || visible_if_(); }
     // Set for this run only, by --set or a command-line shorthand: what settings.txt holds
     // for it is written back unchanged, until the menu changes it.
@@ -105,6 +106,7 @@ protected:
     const char* help_ = nullptr;
     const char* format_ = nullptr;
     const char* why_ = nullptr;
+    const char* (*why_now_)() = nullptr;
     uint32_t flags_ = 0;
     double step_ = 0.0;
     double def_, lo_, hi_;
@@ -132,6 +134,9 @@ public:
     Typed& help(const char* text) { help_ = text; return *this; }                 // shown by the menu
     Typed& flags(uint32_t f) { flags_ |= f; return *this; }
     Typed& format(const char* printf_format) { format_ = printf_format; return *this; }  // a slider's label
+    // The same for a slider whose label depends on the value it shows.
+    Typed& format(const char* (*fn)(T value)) { format_of_ = fn; return *this; }
+    const char* format_text(double v) const override { return format_of_ ? format_of_((T)v) : format_; }
     // A float slider the menu moves in steps of `size` from its low end, a step per key or
     // d-pad press. settings.txt and --set may still hold any value in range.
     Typed& step(double size) { step_ = size; return *this; }
@@ -140,6 +145,8 @@ public:
     // choice it now means. Saving writes the old name back until the menu changes the value.
     Typed& alias(const char* old_name, int choice) { aliases_.emplace_back(old_name, choice); return *this; }
     Typed& enabled_if(bool (*fn)(), const char* why) { enabled_if_ = fn; why_ = why; return *this; }  // else greyed out
+    // The same with a reason that can change: `why` is asked when the menu shows it (main thread).
+    Typed& enabled_if(bool (*fn)(), const char* (*why)()) { enabled_if_ = fn; why_now_ = why; return *this; }
     Typed& visible_if(bool (*fn)()) { visible_if_ = fn; return *this; }
     // The guest thread, at the end of each guest frame the setting is on (latched): where a
     // setting that works on guest memory does it. Implies AffectsGuest.
@@ -149,6 +156,7 @@ private:
     void changed() override { if (on_change_) on_change_(get_live()); }
     T get_live() const { return (T)value(); }
     void (*on_change_)(T) = nullptr;
+    const char* (*format_of_)(T) = nullptr;
 };
 
 // Making settings, from static initializers. The reference stays valid for the whole run.
