@@ -3,9 +3,14 @@
 #include <string>
 #include <vector>
 
+constexpr uint32_t kEmulatedCardMbit = 4;  // the card in slot A when no file gives another
+
 class MemCard {
 public:
     MemCard(const std::string& path, uint32_t size_mbit);
+    // An empty card with no file behind it, the bytes of make_empty. What the game saves on it
+    // lasts as long as the process, and no other process can change it.
+    MemCard(uint32_t size_mbit, long long formatted_at);
     void select();
     // Returns true if the card raises its (EXI) interrupt, e.g. after erase/program.
     bool deselect();
@@ -18,8 +23,7 @@ public:
     static bool make_empty(const std::string& path, uint32_t size_mbit, long long formatted_at);
 
 private:
-    MemCard() = default;
-    std::string path_;
+    std::string path_;  // empty: in memory only
     uint32_t size_mbit_ = 0;
     std::vector<uint8_t> data_;
     uint8_t status_ = 0;

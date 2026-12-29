@@ -6,7 +6,6 @@
 #include "portmap.h"
 #include "settings.h"
 #include "input_log.h"
-#include "hw/memcard.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -133,7 +132,6 @@ constexpr int kJoinQuietS = 3;             // host: a joiner that does not answe
 constexpr int kBanS = 10;                  // and its address is ignored for this long
 constexpr int kStartS = 10;                // host: so is one that does not confirm the start for this long
 constexpr int kJoinStartS = 20;            // joiner: the host must start the session this long after its first ping
-constexpr uint32_t kCardMbit = 4;          // the memory card that the EXI emulates (hw/exi.cpp)
 constexpr int kRing = 1024;                // ticks of input kept, each side
 constexpr uint32_t kMaxInputsPerPacket = 100;
 constexpr int kHashRing = 8;
@@ -2066,7 +2064,7 @@ bool local_only_ok() {
     return true;
 }
 
-bool connect_inner(const char* iso, const char* card, std::string& scratch_card, int timeout_s) {
+bool connect_inner(const char* iso, const char* card, int timeout_s) {
     g_step = Step::Preparing;
     read_env();
     net_start();  // before any name is looked up
@@ -2075,7 +2073,6 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
         return fail("", "this build has no build ID (gcn_build_id.h was not made): rebuild with CMake");
     }
     if (!disc_digest(iso, g_disc_digest)) return fail("The disc image cannot be read", "cannot read the disc image %s", iso);
-    scratch_card = std::string("saves/netplay/memcard_p") + (g_host ? "1" : "2") + ".raw";
     auto deadline = Clock::now() + std::chrono::seconds(timeout_s);
     if (g_host) {
         if (g_port <= 0 || g_port > 65535) return fail("", "--netplay-host: expected a UDP port");
@@ -2271,8 +2268,9 @@ bool connect_inner(const char* iso, const char* card, std::string& scratch_card,
         say("[netplay] joined: player 2, the host's build %s\n", g_peer_label.c_str());
         if (g_delay_given) say("[netplay] --netplay-delay is the host's: the joiner takes the host's delay\n");
     }
-    // Both play on an empty card that each PC makes, the same bytes on both.
-    if (!MemCard::make_empty(scratch_card, kCardMbit, g_epoch)) return fail("", "cannot write %s", scratch_card.c_str());
+    // Both play on an empty card that each PC makes, the same bytes on both. In memory: in a file,
+    // another session that runs in the same folder could change it before the boot reads it.
+    g_memcard_empty_since = g_epoch;
     say_delay();
     g_step = Step::Loading;
     set_neutral_host(true);
@@ -3139,11 +3137,11 @@ int run_test() {
     return -1;
 }
 
-bool connect(const char* iso, const char* card, std::string& scratch_card, int timeout_s) {
+bool connect(const char* iso, const char* card, int timeout_s) {
     if (const char* e = getenv("GCN_NETPLAY_WAIT")) timeout_s = std::clamp(atoi(e), 1, 3600);
     static bool once = [] { atexit([] { release_router(); }); return true; }();
     (void)once;
-    if (connect_inner(iso, card, scratch_card, timeout_s)) return true;
+    if (connect_inner(iso, card, timeout_s)) return true;
     end_session();
     return false;
 }

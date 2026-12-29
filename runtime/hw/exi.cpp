@@ -305,14 +305,21 @@ const char* g_save_dir;
 // Set before boot to use a specific card file instead of <save dir>/memcard_a.raw. A replay
 // points this at its scratch copy of the logged run's card.
 const char* g_memcard_path;
+// Set before boot (to a time from 2000 on) for an empty card in memory, formatted at that time,
+// in place of any file. A netplay session plays on one (netplay.h).
+long long g_memcard_empty_since;
 
 void exi_init() {
     sram_init();
     load_system_fonts();
+    if (g_memcard_empty_since) {
+        g_card_a = std::make_unique<MemCard>(kEmulatedCardMbit, g_memcard_empty_since);
+        return;
+    }
     const std::string path = g_memcard_path ? std::string(g_memcard_path)
                            : g_save_dir ? std::string(g_save_dir) + "/memcard_a.raw"
                                         : std::string("saves/memcard_a.raw");
-    g_card_a = std::make_unique<MemCard>(path, 4);
+    g_card_a = std::make_unique<MemCard>(path, kEmulatedCardMbit);
 }
 
 uint32_t exi_read32(uint32_t off) {

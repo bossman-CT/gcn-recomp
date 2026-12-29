@@ -3,6 +3,7 @@
 #include "mods.h"
 #include "runtime.h"
 #include "platform.h"
+#include "hw/memcard.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -170,7 +171,10 @@ bool input_log_start(const std::string& dir, const std::string& memcard_path, lo
     // Only with mods on: "# mods <digest> <files>", then "# mod <folder>" for each, in order.
     fputs(mods::log_lines().c_str(), g_out);
     fflush(g_out);
-    if (plat_readable(memcard_path.c_str())) {
+    if (g_memcard_empty_since) {
+        if (!MemCard::make_empty(dir + "/memcard_a.raw", kEmulatedCardMbit, g_memcard_empty_since))
+            fprintf(stderr, "[input] could not write the empty card into the log\n");
+    } else if (plat_readable(memcard_path.c_str())) {
         if (!copy_file(memcard_path, dir + "/memcard_a.raw"))
             fprintf(stderr, "[input] could not snapshot %s into the log\n", memcard_path.c_str());
     }

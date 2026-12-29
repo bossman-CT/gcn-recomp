@@ -22,7 +22,7 @@ std::string card_path() {
     return g_save_dir ? std::string(g_save_dir) + "/memcard_a.raw" : std::string("saves/memcard_a.raw");
 }
 
-bool playing_on_card() { return !g_memcard_path; }
+bool playing_on_card() { return !g_memcard_path && !g_memcard_empty_since; }
 
 const char* game_id() { return GCN_DISC_ID; }
 

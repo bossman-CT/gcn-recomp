@@ -322,8 +322,9 @@ each: about 280,000 years for one fast graphics card. The next session has anoth
 their place.
 
 **The memory card.** No card goes between the players, and neither player's own card is written. Each
-side formats the same empty card (`saves/netplay/memcard_p1.raw` or `_p2.raw`, with the session's start
-time as its format time) and the game plays on it. What a match needs from the host's own card, such as
+side formats the same empty card (with the session's start time as its format time) and the game plays on
+it. The card is in memory only (`g_memcard_empty_since`), so another session in the same folder cannot
+change it. The input log has a copy for its replays. What a match needs from the host's own card, such as
 unlocks, the game project reads in `netplay::set_host_setup` and puts into `AffectsGuest` settings of its
 own. `python tools/netplay_capture.py <relay port> <host port> <card.raw> [text ...]` checks it: a relay on
 127.0.0.1 that the joiner joins in place of the host, which searches every packet for the texts and for any 8

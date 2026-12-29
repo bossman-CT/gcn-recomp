@@ -42,7 +42,7 @@
 //      and the host waits on. The host's answer comes
 //      with the session: its start time (for the RTC), the values of its settings the guest
 //      reads (settings.h, AffectsGuest). No memory card goes between the players: each PC
-//      makes the same empty card (saves/netplay/, formatted at the session's start time) and
+//      makes the same empty card (in memory, formatted at the session's start time) and
 //      the game plays on it, so neither player's own card is written, and what the game saves
 //      during a session is thrown away. What a match needs from the host's own card (what it
 //      has unlocked, say) the game project reads and puts into settings of its own
@@ -155,11 +155,10 @@ void add_check(const char* name, std::string (*value)());
 void set_host_setup(void (*fn)(const std::string& card));
 
 // Step 1. `iso` is the disc image, `card` the host's own memory card
-// (for set_host_setup alone). On success `scratch_card` names the empty card this side made and
-// plays on, which the frontend hands to the EXI (g_memcard_path) before boot, and the RTC is set
-// to the session's start. Returns false, with the reason on stderr, on a refusal or when
+// (for set_host_setup alone). On success the game plays on an empty card in memory
+// (g_memcard_empty_since), and the RTC is set to the session's start. Returns false, with the reason on stderr, on a refusal or when
 // the other side does not answer in `timeout_s` seconds.
-bool connect(const char* iso, const char* card, std::string& scratch_card, int timeout_s = 120);
+bool connect(const char* iso, const char* card, int timeout_s = 120);
 // The session's start time, after connect: what the RTC reads at guest time zero.
 long long epoch();
 // Step 2. False, with the reason on stderr, when the boot states differ.

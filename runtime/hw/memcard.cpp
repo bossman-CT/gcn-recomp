@@ -37,6 +37,12 @@ MemCard::MemCard(const std::string& path, uint32_t size_mbit) : path_(path), siz
     }
 }
 
+MemCard::MemCard(uint32_t size_mbit, long long formatted_at)
+    : size_mbit_(size_mbit), status_(ST_UNLOCKED | ST_READY), format_time_(formatted_at) {
+    data_.resize((size_t)size_mbit * 1024 * 1024 / 8);
+    format();
+}
+
 static void put16(uint8_t* p, uint16_t v) { p[0] = v >> 8; p[1] = (uint8_t)v; }
 
 // CARD library checksum: 16-bit sums of big-endian words (0xFFFF folds to 0).
@@ -113,11 +119,7 @@ void MemCard::format() {
 }
 
 bool MemCard::make_empty(const std::string& path, uint32_t size_mbit, long long formatted_at) {
-    MemCard c;
-    c.size_mbit_ = size_mbit;
-    c.data_.resize((size_t)size_mbit * 1024 * 1024 / 8);
-    c.format_time_ = formatted_at;
-    c.format();
+    const MemCard c(size_mbit, formatted_at);
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) return false;
     const bool ok = fwrite(c.data_.data(), 1, c.data_.size(), f) == c.data_.size();
@@ -126,6 +128,10 @@ bool MemCard::make_empty(const std::string& path, uint32_t size_mbit, long long 
 
 void MemCard::flush() {
     if (!dirty_) return;
+    if (path_.empty()) {  // a card in memory
+        dirty_ = false;
+        return;
+    }
     size_t slash = path_.find_last_of("/\\");
     if (slash != std::string::npos) plat_make_dirs(path_.substr(0, slash));
     std::string tmp = path_ + ".tmp";

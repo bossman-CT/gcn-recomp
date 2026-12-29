@@ -300,11 +300,11 @@ static void draw_end_screen() { g_choice = netplay_screens::draw_end(); }
 }
 static std::atomic<bool> g_connect_over{false};
 // netplay::connect with its screen. It returns only with a session.
-static void connect_with_screen(SDL_Window* win, const char* iso, const std::string& real_card, std::string& card) {
+static void connect_with_screen(SDL_Window* win, const char* iso, const std::string& real_card) {
     static bool ok;
     std::thread([&] {
         // A host may wait long for its friend; a joiner's host should be there now.
-        ok = netplay::connect(iso, real_card.c_str(), card, netplay::player() == 0 ? 3600 : 90);
+        ok = netplay::connect(iso, real_card.c_str(), netplay::player() == 0 ? 3600 : 90);
         g_connect_over = true;
     }).detach();
     auto over = [] { return g_connect_over.load() || netplay::has_ended(); };
@@ -456,7 +456,7 @@ int main(int argc, char** argv) {
     // side's input log starts from it too.
     // With the menu's screens the handshake waits for the window (connect_with_screen).
     const bool screens = netplay::wanted() && netplay::screens() && !headless;
-    std::string netplay_card, real_card;
+    std::string real_card;
     if (netplay::wanted()) {
         if (!replay_dir.empty()) {
             fprintf(stderr, "--netplay-host/--netplay-join cannot run with --replay\n");
@@ -474,8 +474,7 @@ int main(int argc, char** argv) {
         // Not GCN_FONT_DIR: a path is no one else's business, and check_boot compares the fonts themselves.
         real_card = g_memcard_path ? g_memcard_path : std::string(g_save_dir ? g_save_dir : "saves") + "/memcard_a.raw";
         if (!screens) {
-            if (!netplay::connect(iso, real_card.c_str(), netplay_card)) return netplay::fail_code();
-            g_memcard_path = netplay_card.c_str();
+            if (!netplay::connect(iso, real_card.c_str())) return netplay::fail_code();
         }
     }
     std::string replay_card;
@@ -507,7 +506,7 @@ int main(int argc, char** argv) {
             if (netplay::wanted()) input_log_dir += netplay::player() ? "-p2" : "-p1";
         }
         input_log_start(input_log_dir,
-                        !netplay_card.empty() ? netplay_card : replay_card.empty() ? "saves/memcard_a.raw" : replay_card,
+                        replay_card.empty() ? "saves/memcard_a.raw" : replay_card,
                         netplay::wanted() ? netplay::epoch() : 0);
     };
     if (!screens) start_input_log();
@@ -608,8 +607,7 @@ int main(int argc, char** argv) {
     if (gx::g_dump_dir) plat_make_dirs(gx::g_dump_dir);
 
     if (screens) {
-        connect_with_screen(win, iso, real_card, netplay_card);
-        g_memcard_path = netplay_card.c_str();
+        connect_with_screen(win, iso, real_card);
         start_input_log();
     }
 
