@@ -475,6 +475,8 @@ process opens the window first and connects on a thread, so the window answers w
 - During a session the menu shows each `AffectsGuest` setting with the value in force, disabled, with
   "(the host's)" beside it. A setting that its own `enabled_if` turns off keeps its own reason. Reset and Quit
   ask with a text that says that the match ends for both.
+  A setting that also has the flag `PerPlayer` stays open: it is each player's own there, and the game sends the
+  player's wish with the pads. The guest must not read it while `neutral_host()` is on.
 
 `python tools/netplay_menu_test.py <game> <folder> [case ...]` runs both sides this way with
 hidden windows and a fake router, reads their logs and leaves pictures of the screens.

@@ -462,7 +462,7 @@ void guest_frame(uint32_t frame) {
             // Fixed for the session: the other player's guest would not take the change.
             static bool said;
             for (Setting* s : g_guest)
-                if (!said && s->value() != Access::latched(*s)) {
+                if (!said && !(s->flag_bits() & PerPlayer) && s->value() != Access::latched(*s)) {
                     said = true;
                     fprintf(stderr, "[settings] %s changes after the netplay session ends: both players' games must read the same value\n", s->key());
                 }

@@ -43,6 +43,9 @@ enum Flags : uint32_t {
     Cheat = 1 << 2,         // changes the game's rules: a run with one on is a modified run
     Developer = 1 << 3,     // shown only with Developer > Show developer options
     RunOnly = 1 << 4,       // never read from settings.txt or written to it: a request the menu makes of the guest, say
+    // An AffectsGuest setting that is each player's own in a netplay session: the menu leaves it open there. The
+    // game must not read it for the guest while neutral_host() is on. It sends each player's wish with the pads.
+    PerPlayer = 1 << 5,
 };
 
 enum class Type : uint8_t { Bool, Int, Float, Choice };

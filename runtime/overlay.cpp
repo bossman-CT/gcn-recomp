@@ -396,8 +396,11 @@ static void note_status(const char* help, const char* extra = nullptr) {
     if (extra) g_status += (g_status.empty() ? "" : " ") + std::string(extra);
 }
 
-// In a netplay session both guests read the host's value of this setting, fixed at the start.
-static bool hosts_value(const settings::Setting& s) { return netplay::active() && (s.flag_bits() & settings::AffectsGuest); }
+// In a netplay session both guests read the host's value of this setting, fixed at the start. Not of one that
+// is each player's own there.
+static bool hosts_value(const settings::Setting& s) {
+    return netplay::active() && (s.flag_bits() & (settings::AffectsGuest | settings::PerPlayer)) == settings::AffectsGuest;
+}
 static const char kHostsValue[] = "In this match the host's setting counts for both players. A change is possible only before a match.";
 
 static void draw_setting(settings::Setting& s, float scale) {
