@@ -2940,9 +2940,12 @@ int squat_test() {
             from_joiner(w, false, &squatter);
             return g_reject;
         };
-        for (const std::string& label : {bait, std::string("v1.2.3 evil.example"), std::string("1.2.3.4"), std::string("https://1.2"),
+        for (const std::string& label : {bait, std::string("1.2.3.4"), std::string("https://1.2"),
                                          std::string(500, 'v'), std::string("\x1b[31mred"), std::string("v1\0x", 4), std::string()})
             expect(has(refused((uint8_t)Refusal::Build, 0, label), "\"unknown\""), "a name that is no version was shown");
+        // A build whose own name is a version number reads the number, and shows only that.
+        t = refused((uint8_t)Refusal::Build, 0, "v1.2.3 evil.example");
+        expect(!has(t, "evil") && (has(t, "\"unknown\"") || has(t, "has v1.2.3. ") || has(t, "you have v1.2.3")), "more than a version number was shown");
         t = versions_text("v0.4.0", "v65000.0.0 evil");
         expect(has(t, "v65000.0.0") && !has(t, "evil"), "more than the numbers of a version was shown");
         expect(has(refused((uint8_t)Refusal::Disc, 0, ""), "discs differ"), "another disc has the wrong text");

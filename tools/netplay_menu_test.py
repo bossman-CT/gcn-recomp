@@ -422,6 +422,7 @@ def main():
             t0 = time.time()
             expect(host.wait_for(why, 20) is not None, f"the host drops it ({time.time() - t0:.0f} s)")
             expect(j.wait_for(r"the other player left the session", 10) is not None, "which is told")
+            j.stop()  # it still writes its record, and the next one has the same files
             k = joiner(code)
             expect(k.wait_for(r"both loaded the same state", 120) is not None, "the next one plays")
         return body
