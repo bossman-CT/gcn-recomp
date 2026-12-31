@@ -1159,7 +1159,9 @@ presented. So:
   edge: one in its left half with its left edge, one in its right half with its right edge, and
   one across its middle, or with a listed texture, with its scene. So in a side view the HUD in
   the outer half keeps its distance from the frame's side, and the HUD in the inner half stays.
-  A scissor around the whole view stays as drawn too. A frame with split views is shown wide; without the setting,
+  A scissor around the whole view stays as drawn too. A 2D draw that fills 95% of the view both
+  ways (its background colour, a fade) is left as drawn, as one that spans the frame is, so it
+  fills the wider view. It is still a panel for the draws on it. A frame with split views is shown wide; without the setting,
   a frame whose scene is drawn only through them is shown 4:3;
 - a scissor rect moves with its draw, unless it spans the EFB's width. A scene shown in a
   window, its scissor on the window's inner edges and the window's frame drawn across the
@@ -1241,7 +1243,9 @@ turns it off, the default. The game decides when; the renderer only finds the vi
   and smaller than the frame in one of the two. With fewer than two, or with a copy written
   back to RAM, the frame is drawn as it is.
 - **The map:** the view's box goes to the frame's box, with scale `mx` across and `my`
-  down. A scene draw through the view gets the viewport and the scissor of the map. Where
+  down. A scene draw through the view gets the viewport and the scissor of the map. A scissor
+  edge within a pixel of the view's edge goes to the frame's edge: a viewport can lie half a
+  pixel off the scissor around it, and scaling that half left a strip undrawn. Where
   the view's shape is not the frame's, `k = min(mx, my)`, and the projection is narrowed
   on the long axis by `k/m`. So the scene keeps its proportions and shows more beyond the
   view's sides. This is the widescreen trick, and a marker the game placed with the view's

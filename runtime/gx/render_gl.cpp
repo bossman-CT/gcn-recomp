@@ -4736,7 +4736,8 @@ static void mark_copied_corners(const Batch& b, std::vector<uint8_t>& skip) {
 // side views (the third of three players), is widened the same way on both sides. A 2D draw
 // lying wholly in a view moves with the view's nearer edge: in a side view's outer half it
 // moves out with the frame's side, in its inner half it stays, and across the middle (or a
-// listed marker) it moves with the view's scene. A frame with split views is shown wide.
+// listed marker) it moves with the view's scene. One that fills the view (its background, a
+// fade) is left as drawn and fills the wider view. A frame with split views is shown wide.
 // The draws that a solo view leaves out (`left_out`, by command) count for nothing here: the
 // hidden view is not a view of the shown frame, and what lies where it was is not in it.
 static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nullptr) {
@@ -5004,6 +5005,10 @@ static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nul
                     break;
                 }
         if (panel && !centred && ((by_side ? side == 0 : t == 0.0f) || in) && y1 > y0) panels.push_back({x0, x1, y0, y1, draw, t, side, fills});
+        // A 2D draw that fills a split view (its background colour, a fade) is left as drawn, as
+        // one across the frame is above: narrowed with the view, it left the view's sides bare.
+        // It stays a panel for the draws on it, which keep the places they had.
+        if (!perspective && in && fills) continue;
         g_wide_plan[i] = b_for(t);
         if (hud_k != 1.0f && !past_frame && !fills) {
             // The HUD scale: about the anchor of the side the draw lies on, in its region (a
@@ -5198,11 +5203,19 @@ static bool solo_plan(const Batch& b, SoloPlan& p) {
             s.proj[0] *= k / mx, s.proj[1] *= k / mx;
             s.proj[2] *= k / my, s.proj[3] *= k / my;
         }
-        // The scissor: by the view's box to the frame's.
+        // The scissor: by the view's box to the frame's. The viewport can lie part of a pixel off
+        // the scissor around it (GX viewports are not whole pixels), and scaling that difference
+        // left a strip at the frame's sides undrawn. So a scissor edge within a pixel of the
+        // view's edge is the view's edge, and goes to the frame's.
         const float x0 = (float)((int)(s.bp[0x20] >> 12 & 0x7FF) - xoff), y0 = (float)((int)(s.bp[0x20] & 0x7FF) - yoff);
         const float x1 = (float)((int)(s.bp[0x21] >> 12 & 0x7FF) - xoff + 1), y1 = (float)((int)(s.bp[0x21] & 0x7FF) - yoff + 1);
-        auto mapx = [&](float x) { return std::clamp(fx0 + (x - V.x0) * mx, fx0, fx1); };
-        auto mapy = [&](float y) { return std::clamp(fy0 + (y - V.y0) * my, fy0, fy1); };
+        auto edge = [](float a, float v0, float v1, float m, float f0, float f1) {
+            if (a <= v0 + 1.0f) return f0;
+            if (a >= v1 - 1.0f) return f1;
+            return std::clamp(f0 + (a - v0) * m, f0, f1);
+        };
+        auto mapx = [&](float x) { return edge(x, V.x0, V.x1, mx, fx0, fx1); };
+        auto mapy = [&](float y) { return edge(y, V.y0, V.y1, my, fy0, fy1); };
         const int X0 = (int)floorf(mapx(x0)) + xoff, Y0 = (int)floorf(mapy(y0)) + yoff;
         const int X1 = std::max((int)ceilf(mapx(x1)) + xoff - 1, X0), Y1 = std::max((int)ceilf(mapy(y1)) + yoff - 1, Y0);
         const uint32_t keep = ~((0x7FFu << 12) | 0x7FFu);
