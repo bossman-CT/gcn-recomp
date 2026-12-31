@@ -4738,9 +4738,26 @@ static void mark_copied_corners(const Batch& b, std::vector<uint8_t>& skip) {
 // moves out with the frame's side, in its inner half it stays, and across the middle (or a
 // listed marker) it moves with the view's scene. One that fills the view (its background, a
 // fade) is left as drawn and fills the wider view. A frame with split views is shown wide.
-// The draws that a solo view leaves out (`left_out`, by command) count for nothing here: the
-// hidden view is not a view of the shown frame, and what lies where it was is not in it.
-static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nullptr) {
+// A 2D band from side to side of a view, however low, fills the view's width in the same way.
+// The draws that a solo view leaves out (`solo->hide`) count for nothing here: the hidden view
+// is not a view of the shown frame, and what lies where it was is not in it. A solo view with
+// the frame's shape keeps all its 2D draws centred, so its HUD stays together as it does in the
+// split. In one of another shape the draws solo_plan centred stay so.
+struct SoloPlan {
+    std::vector<uint32_t> state;      // per command: the draw's new state, or UINT32_MAX
+    std::vector<uint8_t> hide;        // per command: left out
+    std::vector<uint8_t> centred;     // per command: a 2D draw kept about the view's middle
+    std::vector<PixelState> added;    // the new states, from b.states.size() on
+    bool same_shape = false;          // the view has the frame's shape
+};
+
+// Whether a 2D draw (the box of its vertices) is a band or a sheet from side to side of a view.
+// One that reaches far past the view follows a point of the scene (a trail, a flash).
+static bool spans_view(const Cmd& c, float lo, float hi, float v0, float v1) {
+    return c.prim == 0 && lo <= v0 + 1.0f && hi >= v1 - 1.0f && lo >= v0 - 8.0f && hi <= v1 + 8.0f;
+}
+
+static void wide_plan(const Batch& b, const SoloPlan* solo = nullptr) {
     g_wide_plan.clear();
     g_wide_keep.clear();
     g_hud_plan.clear();
@@ -4759,7 +4776,7 @@ static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nul
     std::vector<uint8_t> skip;
     mark_offscreen_passes(b, skip);
     mark_copied_corners(b, skip);
-    for (size_t i = 0; left_out && i < skip.size(); i++) skip[i] |= (*left_out)[i];
+    for (size_t i = 0; solo && i < skip.size(); i++) skip[i] |= solo->hide[i];
     // The frame: the display copy's rect of the EFB.
     float fx0 = 0.0f, fx1 = (float)EFB_W, fy0 = 0.0f, fy1 = (float)EFB_H;
     for (auto& c : b.cmds)
@@ -4885,6 +4902,10 @@ static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nul
     auto b_for = [&](float t) { return s - 1.0f + 2.0f * ((1.0f - s) * cx + t * hw) / EFB_W; };
     g_wide_plan.assign(b.cmds.size(), NAN);
     g_wide_on.assign(b.cmds.size(), -1);
+    // A solo view with the frame's shape: none of its draws moves out to the wide frame's sides.
+    // With the HUD scaled they do: each side then scales about its own edge, and by_side (below)
+    // keeps the pieces of a panel together.
+    const bool as_view = solo && solo->same_shape && g_wide_s < 1.0f && hud_k == 1.0f;
     if (!views.empty() || g_wide_scene_scissor <= 1.0f) g_wide_keep.assign(b.cmds.size(), 0);
     // The boxes of the 2D shapes kept in place so far (not across the frame): the panels a
     // later draw may lie on, with their numbers in the draw log and the t they were given
@@ -4938,6 +4959,7 @@ static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nul
         // not something drawn on.
         bool panel = false;
         bool past_frame = false;   // a 2D shape reaching past the frame: it follows points of the scene
+        float vlo = 0.0f, vhi = 0.0f;   // its vertices across
         if (!perspective) {
             float lo = 1e30f, hi = -1e30f, ylo = 1e30f, yhi = -1e30f;
             for (uint32_t v = 0; v < c.count; v++) {
@@ -4949,6 +4971,7 @@ static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nul
                 ylo = std::min(ylo, py);
                 yhi = std::max(yhi, py);
             }
+            vlo = lo, vhi = hi;
             panel = c.prim == 0 && lo >= vx0 - 1.0f && hi <= vx1 + 1.0f && ylo >= vy0 - 1.0f && yhi <= vy1 + 1.0f;
             past_frame = lo < fx0 - 8.0f || hi > fx1 + 8.0f || ylo < fy0 - 8.0f || yhi > fy1 + 8.0f;
             x0 = std::max(x0, lo);
@@ -4961,7 +4984,7 @@ static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nul
             continue;
         }
         const float f0 = (x0 - cx) / hw, f1 = (x1 - cx) / hw;
-        if (!perspective && f0 <= -g_wide_full && f1 >= g_wide_full) continue;
+        if (!perspective && !as_view && f0 <= -g_wide_full && f1 >= g_wide_full) continue;
         // A marker on the scene's own points (its textures are listed) is never anchored.
         bool centred = false;
         for (int m = 0; m < 8 && !centred && !g_wide_centred_tex.empty(); m++)
@@ -5008,8 +5031,12 @@ static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nul
         // A 2D draw that fills a split view (its background colour, a fade) is left as drawn, as
         // one across the frame is above: narrowed with the view, it left the view's sides bare.
         // It stays a panel for the draws on it, which keep the places they had.
-        if (!perspective && in && fills) continue;
-        g_wide_plan[i] = b_for(t);
+        if (!perspective && (in || as_view) && fills) continue;
+        if (solo && (as_view || solo->centred[i])) t = 0.0f;
+        // So is a band from side to side of the view (NAN: as drawn), but the HUD scale applies
+        // to it: what lies on it is scaled too.
+        const bool band = !perspective && (in ? spans_view(c, vlo, vhi, in->x0, in->x1) : as_view && spans_view(c, vlo, vhi, fx0, fx1));
+        if (!band) g_wide_plan[i] = b_for(t);
         if (hud_k != 1.0f && !past_frame && !fills) {
             // The HUD scale: about the anchor of the side the draw lies on, in its region (a
             // split view, or the frame): the corner or the edge, the middle for the rest. A
@@ -5109,12 +5136,6 @@ static void wide_plan(const Batch& b, const std::vector<uint8_t>* left_out = nul
 static std::atomic<float> g_solo_x{-1.0f}, g_solo_y{-1.0f};  // EFB pixels; negative: off
 static std::atomic<float> g_solo_band_top{0.0f}, g_solo_band_bottom{0.0f};  // shares of the view's height
 
-struct SoloPlan {
-    std::vector<uint32_t> state;      // per command: the draw's new state, or UINT32_MAX
-    std::vector<uint8_t> hide;        // per command: left out
-    std::vector<PixelState> added;    // the new states, from b.states.size() on
-};
-
 static void viewport_box(const PixelState& st, float& x0, float& x1, float& y0, float& y1) {
     int xoff, yoff;
     scissor_offset(st.bp, xoff, yoff);
@@ -5183,6 +5204,12 @@ static bool solo_plan(const Batch& b, SoloPlan& p) {
     const float band_top = g_solo_band_top.load(), band_bottom = g_solo_band_bottom.load();
     p.state.assign(b.cmds.size(), UINT32_MAX);
     p.hide.assign(b.cmds.size(), 0);
+    p.centred.assign(b.cmds.size(), 0);
+    p.same_shape = fabsf(mx - my) < 0.05f * my;
+    // A banner: a flat 2D shape about half the view across or more, and four times as wide as tall.
+    // The draws made right after it that touch it are its parts (a portrait, a light at its
+    // end), and stay with it in the middle, whichever side of the view they lie on.
+    std::vector<Box> banners;
     p.added.clear();
     std::unordered_map<uint64_t, uint32_t> made;
     const uint32_t base = (uint32_t)b.states.size();
@@ -5254,6 +5281,7 @@ static bool solo_plan(const Batch& b, SoloPlan& p) {
               std::min(vb.x1, (float)((int)(st.bp[0x21] >> 12 & 0x7FF) - xoff + 1)),
               std::max(vb.y0, (float)((int)(st.bp[0x20] & 0x7FF) - yoff)),
               std::min(vb.y1, (float)((int)(st.bp[0x21] & 0x7FF) - yoff + 1))};
+        Box whole = d;   // a 2D draw's vertices, not clipped
         if (!perspective && c.count) {
             float lo = 1e30f, hi = -1e30f, ylo = 1e30f, yhi = -1e30f;
             for (uint32_t v = 0; v < c.count; v++) {
@@ -5263,6 +5291,7 @@ static bool solo_plan(const Batch& b, SoloPlan& p) {
                 lo = std::min(lo, px), hi = std::max(hi, px);
                 ylo = std::min(ylo, py), yhi = std::max(yhi, py);
             }
+            whole = {lo, hi, ylo, yhi};
             d.x0 = std::max(d.x0, lo), d.x1 = std::min(d.x1, hi);
             d.y0 = std::max(d.y0, ylo), d.y1 = std::min(d.y1, yhi);
         }
@@ -5284,13 +5313,28 @@ static bool solo_plan(const Batch& b, SoloPlan& p) {
             n_mapped++;
             continue;
         }
-        bool centred = d.y0 >= V.y0 + band_top * vh && d.y1 <= V.y0 + band_bottom * vh;
+        // A band from side to side of the view runs from side to side of the frame.
+        const bool band = !perspective && spans_view(c, whole.x0, whole.x1, V.x0, V.x1);
+        const float ww = whole.x1 - whole.x0, wh = whole.y1 - whole.y0;
+        const bool banner = !perspective && c.prim == 0 && c.count == 6 && ww >= 0.45f * vw && ww <= 1.1f * vw && ww >= 4.0f * wh;
+        bool part = banner;
+        for (const Box& o : banners) part |= d.x0 < o.x1 && d.x1 > o.x0 && d.y0 < o.y1 && d.y1 > o.y0;
+        if (!part) banners.clear();
+        if (banner) banners.push_back(whole);
+        bool centred = part || (d.y0 >= V.y0 + band_top * vh && d.y1 <= V.y0 + band_bottom * vh);
         for (int m = 0; m < 8 && !centred && !g_wide_centred_tex.empty(); m++)
             if (st.tex_id[m] && std::find(g_wide_centred_tex.begin(), g_wide_centred_tex.end(), render_texture_hash(st.tex_id[m])) != g_wide_centred_tex.end())
                 centred = true;
         int kx, ky;
         const float ax = anchor(mx, d.x0, d.x1, V.x0, V.x1, vcx, fx0, fx1, fcx, centred, kx);
-        const float ay = anchor(my, d.y0, d.y1, V.y0, V.y1, vcy, fy0, fy1, fcy, centred, ky);
+        // Down, a banner's parts keep their side as they would alone: it lies at an edge.
+        const float ay = anchor(my, d.y0, d.y1, V.y0, V.y1, vcy, fy0, fy1, fcy, centred && !part, ky);
+        p.centred[i] = kx == 2;
+        if (band && mx > k) {
+            p.state[i] = remap(c.state, false, mx, k, fx0 - mx * V.x0, ay, 11 + ky);
+            n_mapped++;
+            continue;
+        }
         p.state[i] = remap(c.state, false, k, k, ax, ay, 2 + kx * 3 + ky);
         n_mapped++;
     }
@@ -6940,11 +6984,11 @@ bool render_execute(Batch& b) {
         execute_batch(b, false);
         g_wide_plan.clear();
         solo_commit(b, solo);
-        wide_plan(b, one ? &solo.hide : nullptr);
+        wide_plan(b, one ? &solo : nullptr);
         presented = execute_batch(b, true, nullptr, true);
     } else {
         if (one) solo_commit(b, solo);
-        wide_plan(b, one ? &solo.hide : nullptr);
+        wide_plan(b, one ? &solo : nullptr);
         presented = execute_batch(b, true);
     }
     batch_stats(false);
