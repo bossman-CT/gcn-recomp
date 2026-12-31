@@ -1161,7 +1161,8 @@ presented. So:
   the outer half keeps its distance from the frame's side, and the HUD in the inner half stays.
   A scissor around the whole view stays as drawn too. A 2D draw that fills 95% of the view both
   ways (its background colour, a fade) is left as drawn, as one that spans the frame is, so it
-  fills the wider view. It is still a panel for the draws on it. A frame with split views is shown wide; without the setting,
+  fills the wider view. It is still a panel for the draws on it. A flat band from side to side
+  of the view is left as drawn too, however low it is. A frame with split views is shown wide; without the setting,
   a frame whose scene is drawn only through them is shown 4:3;
 - a scissor rect moves with its draw, unless it spans the EFB's width. A scene shown in a
   window, its scissor on the window's inner edges and the window's frame drawn across the
@@ -1260,9 +1261,17 @@ turns it off, the default. The game decides when; the renderer only finds the vi
     made of small pieces stays in one piece there, whatever its textures.
   - A draw through another viewport that lies in the view (a sprite in the frame's own
     pixels) is treated in the same way.
+  - A band from side to side of the view goes from side to side of the frame.
+  - A banner (a flat quad at least 45% of the view across and four times as wide as tall)
+    stays centred, and so do the draws made right after it that touch it: a portrait, a light
+    at its end. By position alone they would go to the side they lie on.
 - **Left out:** the other views' draws, and the draws lying in the other views.
 - **Widescreen:** `wide_plan` runs after this, on the shown draws only. A draw right of the
-  middle must not count as lying in the hidden view, which would move it.
+  middle must not count as lying in the hidden view, which would move it. A view with the
+  frame's shape keeps all its 2D draws centred, as they are in the split, and only bands and
+  sheets across it fill the wide frame. With the HUD scale on, they go by side as in any frame:
+  each side scales about its own edge, and the pieces on a panel stay with the panel. In
+  a view of another shape, the draws that this plan centred stay centred.
 - **Left alone:** the off-screen passes and the corners the EFB copies take, as in
   widescreen.
 
