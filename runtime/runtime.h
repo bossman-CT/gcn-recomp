@@ -99,6 +99,12 @@ void clock_reanchor();
 // How far virtual time is behind the host's clock, in ns (negative when ahead); 0 off the
 // virtual clock. The pacer's own measure: what a catch-up jump would make up.
 int64_t clock_behind_ns();
+// The real time, in ns since the start, by which this host fell behind and that the pacer then
+// jumped over or forgave (clock_pace). It grows only when the host is late: a guest that is
+// slow on its own clock leaves it as it is. It is no measure of lost frames by itself, since a
+// frame can still land on its retrace after a jump: compare it with the frames the guest made.
+// A replay's recorded jumps and netplay's shared jumps are not in it. Any thread.
+uint64_t clock_shortfall_ns();
 // A catch-up jump that two netplay sides chose together from the same inputs: `ms` of
 // virtual time skipped at the first clock_pace after the current back-edge count, which is
 // the same point in the guest on both sides. It goes into the input log like any jump, so a

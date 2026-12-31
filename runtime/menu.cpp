@@ -38,6 +38,9 @@ void layout(const char* path, std::initializer_list<const char*> children) {
 
 bool is_open() { return g_open; }
 void set_open(bool open) { g_open = open; }
+static std::atomic<bool> g_unattended{false};
+bool unattended() { return g_unattended; }
+void set_unattended(bool on) { g_unattended = on; }
 
 void hint(const char* (*text)()) { hint_list().push_back(text); }
 const std::vector<const char* (*)()>& hints() { return hint_list(); }

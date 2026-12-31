@@ -642,6 +642,7 @@ static uint64_t g_vskipped;
 static uint64_t g_jumps, g_jump_edges;   // the clock's catch-up jumps; see clock_pace
 static uint64_t g_forgives;                // clock_pace's re-anchors after falling too far behind
 static int64_t g_forgiven_ns;              // and the time they dropped
+static std::atomic<uint64_t> g_short_ns{0}; // the time the host was too slow for (clock_shortfall_ns)
 extern "C" void idle_hint(CPU* c) {
     if (g_virtual_clock) {
         uint64_t limit = g_vlimit, cur = g_vcount;
@@ -727,6 +728,8 @@ int64_t clock_behind_ns() {
     return (int64_t)host_ns() + g_pace_offset_ns - virt_ns;
 }
 
+uint64_t clock_shortfall_ns() { return g_short_ns; }
+
 static void clock_jump(uint64_t edges) {
     g_vcount += edges;
     g_vskipped += edges;
@@ -791,11 +794,13 @@ void clock_pace() {
         g_pace_offset_ns += ahead;  // too far behind: re-anchor
         g_forgives++;
         g_forgiven_ns -= ahead;
+        g_short_ns += (uint64_t)-ahead;
     } else if (ahead < -kCatchupNs && g_catchup && !input_replay_active()) {
         const double ticks = (double)-ahead * (TB_FREQ / 1e9) * g_time_scale;
         const uint64_t edges = (uint64_t)((ticks + g_ticks_per_edge - 1) / g_ticks_per_edge);
         input_log_jump(g_vcount, edges);
         clock_jump(edges);
+        g_short_ns += (uint64_t)-ahead;
     }
 }
 

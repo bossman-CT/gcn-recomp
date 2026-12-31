@@ -971,6 +971,13 @@ that ran at 59 frames a second as one at 45. The frame rate a session really ran
 presented frames per virtual second (`GCN_CLOCKLOG` on a replay, which reproduces virtual
 time exactly), or its frame count over the wall-clock length of the session.
 
+A game that takes one fixed step a frame does not catch up at all: a jump moves its clock, not
+its simulation, so on a slow host it runs in slow motion while virtual time follows the wall
+clock. Compare the frames it made with the frames it should have made in the same real time.
+`clock_shortfall_ns()` then says whether the host was the cause: it is the total real time that
+the pacer jumped over or forgave. `menu::unattended()` says that the run is `--hidden`, for a
+hint that needs a reader.
+
 **The sound across a jump.** The blocks that came due during a jump are owed, and the AI
 DMA delivers them as soon as the guest has queued the next buffer (`aid_start_block`,
 `aid_block_done` in `hw/dsp.cpp`). They were once spaced a quarter of a block apart in

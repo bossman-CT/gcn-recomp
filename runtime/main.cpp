@@ -15,6 +15,7 @@
 #include "overlay.h"
 #include "present.h"
 #include "settings.h"
+#include "menu.h"
 #include "netplay.h"
 #include "netplay_screens.h"
 #include "mods.h"
@@ -378,7 +379,7 @@ int main(int argc, char** argv) {
         else if (!strncmp(argv[i], "--record=", 9)) record_to = argv[i] + 9;
         else if (!strncmp(argv[i], "--record-size=", 14)) sscanf(argv[i] + 14, "%dx%d", &record_w, &record_h);
         else if (!strcmp(argv[i], "--headless")) headless = true;
-        else if (!strcmp(argv[i], "--hidden")) hidden = true;
+        else if (!strcmp(argv[i], "--hidden")) { hidden = true; menu::set_unattended(true); }
         else if (!strcmp(argv[i], "--fullscreen")) fullscreen = true;
         else if (!strcmp(argv[i], "--fast")) fast = true;
         else if (!strcmp(argv[i], "--fast-forward")) fast_forward = true;

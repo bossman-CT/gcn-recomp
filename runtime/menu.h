@@ -39,6 +39,10 @@ void layout(const char* path, std::initializer_list<const char*> children);
 // Whether the menu is open, for code that wants to know (the frontend sets it).
 bool is_open();
 void set_open(bool open);
+// Whether nobody watches this run (--hidden; the frontend sets it): a hint meant for the player
+// has no reader then.
+bool unattended();
+void set_unattended(bool on);
 
 // ---- over the game ----
 // A line the frontend shows over the game while the menu is closed, whenever `text`
